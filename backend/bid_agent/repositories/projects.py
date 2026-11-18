@@ -2,6 +2,7 @@
 from pathlib import Path
 from typing import Any
 from bid_agent.core.settings import DB_PATH
+from bid_agent.infrastructure.db_connection import table_exists
 from bid_agent.infrastructure.database import (
     init_database, _connect, _project_row_to_dict, _project_table_order_by,
     _row_to_dict, quote_identifier, PROJECT_DETAIL_TABLES, CONFIRMABLE_TABLES,
@@ -27,10 +28,10 @@ def list_projects(
     if query:
         like = f"%{query}%"
         sql += """
-            where p.project_name like ?
-               or p.project_code like ?
-               or p.buyer_name like ?
-               or p.agency_name like ?
+            where LOWER(p.project_name) LIKE LOWER(?)
+               or LOWER(p.project_code) LIKE LOWER(?)
+               or LOWER(p.buyer_name) LIKE LOWER(?)
+               or LOWER(p.agency_name) LIKE LOWER(?)
         """
         params.extend([like, like, like, like])
     sql += " group by p.id order by p.updated_at desc, p.created_at desc"
@@ -94,7 +95,7 @@ def delete_project(project_id: str, db_path: Path = DB_PATH) -> dict[str, Any]:
     init_database(db_path)
     deleted: dict[str, int] = {}
     with _connect(db_path) as conn:
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone():
+        if table_exists(conn, 'jobs'):
             if conn.execute("SELECT 1 FROM jobs WHERE project_id=? AND status NOT IN ('succeeded','failed','cancelled')", (project_id,)).fetchone():
                 from bid_agent.repositories.platform import ConflictError
                 raise ConflictError('请先取消或等待项目内的解析任务完成，再删除项目')

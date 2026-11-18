@@ -77,7 +77,7 @@ REFINE_SCHEMA: dict[str, object] = {
 
 
 def llm_configured() -> bool:
-    """SiliconFlow experiments only need the API key; model/base have defaults."""
+    """LLM refine only needs an API key; model and base URL have defaults."""
     return bool(os.getenv('LLM_API_KEY', '').strip())
 
 
@@ -86,14 +86,14 @@ def build_requirement_llm(
     vendor: str | None = None,
     model_name: str | None = None,
 ) -> LLM_Invoke:
-    vendor_name = vendor or 'siliconflow'
-    display_or_id = model_name or os.getenv('LLM_MODEL_DISPLAY_NAME') or os.getenv('LLM_MODEL_ID') or 'Qwen3-8B (轻量)'
+    vendor_name = vendor or 'deepseek'
+    display_or_id = model_name or os.getenv('LLM_MODEL_DISPLAY_NAME') or os.getenv('LLM_MODEL_ID') or 'DeepSeek V4.1 Flash'
     try:
         resolved_model, base_url = resolve_llm_selection(vendor_name, display_or_id)
     except ValueError:
         # Allow raw provider model ids already stored in env.
         resolved_model = display_or_id
-        base_url = os.getenv('LLM_BASE_URL') or resolve_llm_selection('siliconflow', 'Qwen3-8B (轻量)')[1]
+        base_url = os.getenv('LLM_BASE_URL') or resolve_llm_selection('deepseek', 'DeepSeek V4.1 Flash')[1]
     return LLM_Invoke(
         model=resolved_model,
         base_url=base_url,

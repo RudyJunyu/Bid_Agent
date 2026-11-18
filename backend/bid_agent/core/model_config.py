@@ -5,11 +5,13 @@ from typing import Dict
 
 
 LLM_VENDOR_OPTIONS: Dict[str, str] = {
+    "deepseek": "DeepSeek",
     "siliconflow": "硅基流动",
 }
 
 
 LLM_VENDOR_BASE_URLS: Dict[str, str] = {
+    "deepseek": "https://api.deepseek.com",
     "siliconflow": "https://api.siliconflow.cn/v1",
 }
 
@@ -29,20 +31,33 @@ SILICONFLOW_MODEL_OPTIONS: Dict[str, str] = {
 }
 
 
+DEEPSEEK_MODEL_OPTIONS: Dict[str, str] = {
+    # 官方接口 ID。deepseek-flash 当前对应 DeepSeek-V4.1-Flash。
+    "DeepSeek V4.1 Flash": "deepseek-flash",
+}
+
+
+_VENDOR_MODELS: Dict[str, Dict[str, str]] = {
+    "deepseek": DEEPSEEK_MODEL_OPTIONS,
+    "siliconflow": SILICONFLOW_MODEL_OPTIONS,
+}
+
+
 def resolve_llm_model(vendor: str, model_name: str) -> str:
     """Resolve UI model display name to provider API model id."""
-    if vendor != "siliconflow":
+    options = _VENDOR_MODELS.get(vendor)
+    if options is None:
         supported = ", ".join(LLM_VENDOR_OPTIONS)
         raise ValueError(f"Unsupported LLM vendor: {vendor}. Supported: {supported}")
 
-    if model_name in SILICONFLOW_MODEL_OPTIONS:
-        return SILICONFLOW_MODEL_OPTIONS[model_name]
+    if model_name in options:
+        return options[model_name]
 
-    if model_name in SILICONFLOW_MODEL_OPTIONS.values():
+    if model_name in options.values():
         return model_name
 
-    supported = ", ".join(SILICONFLOW_MODEL_OPTIONS)
-    raise ValueError(f"Unsupported SiliconFlow model: {model_name}. Supported: {supported}")
+    supported = ", ".join(options)
+    raise ValueError(f"Unsupported {vendor} model: {model_name}. Supported: {supported}")
 
 
 def resolve_llm_base_url(vendor: str) -> str:

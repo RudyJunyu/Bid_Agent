@@ -485,8 +485,8 @@ $("extractRequirements").addEventListener("click", async () => {
   try {
     const body = {
       use_llm: Boolean($("useLlmRefine").checked),
-      llm_vendor: "siliconflow",
-      llm_model: "Qwen3-8B (轻量)",
+      llm_vendor: "deepseek",
+      llm_model: "DeepSeek V4.1 Flash",
     };
     if (state.result?.jobId && state.result.document_version_id === versionId) body.job_id = state.result.jobId;
     const data = await api.request(`/v1/document-versions/${versionId}/requirements/extract`, {

@@ -18,6 +18,9 @@ def resolve_path(name: str, default: str) -> Path:
 
 STORAGE_DIR = resolve_path('BID_STORAGE_DIR', 'storage')
 DB_PATH = resolve_path('BID_DB_PATH', str(STORAGE_DIR / 'data' / 'bid_agent.db'))
+DATABASE_URL = os.getenv('DATABASE_URL', '').strip()
+if DATABASE_URL and not DATABASE_URL.startswith(('postgresql://', 'postgresql+psycopg://')):
+    raise ValueError('DATABASE_URL must be a PostgreSQL URL; leave it empty for SQLite')
 CHROMA_DIR = resolve_path('CHROMA_PERSIST_DIR', str(STORAGE_DIR / 'chroma'))
 MAX_UPLOAD_BYTES = int(os.getenv('BID_MAX_UPLOAD_MB', '50')) * 1024 * 1024
 CORS_ORIGINS = [v.strip() for v in os.getenv('BID_CORS_ORIGINS', '').split(',') if v.strip()]

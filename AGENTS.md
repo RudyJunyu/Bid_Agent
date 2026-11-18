@@ -47,18 +47,21 @@ Bid_Agent/
 ├── docs/                        # 方案、架构、实施、部署、验证、样例招标文件
 ├── archives/                    # 历史迁移包说明（非开发基线）
 ├── storage/                     # 本地／Compose 数据卷挂载点（gitignore）
-├── compose.yaml                 # web／api／worker／dispatcher／redis
+├── compose.yaml                 # web／api／worker／dispatcher／redis（默认 SQLite）
+├── compose.postgres.yaml        # PostgreSQL overlay：postgres + migrate
 ├── pyproject.toml
 └── .env.example
 ```
 
-**当前版本 0.3.0。** 已落地 B01–B06：Repository 拆分、原件对象存储与不可覆盖版本、任务表／outbox／Redis／Celery、统一 `ParsedDocument`、登录与项目角色骨架、文档工作台。另有 B07 要求清单草案，以及阶段闸门／目录／章节／响应矩阵／企业资产／项目内关键词检索／证据约束成章／审查审批／模板化 DOCX 导出骨架（SQLite `platform_migrations` v9，见 [bid-pipeline](docs/implementation/bid-pipeline.md)）。B08 仅有 inventory／schema 骨架；B16 仅有演练脚本。主业务调用链：
+**当前版本 0.3.0。** 已落地 B01–B06：Repository 拆分、原件对象存储与不可覆盖版本、任务表／outbox／Redis／Celery、统一 `ParsedDocument`、登录与项目角色骨架、文档工作台。另有 B07 要求清单草案，以及阶段闸门／目录／章节／矩阵／资产／检索／成章／审查／导出骨架（见 [bid-pipeline](docs/implementation/bid-pipeline.md)）。B08 已实现 PostgreSQL 运行、Alembic 基线 `b08_0001`、离线迁移与独立恢复验证；实际生产切流尚未执行。SQLite 保持 `platform_migrations` v9。B16 仍需生产容量与恢复指标签字。主业务调用链：
 
-`api/routes` → `services` → `repositories`／`infrastructure` → SQLite WAL 与本地对象目录；解析任务另经 `dispatcher` → Redis → `worker` → `services.document_parser` → `parsing`。
+`api/routes` → `services` → `repositories`／`infrastructure` → `db_connection` → SQLite WAL 或 PostgreSQL，与本地对象目录配合；解析任务另经 `dispatcher` → Redis → `worker` → `services.document_parser` → `parsing`。两代业务共享数据库选择，禁止新增绕开统一入口的 SQLite 直连（明确的离线盘点／迁移工具除外）。
 
-旧分析长请求仍走 `services/analysis_workflow` 与 `api/routes/documents`，尚未全部迁入任务队列。PostgreSQL 正式切流、S3、向量持久索引、独立 PDF Worker 等仍属后续，见 [完整实施方案](docs/project-completion-plan.md) 与 [b08-postgres](docs/implementation/b08-postgres.md)。
+旧分析长请求仍走 `services/analysis_workflow` 与 `api/routes/documents`，尚未全部迁入任务队列。PostgreSQL 生产放行须按 [b08-postgres](docs/implementation/b08-postgres.md) 完成真实数据与容量验收；S3、向量持久索引、独立 PDF Worker 仍属后续。
 
 Compose 五服务：仅 `web`（Nginx）发布宿主机端口；`api`／`worker`／`dispatcher` 共用后端镜像与 `bid-data` 卷；`redis` 独立卷。默认 API 单进程、Worker 并发 1；不能用网络文件系统共享 SQLite 做多主机写扩容。
+
+PostgreSQL overlay 增加 postgres 与一次性 migrate；应用账号和 schema owner 分离。迁移通过 Alembic，应用仅检查版本；连接失败禁止静默回退 SQLite。初版写事务仍串行，原件仍为单机卷，不能宣称高并发／多主机部署已验收。数据库备份必须同时覆盖 PostgreSQL dump 和对象目录。
 
 ## 开发前阅读
 
@@ -69,7 +72,7 @@ Compose 五服务：仅 `web`（Nginx）发布宿主机端口；`api`／`worker`
 | B07 结构化要求与证据（草稿） | [B07 草稿](docs/implementation/b07-draft.md) |
 | 闸门／目录／章节／矩阵／资产／检索／成章／审查／导出闭环骨架 | [bid-pipeline](docs/implementation/bid-pipeline.md) |
 | B10 项目内证据检索与索引版本 | [b10-retrieval](docs/implementation/b10-retrieval.md) |
-| B08 PostgreSQL 迁库骨架（未切流） | [b08-postgres](docs/implementation/b08-postgres.md) |
+| B08 PostgreSQL 运行、迁移、备份与回滚 | [b08-postgres](docs/implementation/b08-postgres.md) |
 | B16 恢复／容量演练脚本 | [drills](docs/operations/drills.md) |
 | 本轮增量改动说明（给接手伙伴） | [改动说明](docs/改动说明.md) |
 | 模块职责、新旧链路与技术债 | [架构梳理](docs/architecture/overview.md) |
@@ -104,6 +107,7 @@ python -m pip install --no-deps -e .
 | 修改范围 | 检查命令或验收要求 |
 | --- | --- |
 | 后端／仓储／服务 | `python -m pytest -q`；`ruff check backend tests scripts` |
+| 数据库兼容／迁移 | 在独立 PostgreSQL 设置 `BID_TEST_DATABASE_URL` 后跑同一 pytest；测试角色需 CREATEDB／CREATEROLE 供独立迁移与权限用例使用，禁止指向生产；不设置时默认测试 SQLite |
 | 前端静态脚本 | `node --check frontend/web/*.js frontend/desktop/*.js` |
 | Compose 配置 | `docker compose config --quiet` |
 | 整栈冒烟 | `docker compose up -d --build --wait`，再 `curl` `/healthz` 与 `/api/ready`，或 `python scripts/smoke_test.py` |
@@ -115,6 +119,7 @@ CI（`.github/workflows/ci.yml`）覆盖 pytest、ruff、前端 `node --check`�
 ## 安全边界
 
 - 密钥与模型凭据仅留 `.env`／部署密钥库；提交排除 `.env`、证书、`storage/**`（除 README）、上传原件与模型缓存。
+- PostgreSQL schema 变更通过 Alembic revision；离线导入只允许空目标库并完成行数／摘要／对象哈希校验。已有 PostgreSQL 写入后禁止直接回退旧 SQLite 当作无损回滚。
 - 开启 `BID_AUTH_ENABLED` 后须配置强管理员密码；旧分析／知识库接口限管理员。面向非本机绑定前配置 HTTPS。
 - 原件下载必须鉴权；对象路径不可直接公网暴露。Worker 解析前复核内容哈希。
 - 禁止在未授权情况下对生产数据卷执行 `down -v`、全局 prune 或不可逆删除；备份用 `scripts/backup_data.py` 或部署手册流程。

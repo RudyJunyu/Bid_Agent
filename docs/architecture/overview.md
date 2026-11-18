@@ -18,7 +18,8 @@ flowchart LR
   Nginx --> Web[文档工作台 / 原分析工具]
   Nginx -->|/api| API[FastAPI api]
   API --> Repos[Repository]
-  Repos --> DB[(SQLite WAL / 任务 / outbox)]
+  Repos --> Connection[统一 db_connection]
+  Connection --> DB[(SQLite WAL 或 PostgreSQL / 任务 / outbox)]
   API --> Originals[(原件持久卷)]
   DB --> Dispatcher[outbox dispatcher]
   Dispatcher --> Redis[(Redis)]
@@ -33,7 +34,7 @@ flowchart LR
 
 只有 `web` 发布宿主机端口。浏览器默认请求当前站点 `/api`，部署到服务器后不会误连浏览器所在机器的 8000 端口。Nginx 禁用响应缓冲，并保留长请求读取超时，以支持原有 NDJSON 流。
 
-FastAPI 使用单进程，Celery 默认并发 1；Dispatcher 独立运行。数据库仍为 SQLite；完整版本地向量索引仍为 Chroma PersistentClient。不能通过增加 API 容器副本直接获得安全的分布式写入能力。
+FastAPI 使用单进程，Celery 默认并发 1；Dispatcher 独立运行。默认 SQLite，设置 DATABASE_URL 可切换 PostgreSQL。后者由 Alembic 显式升级，启动仅核验版本，写事务使用 advisory lock 保持串行语义；schema owner 与应用账号分离。完整版本地向量索引仍为 Chroma PersistentClient，原件仍为单机对象卷；不能据此宣称多主机扩容已验收。
 
 ## 3. 各层职责与边界
 
@@ -42,13 +43,13 @@ FastAPI 使用单进程，Celery 默认并发 1；Dispatcher 独立运行。数�
 | `api/routes` | 参数、HTTP 返回、文档上传、项目与知识库入口 | 新业务规则进入 service；路由不写新 SQL |
 | `schemas` | Pydantic 请求／响应 | 输入上限、业务枚举、版本兼容集中定义 |
 | `services` | 后台解析、统一结果、旧分析流程 | 将后续抽取／生成逐步迁入任务 |
-| `repositories` | 项目、知识库、权限、版本、任务和 outbox 数据访问 | B08 再引入 PostgreSQL 实现 |
+| `repositories` | 项目、知识库、权限、版本、任务和 outbox 数据访问 | 经 db_connection 统一选择 SQLite／PostgreSQL，禁止业务旁路直连 |
 | `parsing` | 文档格式识别、PDF／Word 解析、图像信息 | 产出统一 ParsedDocument，不直接调用页面逻辑 |
 | `analysis` | 规则候选、Prompt、JSON Schema、清洗、预筛 | 证据引用与业务字段分开，不将推测写成事实 |
 | `rag` | 章节召回、关键词／向量融合、重排 | 查询必须携带项目／租户范围；索引允许重建 |
 | `generation` | 规则目录、证据上下文、章节初稿 | 后续加版本、待补材料、响应矩阵及导出 |
 | `review` | 关键词覆盖、原文对照、溯源评分 | 评分是辅助信号，不表示法律或投标合规结论 |
-| `infrastructure` | SQLite 访问、LLM／MinerU／SerpAPI | SDK 和外部协议不外溢到领域模型 |
+| `infrastructure` | 数据库连接／迁移／离线导入、对象存储、LLM／MinerU | SDK 和外部协议不外溢到领域模型 |
 | `core` | 项目路径、环境变量、模型名称映射 | 不保留请求级全局可变模型配置 |
 | `agents` | 顺序 Plan-and-Solve 示例 | 目前不负责主业务流程，不宣称已接入主链路 |
 | `frontend/web` | 新文档工作台 + 原分析界面；共享认证状态 | 后续按项目／知识库／生成／审查拆组件与状态 |
@@ -60,12 +61,12 @@ FastAPI 使用单进程，Celery 默认并发 1；Dispatcher 独立运行。数�
 
 ### 文档工作台（默认入口）
 
-1. 校验登录和项目权限，保存原件到对象目录；版本元数据进入 SQLite。
+1. 校验登录和项目权限，保存原件到对象目录；版本元数据进入选定数据库。
 2. 创建解析任务与 outbox，HTTP 返回 202；Dispatcher 向 Redis 发布，Celery 领取。
 3. Worker 校验原件哈希，解析并规范化为 ParsedDocument；状态、结果与事件持久化。
 4. 页面轮询恢复任务进度，按版本下载原件、查看结果与 Markdown；成功结果可交接给管理员旧工具。
 5. 失联租约和未领取消息由 Dispatcher 恢复；新版本不会覆盖旧结果。
-6. B07 要求清单抽取／确认后，经 `project_stages` 闸门进入评分对齐目录（`bid_versions`）、章节正文编辑／证据约束成章（`bid_sections`）、企业资产（`enterprise_assets`）、项目内关键词检索（`index_versions`）、响应矩阵（`requirement_responses`）、合规审查与审批审计（`compliance_*`／`audit_logs`）与模板化 DOCX／可选 PDF 导出；详见 [bid-pipeline](../implementation/bid-pipeline.md)。B08／B16 仅有迁库与演练骨架。
+6. B07 要求清单抽取／确认后，经 `project_stages` 闸门进入目录、章节、资产、检索、矩阵、审查审批及导出，详见 [bid-pipeline](../implementation/bid-pipeline.md)。B08 已具备双库运行、逐表校验迁移和独立恢复验证，正式生产切流与 B16 容量签字仍未执行。
 
 ### 保留的旧分析入口
 
@@ -76,8 +77,8 @@ FastAPI 使用单进程，Celery 默认并发 1；Dispatcher 独立运行。数�
 3. 文本转 Markdown，重建标题与章节，补充表格、图像与层级信息。
 4. 规则先生成项目画像和章节树，再召回商业、技术、资格、评分相关候选。
 5. 轻量模型可预筛资格和废标片段；主模型执行专项抽取。Markdown 为默认，强结构化模式为选项。
-6. 清洗重复条目、金额日期信息和模块输出，形成 SQLite 记录。
-7. 分片进入 SQLite FTS；启用向量时另写 Chroma，`chunk_embeddings` 记录映射。向量失败可回退关键词检索。
+6. 清洗重复条目、金额日期信息和模块输出，形成选定数据库记录。
+7. 分片进入 SQLite FTS 或 PostgreSQL pg_trgm 派生表；启用向量时另写 Chroma，`chunk_embeddings` 也走选定数据库。向量失败可回退关键词检索。
 8. 从项目条款和分片生成目录及章节草稿；浏览器编辑后可导出 Markdown。
 
 原 NDJSON 消息包含 `status`、`parsed`、`field_delta`／`field_done`、`done`／`error` 等实际代码定义的事件。它不是持久消息队列；浏览器断线后暂不支持从已确认偏移恢复。详见代码与 API 清单，不把 HTTP 流视为后台任务系统。
@@ -106,7 +107,7 @@ FastAPI 使用单进程，Celery 默认并发 1；Dispatcher 独立运行。数�
 
 依赖方向目标：`HTTP / Worker → Application Service → Domain / Repository Protocol → Infrastructure 实现`。
 
-先将数据库拆成 `repositories/projects.py`、`documents.py`、`knowledge.py`、`generation.py`，再引入 PostgreSQL 与 Alembic。解析器统一接口，Workflow 输出标准事件，由 HTTP 和任务 Worker 共用。
+PostgreSQL 与 Alembic 已经接入统一基础设施入口（详见 [B08](../implementation/b08-postgres.md)）；后续继续拆分旧业务清洗与数据访问，再按容量结果优化锁粒度。解析器统一接口，Workflow 输出标准事件，由 HTTP 和任务 Worker 共用。
 
 前端以 Vue 3 + TypeScript + Vite 为推荐升级方案；当前界面无需等重写才能容器运行。优先抽 API 客户端、项目状态与生成编辑器，再替换大文件，保持路径和业务结果可回归。
 

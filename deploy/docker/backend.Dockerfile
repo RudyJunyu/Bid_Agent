@@ -14,7 +14,8 @@ RUN --mount=type=cache,target=/root/.cache/pip pip install --timeout 120 --retri
     && mkdir -p /app/storage/data /app/storage/chroma /app/.cache \
     && chown -R bid:bid /app/storage /app/.cache
 COPY --chown=bid:bid backend /app/backend
-COPY --chown=bid:bid scripts/reindex.py /app/scripts/reindex.py
+COPY --chown=bid:bid scripts /app/scripts
+COPY --chown=bid:bid deploy/postgres /app/deploy/postgres
 USER bid
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \

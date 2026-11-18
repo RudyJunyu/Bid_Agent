@@ -41,8 +41,8 @@ def csrf_token(token: str) -> str:
 
 
 def bootstrap_identity() -> None:
-    with transaction() as conn:
-        conn.execute('INSERT OR IGNORE INTO users VALUES(?,?,?,?,?)',
+    with transaction(immediate=True) as conn:
+        conn.execute('INSERT INTO users VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING',
                      ('local', '__local__', 'disabled', 1, now()))
         if not env_bool('BID_AUTH_ENABLED'):
             return

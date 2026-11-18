@@ -30,7 +30,7 @@ def list_projects(user: Principal) -> list[dict]:
     with transaction() as conn:
         rows = conn.execute('''SELECT p.*, (SELECT role FROM project_members m WHERE m.project_id=p.id AND m.user_id=?) AS access_role,
             (SELECT count(*) FROM documents d WHERE d.project_id=p.id) AS document_count
-            FROM projects p WHERE ? OR EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=p.id AND m.user_id=?)
+            FROM projects p WHERE ?=1 OR EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=p.id AND m.user_id=?)
             ORDER BY p.created_at DESC''', (user.id, user.is_admin, user.id)).fetchall()
         return [dict(row) for row in rows]
 

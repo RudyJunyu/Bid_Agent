@@ -301,10 +301,10 @@ def extract_and_store(
             refine_requirements_with_llm,
         )
         if not llm_configured():
-            raise ValueError('未配置 LLM_API_KEY，无法精抽。请在 .env 填写硅基流动密钥后重建 api 容器。')
+            raise ValueError('未配置 LLM_API_KEY，无法精抽。请在 .env 填写 LLM_API_KEY 后重建 api 容器。')
         llm = build_requirement_llm(
-            vendor=llm_vendor or 'siliconflow',
-            model_name=llm_model or 'Qwen3-8B (轻量)',
+            vendor=llm_vendor or 'deepseek',
+            model_name=llm_model or 'DeepSeek V4.1 Flash',
         )
         items = refine_requirements_with_llm(
             project_id=project_id,

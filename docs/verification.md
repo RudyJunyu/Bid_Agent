@@ -1,5 +1,32 @@
 # 0.3.0 验证记录
 
+## 2026-11-18 19:21：PostgreSQL 切流实现与独立恢复验收
+
+本节是当前增量结果；下方 2026-11-02／11-06 记录保留为历史。没有迁移用户生产数据，也没有发布远程服务。仓库当前无 `.env` 或本地业务数据库，实际生产源库、目标部署与维护窗口仍待明确。
+
+| 当前检查 | 结果与范围 |
+|---|---|
+| PostgreSQL 全量 pytest | **69 passed**，Python 3.11.16，独立 PostgreSQL 17；同一套业务回归覆盖新旧业务、事务、任务与权限 |
+| SQLite 全量 pytest | **65 passed、4 skipped**；跳过的 4 项为真实 PostgreSQL 迁移／账号权限测试 |
+| 离线迁移 | 临时独立库验证 dry-run 回滚、正式导入、全部业务表行数／摘要、原件哈希、FTS 重建、事件序列继续递增、源库字节不变 |
+| 失败边界 | 非空目标、缺少停写声明、损坏原件、字段漂移拒绝；已插入数据随事务回滚；既有报告拒绝覆盖；断连报告不宣称已回滚 |
+| 应用账号 | 业务写入成功；public 建表／Alembic 修改失败；正常再次授权成功；已有 DDL 或版本表写权限时拒绝复用；实际 API 环境中 owner URL／密码为空 |
+| 搜索契约 | 知识库、项目、企业资产英文关键词大小写检索保持一致；旧分片 PostgreSQL 走 pg_trgm 与既有关键词评分 |
+| 最终容器与 HTTP 链路 | Python 3.12 后端镜像重建；六个常驻服务 healthy，migrate 退出 0；登录、上传、幂等解析、真实 Redis／Celery 消费、要求确认、目录／正文、矩阵、审查、DOCX 下载及正文检查通过 |
+| Linux 备份脚本 | `backup_data.py` 在 Linux helper 中实际停止演练业务服务，dump + storage + manifest，恢复此前服务；`drill_recovery.py --expect-db` 验证 3 个文件哈希及 dump 标识通过 |
+| 备份实际恢复 | 将脚本产物恢复至第三个独立项目／新数据库／新卷；重新授权应用账号并启动全栈；`verify_postgres_rollout.py --verify-state` 验证原件 SHA-256、导出 SHA-256、解析结果 ID 与 DOCX 正文一致 |
+| 静态与部署配置 | Ruff、前端／Electron 全部 JS `node --check`、默认与 PostgreSQL overlay 的 Compose config 通过 |
+
+独立环境：回归数据库容器 `bid-agent-pg-verify-20261118`（本机 55438）；端到端 `bid-agent-pg-rollout-20261118`（18097）；此前直接 PowerShell 恢复演练 `bid-agent-pg-restore-20261118`（18098）；脚本产物恢复 `bid-agent-pg-script-restore-20261118`（18099）。仅合成文档，关闭 LLM／MinerU，不调用付费模型。交付时保留 18097 演练服务运行，其余上述测试环境已停服、保留数据卷。测试角色需要 CREATEDB／CREATEROLE，禁止使用生产库。复现入口均已加入仓库；本地 `.work` 环境文件、ID 状态与备份不是交付依赖，重跑应使用自己的独立项目和测试配置。
+
+后端最终构建基于 Python 3.12 镜像摘要 `sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b`；PostgreSQL 镜像固定摘要见 `compose.postgres.yaml`。测试仍有 1 条既有 Starlette／httpx 弃用提示。GitHub Actions 新增 PostgreSQL job，本次未运行远程 CI。
+
+**未覆盖／阻断**：真实业务数据迁移、3 个脱敏项目人工验收、生产容量／锁等待／RTO 指标、HTTPS／监控告警／异地备份签字未完成；本轮未重做浏览器 UI 验收。Windows Python 子进程访问 Docker 命名管道仍被拒绝，本机备份脚本全程执行未通过；Linux 脚本和 Windows 直接 PowerShell 同等流程通过。审查批准与后续正文修改的绑定问题属于另一个上线缺口，本轮未改动。没有把小规模恢复成功当作整产品上线许可。
+
+操作步骤与回滚界限见 [B08](implementation/b08-postgres.md)。
+
+---
+
 日期：2026-11-02。以下结果在本次 B01–B06 改造提交前取得，未发布远程服务。Docker 联调使用独立 Compose 项目 `bid-agent-verify`、本机端口 18089 和独立命名卷，样本均为合成文档。本轮新增及修改的测试文件、冒烟和流程验证脚本按要求保留在本地，不包含在本次提交中；34 项结果对应本地完整测试集。
 
 ## 已通过的检查

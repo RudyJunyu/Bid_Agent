@@ -6,7 +6,6 @@ import os
 from bid_agent.compliance import CHECKER_VERSION, run_checks
 from bid_agent.compliance.types import CheckContext
 from bid_agent.core.identity import Principal
-from bid_agent.core.model_config import resolve_llm_selection
 from bid_agent.infrastructure.llm_client import LLM_Invoke
 from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses, reviews, stages
 
@@ -47,12 +46,7 @@ def create_review_run(
     if use_llm:
         if not os.getenv('LLM_API_KEY'):
             raise ValueError('未配置 LLM_API_KEY，无法启用 LLM 辅助审查')
-        model_id, base_url = resolve_llm_selection('siliconflow', 'Qwen3-8B (轻量)')
-        llm = LLM_Invoke(
-            model=model_id,
-            api_key=os.getenv('LLM_API_KEY'),
-            base_url=base_url or os.getenv('LLM_BASE_URL'),
-        )
+        llm = LLM_Invoke()
 
     ctx = CheckContext(
         project_id=project_id,

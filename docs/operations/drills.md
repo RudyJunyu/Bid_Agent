@@ -8,6 +8,8 @@
 
 本草稿只验证备份清单哈希；完整切流／RTO 需单独环境签字。
 
+2026-11-18：PostgreSQL 使用 `backup_data.py -f compose.yaml -f compose.postgres.yaml`，备份同时包含 custom dump 和对象目录。`drill_recovery.py --expect-db` 根据 manifest 检查数据库类型，拒绝空哈希清单、越界路径或缺失／损坏 dump。独立恢复后，可用 `verify_postgres_rollout.py --state-file <state.json> --verify-state --base-url <恢复环境/api>` 比较同一合成项目的原件、解析结果与 DOCX。此次已有小规模恢复验证，不等于正式 RTO／容量验收；完整步骤见 [B08](../implementation/b08-postgres.md)。
+
 ## 容量探测
 
 ```bash

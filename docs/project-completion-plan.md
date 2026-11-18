@@ -1,6 +1,6 @@
 # 招投标智能体完整实施方案
 
-版本：2026-11-05，更新至 0.3.0。B01–B06 的实现与验收边界见 [实施说明](implementation/b01-b06.md)。B07 要求清单与证据为草稿已落地；阶段闸门／目录／章节／响应矩阵／企业资产／关键词检索／证据成章／审查审批／模板化 DOCX 导出骨架已在 SQLite 上先行（`platform_migrations` v9），见 [bid-pipeline](implementation/bid-pipeline.md)。B08 仅有 inventory／schema 骨架（[b08-postgres](implementation/b08-postgres.md)）；B16 仅有演练脚本（[drills](operations/drills.md)）。本文其余完整验收指标及正式迁库切流仍属后续。产品行为可先在 SQLite 验收，正式 PostgreSQL 迁移仍以 B08 为准。
+版本：2026-11-18，当前 0.3.0。B01–B06 边界见 [实施说明](implementation/b01-b06.md)；B07 与投标闭环仍为需业务签字的骨架，见 [bid-pipeline](implementation/bid-pipeline.md)。B08 已具备 PostgreSQL／SQLite 双库运行、Alembic 基线、逐表校验的离线迁移、受限应用账号及独立备份恢复验证，见 [切流手册](implementation/b08-postgres.md)。尚未执行真实生产切流；B16 生产容量、RTO 与本文完整业务验收仍未完成。
 
 ## 1. 项目最终要交付什么
 
@@ -53,11 +53,11 @@
 |---|---|---|---|
 | 前端 | 静态 HTML／CSS／JavaScript | Vue 3 + TypeScript + Vite + Pinia | 复杂表单、表格、章节编辑拆组件，类型化接口 |
 | 后端 | FastAPI + Pydantic | 保留 FastAPI，统一应用服务与仓储 | 已有大量 Python 文档和 AI 能力，减少迁移成本 |
-| 数据库 | SQLite | PostgreSQL + SQLAlchemy 2 + Alembic | 并发事务、约束、版本迁移、权限字段 |
+| 数据库 | SQLite；可选 PostgreSQL + SQLAlchemy + Alembic | 按容量优化 PostgreSQL 锁粒度与类型 | 保留契约和迁移校验，初版仍串行写 |
 | 任务系统 | 解析已接入 Celery + Redis + outbox；旧分析仍请求内执行 | Celery + Redis | 解析／OCR／生成可重试、独立并发和超时 |
 | 文件存储 | 原件按内容哈希写入持久卷 | S3 兼容存储，开发可用 MinIO | 原件、解析中间件、附件、导出物独立持久化 |
 | 向量检索 | Chroma 可选 | 先保持接口；验证后选 PostgreSQL pgvector | 避免同时永久维护两个向量真源，统一权限过滤 |
-| 关键词检索 | SQLite FTS5 + 回退评分 | PostgreSQL 检索／中文分词，必要时再独立搜索引擎 | 先以召回评测决定，不先堆组件 |
+| 关键词检索 | SQLite FTS5／PostgreSQL pg_trgm + 关键词评分 | 中文分词与召回优化，必要时独立搜索引擎 | 以真实召回评测决定 |
 | LLM 接入 | 自有 OpenAI 兼容适配层 | 保留，增加能力与用量记录 | 模型供应商可替换，集中超时、重试、结构校验 |
 | Agent 编排 | 现有服务函数与独立示例 | 显式状态机优先 | 招投标流程需要可复核的确定步骤 |
 | 文档导出 | Markdown | python-docx／模板引擎 + 独立 LibreOffice 转换 Worker | 样式可控、生成与转换隔离 |
@@ -225,6 +225,8 @@ Embedding 模型、维度、切片规则变更时创建新索引版本，全量�
 业务记录使用稳定 ID，金额用 Decimal／numeric，时间统一 UTC 存储并以 Asia/Shanghai 展示；原始日期文本另存，防止模糊日期丢失。不能用字符串“万元”混入数值字段。
 
 ### 5.3 PostgreSQL 迁移执行顺序
+
+2026-11-18 实施补充：当前已实现的是停写后全量迁移、事务内试导入回滚和逐表摘要校验，不支持在线增量／双写。执行命令、schema 版本、账号分离和回滚窗口以 [B08 手册](implementation/b08-postgres.md) 为准；下列原始规划不能替代该操作手册。
 
 1. 建立 Repository 协议和 SQLite 实现，将现有业务调用迁出大文件。
 2. 创建 SQLAlchemy 模型与第一版 Alembic migration；主键、外键、非空、索引显式定义。
@@ -444,7 +446,8 @@ CI 执行静态检查、单元集成测试、容器构建、启动和 HTTP 冒�
 - [x] 原件／附件持久化存储和不可覆盖文档版本（本地对象存储）。
 - [x] 解析任务队列、outbox 补偿、恢复、取消与幂等。
 - [x] ParsedDocument 统一结构与文档工作台（目前章节级 block）。
-- [ ] PostgreSQL 迁移与规范化业务实体。
+- [x] PostgreSQL 运行、Alembic 基线、离线迁移逐表校验与受限应用账号。
+- [ ] 规范化业务实体、生产容量与真实数据切流验收。
 - [x] 登录、会话、项目 owner／editor／viewer 权限骨架。
 - [ ] 全业务审计、账户生命周期与权限生产加固。
 - [x] 标书目录与章节正文服务端保存（SQLite 草稿：同 `bid_version` 就地编辑；无章级独立历史快照）。
@@ -459,4 +462,4 @@ CI 执行静态检查、单元集成测试、容器构建、启动和 HTTP 冒�
 - [ ] 正式 PostgreSQL 切流与 Alembic 生产迁移（B08）。
 - [ ] 生产恢复／容量目标签字与发布审批（B16 完整验收）。
 
-B01–B07 与闭环草稿（含 B09–B15、B10／B12、B16 脚本与 B08 骨架）已在 SQLite 先行，限制与验证见实施说明与验证记录。下一步优先业务样例签字与正式迁库（B08），不要用迁库打断已打通的工作台主链。
+B01–B07 与闭环草稿支持两种数据库；B08 已具备运行和离线切流工具，独立合成数据演练不能代替生产切流。下一步仍需真实源库迁移报告、业务样例签字、审查结果与修改后正文的绑定加固、容量与恢复目标签字；详见验证记录。

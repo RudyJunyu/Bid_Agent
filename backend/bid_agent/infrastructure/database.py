@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""SQLite persistence demo for the bid agent."""
+"""Legacy business persistence through the shared database connection boundary."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from uuid import uuid4
 from bid_agent.analysis.cleaner import clean_analysis_dict, is_duplicate_text
 
 from bid_agent.core.settings import DB_PATH
+from bid_agent.infrastructure.db_connection import is_postgres, transaction, verify_schema
 
 
 KNOWLEDGE_TYPES = {
@@ -40,6 +41,9 @@ TABLE_METADATA_HEADERS = {
 
 
 def init_database(db_path: Path = DB_PATH) -> None:
+    if is_postgres():
+        verify_schema()
+        return
     db_path.parent.mkdir(parents=True, exist_ok=True)
     vector_index_result: dict[str, Any] = {}
     with _connect(db_path) as conn:
@@ -621,7 +625,7 @@ def save_analysis_result(
     parse_method: str = "",
     db_path: Path = DB_PATH,
 ) -> dict[str, Any]:
-    """Persist parsed sections and five extracted modules into SQLite demo tables."""
+    """Persist parsed sections and five extracted modules into the selected database."""
     init_database(db_path)
     analysis = clean_analysis_dict(analysis)
     now = _now()
@@ -732,7 +736,7 @@ def save_analysis_result(
         "document_id": document_id,
         "chunk_count": len(chunk_ids),
         "project_name": project_name,
-        "database_path": str(db_path),
+        "database_path": 'postgresql' if is_postgres() else str(db_path),
         "vector_index": vector_index_result,
     }
 
@@ -740,9 +744,12 @@ def save_analysis_result(
 def list_database_tables(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
     init_database(db_path)
     with _connect(db_path) as conn:
-        table_rows = conn.execute(
+        query = (
+            "SELECT table_name AS name FROM information_schema.tables WHERE table_schema=current_schema() ORDER BY table_name"
+            if is_postgres() else
             "select name from sqlite_master where type='table' and name not like 'sqlite_%' order by name"
-        ).fetchall()
+        )
+        table_rows = conn.execute(query).fetchall()
         output = []
         for row in table_rows:
             name = row["name"]
@@ -753,14 +760,8 @@ def list_database_tables(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
 
 @contextmanager
 def _connect(db_path: Path) -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(db_path, timeout=30)
-    conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA foreign_keys=ON')
-    try:
-        with conn:
-            yield conn
-    finally:
-        conn.close()
+    with transaction(db_path, immediate=is_postgres()) as conn:
+        yield conn
 
 
 def quote_identifier(name: str) -> str:

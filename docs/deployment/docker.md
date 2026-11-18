@@ -1,6 +1,6 @@
 # Docker 部署与运维手册
 
-0.3.0 使用五个服务：web（页面／反代）、api（业务与数据库初始化）、redis（消息投递）、worker（解析）、dispatcher（outbox 投递与任务恢复）。SQLite、原件和可选 Chroma 位于共享命名卷。仍是单机部署，没有 PostgreSQL；不能直接跨主机扩容。
+0.3.0 默认使用 web、api、redis、worker、dispatcher 五服务与 SQLite。PostgreSQL 部署额外加载 `compose.postgres.yaml`，增加 postgres 和一次性 migrate，采用独立 schema owner 与受限应用账号。原件和可选 Chroma 仍在本地共享卷，仍按单主机部署；不能直接跨主机扩容。配置、离线切流和恢复步骤以 [B08 手册](../implementation/b08-postgres.md) 为准。
 
 ## 1. 环境与镜像
 
@@ -90,9 +90,9 @@ BID_COOKIE_SECURE=false
 | `BID_AUTH_ENABLED` | `false` | 团队访问设置 true |
 | `BID_ADMIN_USERNAME`／`BID_ADMIN_PASSWORD` | 空 | 首次认证启动的管理员；已存在时不重置 |
 | `BID_COOKIE_SECURE` | `false` | HTTPS 时 true |
-| `LLM_API_KEY` | 空 | 模型供应商密钥 |
-| `LLM_MODEL_ID` | 空 | 供应商实际模型 ID，不能仅填界面展示名 |
-| `LLM_BASE_URL` | 空 | 兼容接口服务地址 |
+| `LLM_API_KEY` | 空 | 各部署自己的模型密钥，不提交到仓库 |
+| `LLM_MODEL_ID` | `deepseek-flash` | 模板默认 DeepSeek V4.1 Flash；须填供应商真实模型 ID |
+| `LLM_BASE_URL` | `https://api.deepseek.com` | 模板默认的 OpenAI 兼容地址 |
 | `LLM_TIMEOUT` | `180` | 模型超时秒数 |
 | `LLM_MAX_CONCURRENCY` | `2` | 同步分析并发参数 |
 | `LLM_STREAM_MAX_CONCURRENCY` | `4` | 流式模块并发参数 |
@@ -107,7 +107,7 @@ BID_COOKIE_SECURE=false
 | `RERANKER_MODEL_ID` | `BAAI/bge-reranker-v2-m3` | 重排模型 |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | 模型仓库镜像，与 Docker 镜像站不同 |
 
-资格预筛、结构化输出、MinerU 分页参数继续保留于 `.env.example`。模型界面选项会覆盖本次请求的模型选择，但不会改变其他请求的全局配置；已有供应商选择表只实现了 SiliconFlow 映射，其他供应商通过默认环境配置或后续适配接入。
+资格预筛、结构化输出、MinerU 分页参数继续保留于 `.env.example`。模型界面选项会覆盖本次请求的模型选择，但不会改变其他请求的全局配置。供应商选择表现支持 DeepSeek 官方接口（`deepseek-flash`）和硅基流动。密钥、令牌和数据库密码都来自本机 `.env`，克隆仓库的人需要各自填写。
 
 Compose 强制设置容器内 `BID_DB_PATH=/app/storage/data/bid_agent.db`、`CHROMA_PERSIST_DIR=/app/storage/chroma`、`HF_HOME=/app/.cache/huggingface`、`BID_ROOT_PATH=/api`。不要把宿主机 Windows 路径写入容器环境。
 
@@ -188,11 +188,13 @@ docker compose up -d --wait
 
 ```bash
 python scripts/backup_data.py
+# PostgreSQL 部署：
+python scripts/backup_data.py -f compose.yaml -f compose.postgres.yaml
 ```
 
 脚本识别当前项目运行中的 web／dispatcher／worker／api，停止所有业务写入，复制 `/app/storage`，生成 SHA-256 清单，并恢复此前运行的服务。默认输出 `backups/UTC时间/`。备份期间服务短暂不可用，必须在可接受窗口执行。
 
-备份包含 SQLite 和原件 objects；不包含 `.env`、模型缓存和 Redis 卷。Redis 投递可由数据库 outbox 恢复，恢复任务可能等待租约／重投递窗口。密钥另行保管；模型缓存可以重新下载，业务数据必须异地保存。脚本失败时不把不完整目录视作有效备份。
+SQLite 备份包含数据库和原件 objects；PostgreSQL 备份还必须包含 `postgres.dump`，仅复制 storage 不足以恢复。两者都不包含 `.env`、模型缓存和 Redis 卷。Redis 投递可由数据库 outbox 恢复。密钥另行保管；脚本失败时不能把不完整目录视作有效备份。`drill_recovery.py --expect-db` 按 manifest 的数据库类型检查 SQLite 文件或有哈希覆盖的 PostgreSQL custom dump。
 
 恢复建议先使用一个**新 Compose 项目和新卷**演练，避免覆盖当前数据。PowerShell 示例：
 
@@ -201,7 +203,7 @@ $env:BID_HTTP_PORT = '18080'
 docker compose -p bid-agent-restore create
 # 将下面目录替换成一次完成且校验过 manifest 的备份。
 docker compose -p bid-agent-restore cp .\backups\20261102T080000Z\storage\. api:/app/storage/
-docker compose -p bid-agent-restore run --rm --no-deps --user 0 api chown -R 10001:10001 /app/storage
+docker compose -p bid-agent-restore run --rm --no-deps --user 0 --cap-add CHOWN --cap-add DAC_OVERRIDE api chown -R 10001:10001 /app/storage
 docker compose -p bid-agent-restore up -d --wait
 Invoke-RestMethod http://127.0.0.1:18080/api/ready
 Remove-Item Env:BID_HTTP_PORT
@@ -220,7 +222,7 @@ Remove-Item Env:BID_HTTP_PORT
 5. 检查 health、ready、项目列表、知识库和一份样本解析。
 6. 回滚时使用上一镜像；涉及数据库结构变化则按迁移文档恢复对应备份。
 
-当前 schema 由 API 启动时追加创建，platform_migrations 记录当前版本 1，尚无 Alembic 版本迁移。因此这一版不支持未经检查的数据库结构降级，也不应部署多个 API 实例同时初始化同一数据库。
+SQLite schema 仍由 API 追加维护，当前 platform_migrations v9。PostgreSQL 使用显式 Alembic `b08_0001`，API 不执行 DDL；部署 overlay 在应用启动前完成 migrate。禁止对旧草稿／非空库直接 stamp。PostgreSQL 已接收新写入后不能直接切回旧 SQLite；回滚边界见 B08 手册。
 
 ## 8. 排错与验证
 

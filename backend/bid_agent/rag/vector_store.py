@@ -279,11 +279,8 @@ def _rerank_scores(query: str, documents: list[str]) -> list[float]:
 
 def _load_project_chunks(project_id: str, db_path: Path) -> list[dict[str, Any]]:
     init_database(db_path)
-    import sqlite3
-
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
+    from bid_agent.infrastructure.db_connection import transaction
+    with transaction(db_path) as conn:
         rows = conn.execute(
             """
             select *
@@ -294,8 +291,6 @@ def _load_project_chunks(project_id: str, db_path: Path) -> list[dict[str, Any]]
             (project_id,),
         ).fetchall()
         return [dict(row) for row in rows]
-    finally:
-        conn.close()
 
 
 def _load_chunks_for_search(
@@ -304,11 +299,8 @@ def _load_chunks_for_search(
     db_path: Path,
 ) -> list[dict[str, Any]]:
     init_database(db_path)
-    import sqlite3
-
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
+    from bid_agent.infrastructure.db_connection import transaction
+    with transaction(db_path) as conn:
         if project_id:
             rows = conn.execute(
                 """
@@ -329,8 +321,6 @@ def _load_chunks_for_search(
                 """
             ).fetchall()
         return [dict(row) for row in rows]
-    finally:
-        conn.close()
 
 
 def _search_project_chunks_sqlite_fallback(
@@ -407,6 +397,11 @@ def _search_project_chunks_fts(
     item_type: str | None,
     top_k: int,
 ) -> list[dict[str, Any]]:
+    from bid_agent.infrastructure.db_connection import is_postgres
+    if is_postgres():
+        return _search_project_chunks_postgres(
+            query, project_id=project_id, module=module, item_type=item_type, top_k=top_k,
+        )
     match_query = _fts_match_query(query)
     if not match_query:
         return []
@@ -464,6 +459,48 @@ def _search_project_chunks_fts(
             }
         )
     return output
+
+
+def _search_project_chunks_postgres(query, *, project_id, module, item_type, top_k):
+    """Chinese substring candidates backed by pg_trgm, with existing lexical ranking."""
+    from bid_agent.infrastructure.db_connection import transaction
+    terms = _query_terms(query)
+    if not terms:
+        return []
+    clauses = []
+    params = []
+    for column, value in [('project_id', project_id), ('module', module), ('item_type', item_type)]:
+        if value:
+            clauses.append(f'f.{column}=?')
+            params.append(value)
+    matches = []
+    for term in terms[:20]:
+        # Treat user wildcard characters literally; ? remains a bound parameter.
+        pattern = '%' + term.replace('!', '!!').replace('%', '!%').replace('_', '!_') + '%'
+        matches.append("(f.content ILIKE ? ESCAPE '!' OR f.title_path ILIKE ? ESCAPE '!')")
+        params.extend([pattern, pattern])
+    clauses.append('(' + ' OR '.join(matches) + ')')
+    params.extend([query, query, max(200, top_k)])
+    with transaction() as conn:
+        rows = conn.execute(
+            f'''SELECT c.* FROM document_chunks_fts f JOIN document_chunks c ON c.id=f.chunk_id
+                WHERE {' AND '.join(clauses)}
+                ORDER BY GREATEST(similarity(f.content, ?), similarity(f.title_path, ?)) DESC, c.id
+                LIMIT ?''', params,
+        ).fetchall()
+    output = []
+    for row in rows:
+        chunk = dict(row)
+        metadata = _chroma_metadata(chunk)
+        document = _chunk_document(chunk)
+        score = _lexical_score(query=query, terms=terms, document=document, metadata=metadata)
+        if score > 0:
+            output.append({
+                'rank': 0, 'vector_id': '', 'chunk_id': metadata['chunk_id'], 'distance': None,
+                'lexical_score': score, 'document': document, 'metadata': metadata, 'source': 'postgresql_trigram',
+            })
+    output.sort(key=lambda item: item['lexical_score'], reverse=True)
+    return output[:max(1, top_k)]
 
 
 def _fts_match_query(query: str) -> str:
@@ -677,11 +714,9 @@ def _record_chunk_embeddings(
     vector_store: str,
     db_path: Path,
 ) -> None:
-    import sqlite3
-
+    from bid_agent.infrastructure.db_connection import transaction
     now = datetime.now().replace(microsecond=0).isoformat()
-    conn = sqlite3.connect(db_path)
-    try:
+    with transaction(db_path, immediate=True) as conn:
         for chunk_id, vector_id, dim in vector_ids:
             conn.execute("delete from chunk_embeddings where chunk_id = ? and vector_store = ?", (chunk_id, vector_store))
             conn.execute(
@@ -692,9 +727,6 @@ def _record_chunk_embeddings(
                 """,
                 (f"emb_{uuid4().hex}", chunk_id, embedding_model, dim, vector_store, vector_id, now),
             )
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def _chunk_document(chunk: dict[str, Any]) -> str:

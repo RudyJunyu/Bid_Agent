@@ -1,11 +1,11 @@
 """Additive schema for project access, immutable documents and durable jobs."""
 import sqlite3
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
 from bid_agent.core.settings import DB_PATH
+from bid_agent.infrastructure.db_connection import transaction, is_postgres, verify_schema
 
 
 def now() -> str:
@@ -16,21 +16,10 @@ def new_id(prefix: str) -> str:
     return f'{prefix}_{uuid4().hex}'
 
 
-@contextmanager
-def transaction(db_path: Path = DB_PATH, *, immediate: bool = False):
-    connection = sqlite3.connect(db_path, timeout=30)
-    connection.row_factory = sqlite3.Row
-    connection.execute('PRAGMA foreign_keys=ON')
-    try:
-        if immediate:
-            connection.execute('BEGIN IMMEDIATE')
-        with connection:
-            yield connection
-    finally:
-        connection.close()
-
-
 def init_platform_schema(db_path: Path = DB_PATH) -> None:
+    if is_postgres():
+        verify_schema()
+        return
     with transaction(db_path) as conn:
         conn.execute('PRAGMA journal_mode=WAL')
         conn.executescript('''

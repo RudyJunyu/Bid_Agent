@@ -23,7 +23,8 @@ def list_knowledge_entries(
     if query:
         like = f"%{query}%"
         where.append(
-            "(title like ? or tags like ? or date_text like ? or files like ? or content like ? or notes like ?)"
+            "(LOWER(title) LIKE LOWER(?) OR LOWER(tags) LIKE LOWER(?) OR LOWER(date_text) LIKE LOWER(?) "
+            "OR LOWER(files) LIKE LOWER(?) OR LOWER(content) LIKE LOWER(?) OR LOWER(notes) LIKE LOWER(?))"
         )
         params.extend([like, like, like, like, like, like])
     if where:

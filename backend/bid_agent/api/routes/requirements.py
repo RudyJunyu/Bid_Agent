@@ -19,10 +19,10 @@ router = APIRouter(prefix='/v1', tags=['requirements'])
 class ExtractBody(BaseModel):
     job_id: str | None = Field(default=None, description='成功的解析任务 ID；缺省时使用该版本最近一次成功解析')
     use_llm: bool = Field(default=False, description='规则抽取后是否用 LLM 精抽补全／纠正')
-    llm_vendor: str | None = Field(default='siliconflow', description='模型供应商；默认硅基流动')
+    llm_vendor: str | None = Field(default='deepseek', description='模型供应商；默认 DeepSeek 官方接口')
     llm_model: str | None = Field(
-        default='Qwen3-8B (轻量)',
-        description='前端展示名或供应商模型 ID；默认 Qwen3-8B 轻量试验',
+        default='DeepSeek V4.1 Flash',
+        description='前端展示名或供应商模型 ID；默认 DeepSeek V4.1 Flash（deepseek-flash）',
     )
 
 

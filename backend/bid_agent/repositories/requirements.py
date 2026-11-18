@@ -50,6 +50,8 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
                 ),
             )
             saved.append(item_id)
+        if not saved:
+            return []
         rows = conn.execute(
             f'''SELECT * FROM requirement_items WHERE id IN ({','.join('?' for _ in saved)})
                 ORDER BY category, created_at''',

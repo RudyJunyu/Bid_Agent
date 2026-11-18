@@ -14,10 +14,16 @@ os.environ['RERANKER_ENABLED'] = 'false'
 os.environ['BID_ALLOW_SERVER_PATHS'] = 'false'
 os.environ['LLM_API_KEY'] = ''
 os.environ['MINERU_API_TOKEN'] = ''
+# Never inherit a developer's production DATABASE_URL from their shell/.env.
+# PostgreSQL regression requires an explicitly selected disposable database.
+os.environ['DATABASE_URL'] = os.getenv('BID_TEST_DATABASE_URL', '')
 
 
 @pytest.fixture(scope='session')
 def client():
+    if os.environ['DATABASE_URL']:
+        from bid_agent.infrastructure.db_migrations import upgrade
+        upgrade()
     from fastapi.testclient import TestClient
     from bid_agent.main import app
     with TestClient(app) as client:

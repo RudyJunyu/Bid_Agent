@@ -160,7 +160,8 @@ def list_assets(
             params.append(status)
         if query:
             like = f'%{query.strip()}%'
-            clauses.append('(title LIKE ? OR subject_name LIKE ? OR certificate_no LIKE ? OR issuer LIKE ?)')
+            clauses.append('(LOWER(title) LIKE LOWER(?) OR LOWER(subject_name) LIKE LOWER(?) '
+                           'OR LOWER(certificate_no) LIKE LOWER(?) OR LOWER(issuer) LIKE LOWER(?))')
             params.extend([like, like, like, like])
         params.append(limit)
         rows = conn.execute(

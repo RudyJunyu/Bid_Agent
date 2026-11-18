@@ -2,9 +2,9 @@
 
 Bid Agent 面向招投标文档的整理、解析与辅助编写，将项目、招标原件、修订版本和解析任务集中到浏览器工作台。上传后由后台处理，刷新页面或重启容器后，仍可查看原件、任务历史和已保存的解析结果。
 
-在文档工作台之外，项目保留了条款抽取、知识库、证据检索、目录及章节草稿工具。通过配置兼容 OpenAI 的模型接口和可选 MinerU 服务，可以继续进行智能分析与辅助编写。
+在文档工作台之外，项目保留了条款抽取、知识库、证据检索、目录及章节草稿工具。模板默认使用 DeepSeek 官方接口上的 V4.1 Flash；填入自己的 API 密钥后可做智能分析。扫描件可再配置自己的 MinerU 令牌。
 
-> **当前版本：0.3.0。** 文档与后台解析、B07 要求清单草案已落地；工作台另有阶段闸门、评分对齐目录、合规审查与同步 DOCX 导出骨架。完整标书协同、PDF Worker 与 PostgreSQL 仍属后续计划。
+> **当前版本：0.3.0。** 文档与后台解析、B07 要求清单及投标闭环骨架已落地。支持 SQLite／PostgreSQL，具备 Alembic、离线迁库和备份恢复路径；生产切流须按 [B08 手册](docs/implementation/b08-postgres.md) 验收。完整标书协同与独立 PDF Worker 仍属后续。
 
 AI 与协作者请先读根目录 [AGENTS.md](AGENTS.md)（结构、约定、验证与安全边界）；文档总入口见 [文档导航](docs/文档导航.md)。
 
@@ -44,7 +44,8 @@ Bid_Agent/
 ├── docs/                       # 方案、架构、实施、部署、验证、样例招标文件
 ├── archives/                   # 历史迁移包（非开发基线）
 ├── storage/                    # 本地／Compose 数据挂载点（gitignore）
-├── compose.yaml                # web／api／worker／dispatcher／redis
+├── compose.yaml                # web／api／worker／dispatcher／redis（默认 SQLite）
+├── compose.postgres.yaml       # PostgreSQL overlay：postgres + migrate
 ├── AGENTS.md                   # AI／协作者仓库指南
 ├── pyproject.toml
 └── .env.example
@@ -82,6 +83,10 @@ Bid_Agent/
 
 管理员可以从工作台的成功解析结果进入原工具核对正文。后续分析仍沿用原有入库流程，尚未与新文档版本形成字段级证据关联；生成内容需要人工核对。
 
+### PostgreSQL 部署与迁库
+
+设置 `DATABASE_URL` 后，新旧业务、任务与认证统一使用 PostgreSQL；连接异常不会回退 SQLite。通过 `compose.yaml` 加 `compose.postgres.yaml` 部署，迁移使用独立 owner，应用使用受限账号。已有 SQLite 数据先停写冷备，再试导入／逐表校验和正式导入；备份包含 PostgreSQL dump 与对象目录。具体配置、命令和回滚边界见 [切流手册](docs/implementation/b08-postgres.md)。默认启动方式仍为 SQLite。
+
 ### 登录与项目权限
 
 - **本机模式**：默认只绑定 `127.0.0.1`，以单用户管理员模式使用。
@@ -114,7 +119,7 @@ flowchart LR
     User[浏览器 / 可选 Electron] --> Web[Nginx · web]
     Web -->|/api| API[FastAPI · api]
     API -->|原件保存 / 下载| Files[(原件持久卷)]
-    API -->|项目 / 版本 / 任务 / outbox| DB[(SQLite WAL)]
+    API -->|项目 / 版本 / 任务 / outbox| DB[(SQLite 或 PostgreSQL)]
     DB --> Dispatcher[outbox · dispatcher]
     Dispatcher --> Redis[(Redis)]
     Redis --> Worker[Celery · worker]
@@ -125,9 +130,11 @@ flowchart LR
     Legacy --> AI[可选 LLM / 向量检索]
 ```
 
-默认部署包含 **web、api、redis、worker、dispatcher 五个服务**，只有 web 发布宿主机端口。浏览器通过同源 `/api` 访问后端，API、Worker 和 Dispatcher 共用应用镜像及业务数据卷。
+默认 `docker compose` 包含 **web、api、redis、worker、dispatcher 五个服务**，数据库是 SQLite，只有 web 发布宿主机端口。浏览器通过同源 `/api` 访问后端，API、Worker 和 Dispatcher 共用应用镜像及业务数据卷。
 
-任务状态与 outbox 保存在 SQLite 中，Redis 负责消息投递。消息发布失败或 Worker 失联时，Dispatcher 根据数据库记录重新投递；任务结果不依赖浏览器长连接。
+加上 `compose.postgres.yaml` 后，额外启动本机容器里的 PostgreSQL 和一次性迁移。数据库不映射到宿主机端口。连接串里的主机名 `postgres` 是 Compose 服务名，不是另一台云数据库。
+
+任务状态与 outbox 保存在所选数据库中，Redis 负责消息投递。消息发布失败或 Worker 失联时，Dispatcher 根据数据库记录重新投递；任务结果不依赖浏览器长连接。
 
 ### 核心技术栈
 
@@ -135,7 +142,7 @@ flowchart LR
 | ----------- | ----------------------------------------- | ---------------------------------------- |
 | Web 界面    | HTML、CSS、JavaScript                     | 文档工作台、解析结果与原分析界面         |
 | 后端 API    | Python、FastAPI、Pydantic                 | 请求校验、登录、项目权限和业务接口       |
-| 数据访问    | Repository、SQLite WAL                    | 项目、知识、版本、任务、事件和 outbox    |
+| 数据访问    | Repository、SQLite WAL 或 PostgreSQL      | 项目、知识、版本、任务、事件和 outbox    |
 | 任务系统    | Celery、Redis、独立 Dispatcher            | 消息投递、后台执行、心跳与恢复           |
 | 原件存储    | LocalObjectStore、SHA-256                 | 持久化原件、内容寻址和下载校验           |
 | 文档处理    | pdfplumber、PyMuPDF、docx2python          | 本地 PDF／DOCX 解析与结构转换            |
@@ -144,7 +151,7 @@ flowchart LR
 | 部署        | Docker Compose、Nginx、DaoCloud 镜像      | 五服务运行、同源代理、健康检查与日志轮转 |
 | 桌面外壳    | Electron                                  | 打开同一网页，不单独启动 Python 后端     |
 
-当前采用单机 SQLite，默认 API 单进程、Worker 并发为 1。PostgreSQL、S3 和多主机扩容属于后续阶段，详见[架构说明](docs/architecture/overview.md)。
+默认 API 单进程、Worker 并发为 1。PostgreSQL 已可在单机 Compose 中运行；S3 和多主机扩容尚未验收，详见[架构说明](docs/architecture/overview.md)。
 
 ## 快速开始
 
@@ -207,7 +214,7 @@ docker compose up -d --build --wait --wait-timeout 180
 | API 文档         | http://127.0.0.1:8080/api/docs   |
 | API 就绪检查     | http://127.0.0.1:8080/api/ready  |
 
-端口由 `.env` 的 `BID_HTTP_PORT` 控制，以启动终端输出为准。本次本机验证因 8080 无法绑定，使用了 **http://127.0.0.1:18089/**；新部署模板默认仍为 8080。
+端口由 `.env` 的 `BID_HTTP_PORT` 控制，模板默认是 8080。上面的脚本启动使用 SQLite。没有旧业务库、希望直接用 PostgreSQL 时，按下一节配置后再启动。
 
 ### 启动成功后的终端
 
@@ -218,14 +225,14 @@ SERVICE       STATUS                    PORTS
 api           Up ... (healthy)          8000/tcp
 dispatcher    Up ... (healthy)          8000/tcp
 redis         Up ... (healthy)          6379/tcp
-web           Up ... (healthy)          127.0.0.1:18089->8080/tcp
+web           Up ... (healthy)          127.0.0.1:8080->8080/tcp
 worker        Up ... (healthy)          8000/tcp
 
 ============================================================
   BID AGENT | READY
   web / api / worker / dispatcher / redis: healthy
-  Workspace : http://127.0.0.1:18089/
-  API docs  : http://127.0.0.1:18089/api/docs
+  Workspace : http://127.0.0.1:8080/
+  API docs  : http://127.0.0.1:8080/api/docs
   Next: Create project -> Upload original -> View parse result
   Logs: docker compose logs -f --tail 100 api worker dispatcher
 ============================================================
@@ -240,9 +247,51 @@ worker        Up ... (healthy)          8000/tcp
 5. 上传修订稿时，在“保存到”中选择原文档，系统新增 v2 并保留 v1。澄清和附件可设置类型及关联文档。
 6. 管理员需要继续分析时，点击“进入原工具核对”。
 
+### 全新安装 PostgreSQL
+
+不需要在操作系统里单独安装 PostgreSQL。Docker 会拉取数据库镜像，并在项目网络里用服务名 `postgres` 启动。没有旧数据时也不做迁库。
+
+`.env` 被 Git 忽略，不会出现在 GitHub 上。每个克隆仓库的人复制模板后，填写自己的密钥和密码，数据也在自己的机器上。
+
+Windows PowerShell：
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Linux／macOS：
+
+```bash
+cp .env.example .env
+```
+
+然后至少改这些项。三组密码使用不同的随机字母数字串；密码里若有保留字符，写入 URL 前要编码：
+
+```dotenv
+POSTGRES_USER=bid_owner
+POSTGRES_DB=bid_agent
+POSTGRES_PASSWORD=自己的数据库管理密码
+
+BID_MIGRATION_DATABASE_URL=postgresql+psycopg://bid_owner:自己的数据库管理密码@postgres:5432/bid_agent
+DATABASE_URL=postgresql+psycopg://bid_app:自己的数据库应用密码@postgres:5432/bid_agent
+
+BID_AUTH_ENABLED=true
+BID_ADMIN_USERNAME=admin
+BID_ADMIN_PASSWORD=自己的网页登录密码
+BID_COOKIE_SECURE=false
+```
+
+`LLM_API_KEY` 填自己的 DeepSeek 密钥。`MINERU_API_TOKEN` 只在使用远程解析时填写。向量、重排和搜索保持模板里的关闭状态即可。
+
+```powershell
+docker compose -f compose.yaml -f compose.postgres.yaml up -d --build --wait --wait-timeout 180
+```
+
+打开 http://127.0.0.1:8080/ 。`/api/ready` 应返回 `database=postgresql`。迁移容器成功后退出码为 0，不需要一直保持运行。此后查看状态、日志和备份时，命令都要带上同样的两个 `-f` 文件。已有 SQLite 业务数据不能用空库代替，按 [切流手册](docs/implementation/b08-postgres.md) 停写后再导入。
+
 ## 配置说明
 
-配置模板位于 [.env.example](.env.example)。修改后执行 `docker compose up -d --force-recreate --wait --wait-timeout 180`，让容器重新读取配置。
+配置模板位于 [.env.example](.env.example)。修改后按当前部署方式重新创建容器，SQLite 用 `docker compose up -d --force-recreate --wait --wait-timeout 180`，PostgreSQL 再加 `-f compose.postgres.yaml`。只执行 `restart` 不会读入新的环境变量。
 
 ### 常用环境变量
 
@@ -257,8 +306,10 @@ worker        Up ... (healthy)          8000/tcp
 | `BID_ADMIN_PASSWORD`                              | 空                       | 首次管理员密码，长度 12–256 字符                   |
 | `BID_COOKIE_SECURE`                               | `false`                | 浏览器使用 HTTPS 时设置为 `true`                  |
 | `BID_REDIS_URL`                                   | `redis://redis:6379/0` | 后台任务消息代理地址                                |
-| `LLM_API_KEY`／`LLM_MODEL_ID`／`LLM_BASE_URL` | 空                       | 智能分析使用的模型凭据、模型 ID 和接口地址          |
-| `MINERU_API_TOKEN`                                | 空                       | 远程 MinerU 解析凭据                                |
+| `LLM_MODEL_ID`                                    | `deepseek-flash`       | DeepSeek V4.1 Flash 的官方模型 ID                   |
+| `LLM_BASE_URL`                                    | `https://api.deepseek.com` | DeepSeek 的 OpenAI 兼容接口地址                  |
+| `LLM_API_KEY`                                     | 空                       | 自己的模型密钥；留在本机 `.env`，不提交             |
+| `MINERU_API_TOKEN`                                | 空                       | 自己的远程 MinerU 令牌；不用远程解析可留空          |
 | `BID_VECTOR_STORE_ENABLED`                        | `false`                | 是否启用向量检索能力                                |
 | `RERANKER_ENABLED`                                | `false`                | 是否启用本地重排模型                                |
 
@@ -266,15 +317,9 @@ worker        Up ... (healthy)          8000/tcp
 
 ### 模型与解析能力
 
-**本地解析无需密钥。** 如需智能分析，在 `.env` 中填写供应商提供的兼容接口配置，将下方占位值替换为实际值：
+**本地解析无需密钥。** 模板里的模型展示名是 `DeepSeek V4.1 Flash`，接口 ID 是 `deepseek-flash`，地址是 `https://api.deepseek.com`。智能分析只需要把自己的密钥填进 `LLM_API_KEY`。旧分析页也可以改选硅基流动上的其他模型；选那些模型时要同时把厂商改回硅基流动，并使用对应供应商的密钥和地址。
 
-```dotenv
-LLM_API_KEY=your-api-key
-LLM_MODEL_ID=your-model-id
-LLM_BASE_URL=https://your-provider.example/v1
-```
-
-使用远程 MinerU 时配置 `MINERU_API_TOKEN`。本地 OCR、Docling、Chroma 等能力需选择 full 镜像，按需启用配置并准备模型；仅切换镜像目标不会自动启用全部能力。
+使用远程 MinerU 时配置自己的 `MINERU_API_TOKEN`。本地 OCR、Docling、Chroma 等能力需选择 full 镜像，按需启用配置并准备模型；仅切换镜像目标不会自动启用全部能力。DeepSeek 该模型默认开启思考模式，长文档精抽可能更慢。
 
 ### 团队账号与项目角色
 
@@ -301,9 +346,10 @@ BID_ADMIN_PASSWORD=replace-with-a-unique-password
 
 | 默认命名卷                | 保存内容                               |
 | ------------------------- | -------------------------------------- |
-| `bid-agent_bid-data`    | SQLite、原件 objects、可选 Chroma 数据 |
-| `bid-agent_queue-data`  | Redis AOF 消息持久化                   |
-| `bid-agent_model-cache` | 模型下载缓存                           |
+| `bid-agent_bid-data`      | 原件 objects、可选 Chroma；SQLite 部署时还有数据库文件 |
+| `bid-agent_postgres-data` | PostgreSQL 数据目录；只有加载 overlay 时存在           |
+| `bid-agent_queue-data`    | Redis AOF 消息持久化                                   |
+| `bid-agent_model-cache`   | 模型下载缓存                                           |
 
 卷名前缀随 Compose 项目名变化。宿主机 `storage/` 用于本地开发，与 Docker 命名卷不是同一位置。
 
@@ -312,7 +358,7 @@ BID_ADMIN_PASSWORD=replace-with-a-unique-password
 ### 常用命令
 
 ```bash
-# 查看五个服务的状态
+# 查看服务状态。PostgreSQL 部署请在前面加上 -f compose.yaml -f compose.postgres.yaml
 docker compose ps
 
 # 跟踪业务日志
@@ -367,11 +413,12 @@ Electron 默认连接 `http://127.0.0.1:8080`，使用其他端口时通过 `BID
 | B01–B03   | Repository、授权原件存储、文档版本与澄清附件关系  | 已实现 |
 | B04–B06   | 任务表、outbox、Worker、后台解析与统一结果结构    | 已实现 |
 | 配套工作台 | 登录与项目角色、文档列表、任务进度、结果和下载    | 已实现 |
-| B07–B10   | 字段级证据、PostgreSQL 迁移、企业资产与检索评测   | 计划中 |
-| B11–B13   | 标书／章节版本、证据约束生成与响应矩阵            | 计划中 |
-| B14–B16   | 正式 DOCX／PDF 导出、审查审批、生产恢复与容量验收 | 计划中 |
+| B07       | 六类要求清单、证据定位与可选 LLM 精抽            | 草案已落地 |
+| B08       | PostgreSQL 运行、Alembic、离线迁库与备份          | 已实现；生产切流未执行 |
+| 闭环骨架  | 闸门、目录、章节、矩阵、资产、检索、审查、DOCX   | 骨架已落地 |
+| B14–B16   | 正式排版与 PDF、生产恢复和容量验收                | 未签字 |
 
-本地验证已覆盖 34 项回归测试，以及真实 Docker 队列、浏览器操作、容器重建、Redis 中断和 Worker 强制终止后的恢复。测试范围及保留在本地的测试文件说明见[验证记录](docs/verification.md)。
+当前验证记录中，PostgreSQL 全量 pytest 为 69 项通过，SQLite 为 65 项通过、4 项跳过。另有真实 Docker 队列、浏览器操作、容器重建、Redis 中断和 Worker 强制终止后的恢复。范围和尚未覆盖项见[验证记录](docs/verification.md)。
 
 当前解析结构以章节为主要粒度；未提供真实页码或坐标的解析器会保留空值并提示。扫描件、复杂表格和真实 LLM／MinerU 的质量仍需业务样本评测；full 镜像的完整推理能力尚未实测验收。
 
@@ -385,7 +432,8 @@ Electron 默认连接 `http://127.0.0.1:8080`，使用其他端口时通过 `BID
 | 自动解析提示 MinerU 错误？        | 多为扫描件或缺文本层；配置 `MINERU_API_TOKEN`，或对有文字层 PDF 用本地解析／重试（0.3.0 后自动默认本地）。 |
 | 点了取消为何仍在处理？            | 运行中的解析需等待当前调用结束再丢弃结果；取消不是立即杀死进程。                  |
 | 重建容器后找不到数据？            | 检查 Compose 项目名及命名卷是否改变，确认没有删除数据卷。                         |
-| 能直接导出正式 Word／PDF 标书吗？ | 当前支持原件及 Markdown 下载，正式排版导出列入后续阶段。                          |
+| 上传到 GitHub 后，别人会用我的密钥和数据库吗？ | 不会。`.env` 不入库。对方要填写自己的 API 密钥、MinerU 令牌和 PostgreSQL 密码，并在自己的电脑上启动数据库。 |
+| 能直接导出正式 Word／PDF 标书吗？ | 工作台可导出 DOCX。正式排版模板和 PDF 转换尚未完成生产验收。原件和 Markdown 下载可用。 |
 
 ## 文档导航
 

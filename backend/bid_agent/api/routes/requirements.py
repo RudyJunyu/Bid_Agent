@@ -1,7 +1,7 @@
 """B07 draft API: extract and review structured requirements with evidence."""
 from collections import Counter
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from bid_agent.core.identity import Principal
@@ -19,20 +19,39 @@ router = APIRouter(prefix='/v1', tags=['requirements'])
 class ExtractBody(BaseModel):
     job_id: str | None = Field(default=None, description='成功的解析任务 ID；缺省时使用该版本最近一次成功解析')
     use_llm: bool = Field(default=False, description='规则抽取后是否用 LLM 精抽补全／纠正')
-    llm_vendor: str | None = Field(default='deepseek', description='模型供应商；默认 DeepSeek 官方接口')
+    llm_vendor: str | None = Field(default='siliconflow', description='模型供应商；默认硅基流动')
     llm_model: str | None = Field(
         default='DeepSeek V4.1 Flash',
-        description='前端展示名或供应商模型 ID；默认 DeepSeek V4.1 Flash（deepseek-flash）',
+        description='前端展示名或供应商模型 ID；默认硅基流动上的 DeepSeek V4.1 Flash',
     )
+    background: bool = Field(default=False, description='精抽放后台执行并立即返回，再用状态接口查询')
 
 
 @router.post('/document-versions/{version_id}/requirements/extract')
-def extract_requirements(version_id: str, body: ExtractBody | None = None, user: Principal = Depends(current_user)):
+def extract_requirements(
+    version_id: str,
+    response: Response,
+    body: ExtractBody | None = None,
+    user: Principal = Depends(current_user),
+):
     version = get_version(version_id, user, write=True)
     project_id = version['project_id']
     payload = body or ExtractBody()
     job_id = payload.job_id or _latest_succeeded_job(project_id, version_id, user)
     parsed = jobs.get_result(job_id, user)
+    if payload.background and payload.use_llm:
+        from bid_agent.services import refine_jobs
+        refine_jobs.start(
+            version_id, project_id, job_id, parsed, user,
+            llm_vendor=payload.llm_vendor, llm_model=payload.llm_model,
+        )
+        response.status_code = 202
+        return {
+            'status': 'running',
+            'document_version_id': version_id,
+            'job_id': job_id,
+            'use_llm': True,
+        }
     try:
         items, extractor_version = extract_and_store(
             project_id,
@@ -61,6 +80,16 @@ def extract_requirements(version_id: str, body: ExtractBody | None = None, user:
         'counts': counts,
         'items': items,
     }
+
+
+@router.get('/document-versions/{version_id}/requirements/extract-status')
+def extract_status(version_id: str, user: Principal = Depends(current_user)):
+    get_version(version_id, user)
+    from bid_agent.services import refine_jobs
+    record = refine_jobs.read(version_id)
+    if not record:
+        raise HTTPException(404, '没有进行中的精抽任务')
+    return record
 
 
 @router.get('/document-versions/{version_id}/requirements')

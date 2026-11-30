@@ -23,7 +23,12 @@ def build_bid_docx(
     from docx.shared import Cm, Pt, RGBColor
 
     template = get_template(template_id)
-    doc = Document()
+    source_key = template.get('source_key')
+    if source_key:
+        from bid_agent.infrastructure.object_store import object_store
+        doc = Document(str(object_store.path(source_key)))
+    else:
+        doc = Document()
     for section in doc.sections:
         section.top_margin = Cm(2.54)
         section.bottom_margin = Cm(2.54)

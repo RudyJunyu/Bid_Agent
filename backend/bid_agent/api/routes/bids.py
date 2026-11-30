@@ -1,5 +1,7 @@
 """Bid outline versions, section edits, and DOCX export."""
-from fastapi import APIRouter, Depends, HTTPException
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -136,6 +138,32 @@ def generate_section_from_evidence(
 @router.get('/export-templates')
 def export_templates(user: Principal = Depends(current_user)):
     return bid_export.available_templates()
+
+
+@router.post('/export-templates', status_code=201)
+def upload_export_template(
+    file: UploadFile = File(...),
+    label: str = Form(default='', max_length=80),
+    user: Principal = Depends(current_user),
+):
+    del user
+    from bid_agent.infrastructure.object_store import FileTooLarge, object_store
+    from bid_agent.repositories.platform import new_id
+    from bid_agent.services.custom_templates import register
+    try:
+        stored = object_store.put(file.file, file.filename or 'template.docx')
+    except FileTooLarge as exc:
+        raise HTTPException(413, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    template_id = new_id('tpl')
+    template = register(
+        template_id=template_id,
+        label=label or Path(file.filename or '自定义模板').stem,
+        object_key=stored['object_key'],
+        file_name=stored['file_name'],
+    )
+    return {'template': template}
 
 
 @router.post('/projects/{project_id}/export-jobs', status_code=201)

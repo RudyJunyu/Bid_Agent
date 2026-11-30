@@ -87,6 +87,9 @@ def test_model_selection_does_not_mutate_environment(monkeypatch):
     model, url = resolve_llm_selection('siliconflow', 'Qwen3-8B (轻量)')
     assert model == 'Qwen/Qwen3-8B'
     assert url == 'https://api.siliconflow.cn/v1'
+    flash, flash_url = resolve_llm_selection('siliconflow', 'DeepSeek V4.1 Flash')
+    assert flash == 'deepseek-ai/DeepSeek-V4.1-Flash'
+    assert flash_url == 'https://api.siliconflow.cn/v1'
     assert os.environ['LLM_MODEL_ID'] == 'original'
     assert os.environ['LLM_BASE_URL'] == 'https://original.example/v1'
 

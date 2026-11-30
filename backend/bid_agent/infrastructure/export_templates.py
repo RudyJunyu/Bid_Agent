@@ -57,23 +57,30 @@ TEMPLATES: dict[str, dict[str, Any]] = {
 
 
 def list_templates() -> list[dict]:
-    return [
+    builtin = [
         {
             'id': item['id'],
             'label': item['label'],
             'description': item['description'],
             'template_version': TEMPLATE_VERSION,
             'dark_bid': bool(item.get('dark_bid')),
+            'custom': False,
         }
         for item in TEMPLATES.values()
     ]
+    from bid_agent.services.custom_templates import list_custom
+    return builtin + list_custom()
 
 
 def get_template(template_id: str | None) -> dict[str, Any]:
     key = (template_id or 'full').strip() or 'full'
-    if key not in TEMPLATES:
-        raise ValueError(f'未知导出模板：{key}；可选：{", ".join(TEMPLATES)}')
-    return {**TEMPLATES[key], 'template_version': TEMPLATE_VERSION}
+    if key in TEMPLATES:
+        return {**TEMPLATES[key], 'template_version': TEMPLATE_VERSION}
+    from bid_agent.services.custom_templates import get_custom
+    custom = get_custom(key)
+    if custom:
+        return custom
+    raise ValueError(f'未知导出模板：{key}；可选：{", ".join(TEMPLATES)} 或已上传的自定义模板')
 
 
 def filter_sections(sections: list[dict], template: dict[str, Any]) -> list[dict]:

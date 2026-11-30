@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,9 +13,34 @@ ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_FILES = []
 
 
+WINDOWS_PIPES = (
+    '',
+    'npipe:////./pipe/dockerDesktopLinuxEngine',
+    'npipe:////./pipe/docker_engine',
+)
+
+
 def compose(*args, capture=False):
-    return subprocess.run(['docker', 'compose', *COMPOSE_FILES, *args], cwd=ROOT, check=True,
-                          text=True, encoding='utf-8', capture_output=capture)
+    command = ['docker', 'compose', *COMPOSE_FILES, *args]
+    hosts = WINDOWS_PIPES if os.name == 'nt' else ('',)
+    last_error = None
+    for host in hosts:
+        env = None
+        if host:
+            env = {**os.environ, 'DOCKER_HOST': host}
+        try:
+            return subprocess.run(
+                command, cwd=ROOT, check=True, text=True, encoding='utf-8',
+                capture_output=capture, env=env,
+            )
+        except subprocess.CalledProcessError as exc:
+            last_error = exc
+            detail = f'{exc.stderr or ""}\n{exc.stdout or ""}'
+            if 'npipe' not in detail and 'permission denied' not in detail.lower():
+                raise
+    if last_error:
+        raise last_error
+    raise RuntimeError('docker compose 没有执行')
 
 
 def main():

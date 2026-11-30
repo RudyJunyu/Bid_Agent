@@ -8,7 +8,7 @@ from bid_agent.infrastructure.docx_export import build_bid_docx, inspect_docx_st
 from bid_agent.infrastructure.export_templates import TEMPLATE_VERSION, get_template, list_templates
 from bid_agent.infrastructure.object_store import object_store
 from bid_agent.infrastructure.pdf_convert import convert_docx_to_pdf, libreoffice_available
-from bid_agent.repositories import bids, exports, stages
+from bid_agent.repositories import bids, exports, reviews, stages
 from bid_agent.services import response_matrix
 
 
@@ -37,6 +37,9 @@ def export_docx(
             raise ValueError('强制跳过检查闸门需要管理员身份或填写备注')
     else:
         stages.require_passed(project_id, 'check', user)
+        approval = reviews.latest_bid_approval(project_id, bid_version_id, user)
+        if approval is not None and approval != 'approved':
+            raise ValueError('该标书版本的审查批准已失效或尚未批准，请重新批准并通过合规审查后再导出')
 
     bid = bids.get_bid_version(bid_version_id, user)
     if bid['project_id'] != project_id:

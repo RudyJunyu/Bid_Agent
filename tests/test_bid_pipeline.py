@@ -312,3 +312,148 @@ def test_section_seed_placeholder_and_reject_overwrite(client):
         json={'overwrite': True},
     )
     assert overwritten.status_code == 200
+
+
+def _close_open_high_findings(client, findings: list[dict]) -> None:
+    for finding in findings:
+        if finding['decision_status'] != 'open':
+            continue
+        if finding['severity'] not in {'high', 'critical'}:
+            continue
+        decided = client.post(
+            f'/v1/review-findings/{finding["id"]}/decide',
+            json={'decision_status': 'accepted', 'notes': f'已核对：{finding["title"]}'},
+        )
+        assert decided.status_code == 200, decided.text
+
+
+def test_section_edit_revokes_approval_and_blocks_export(client):
+    project_id, version_id = _seed_project_with_version(client)
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    )
+    assert outline.status_code == 200, outline.text
+    bid_id = outline.json()['bid_version']['id']
+    section = next(
+        item for item in outline.json()['bid_version']['sections']
+        if item['section_key'] == 'technical'
+    )
+    original = '技术方案完整性响应：提供运维值班与应急预案。【批准绑定-原文】'
+    saved = client.patch(
+        f'/v1/bid-sections/{section["id"]}',
+        json={'body_markdown': original},
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()['approvals_revoked'] == 0
+
+    client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    review = client.post(
+        f'/v1/projects/{project_id}/review-runs',
+        json={'bid_version_id': bid_id, 'document_version_id': version_id, 'use_llm': False},
+    )
+    assert review.status_code == 201, review.text
+    run_id = review.json()['id']
+    _close_open_high_findings(client, review.json()['findings'])
+    approved = client.post(
+        f'/v1/review-runs/{run_id}/approve',
+        json={'approval_status': 'approved', 'notes': '正文已核对'},
+    )
+    assert approved.status_code == 200, approved.text
+    passed = client.post(
+        f'/v1/projects/{project_id}/stages/check',
+        json={'status': 'passed', 'notes': '审查已批准'},
+    )
+    assert passed.status_code == 200, passed.text
+
+    unchanged = client.patch(
+        f'/v1/bid-sections/{section["id"]}',
+        json={'body_markdown': original},
+    )
+    assert unchanged.status_code == 200, unchanged.text
+    assert unchanged.json()['approvals_revoked'] == 0
+    assert client.get(f'/v1/review-runs/{run_id}').json()['approval_status'] == 'approved'
+
+    edited = client.patch(
+        f'/v1/bid-sections/{section["id"]}',
+        json={'body_markdown': original + '\n补充应急联系人。【批准绑定-改后】'},
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()['approvals_revoked'] == 1
+    assert edited.json()['check_reopened'] is True
+    assert client.get(f'/v1/review-runs/{run_id}').json()['approval_status'] == 'pending'
+    check_stage = next(
+        item for item in client.get(f'/v1/projects/{project_id}/stages').json()['stages']
+        if item['stage'] == 'check'
+    )
+    assert check_stage['passed'] is False
+
+    blocked_export = client.post(
+        f'/v1/projects/{project_id}/export-jobs',
+        json={'bid_version_id': bid_id},
+    )
+    assert blocked_export.status_code == 400
+
+    blocked_check = client.post(
+        f'/v1/projects/{project_id}/stages/check',
+        json={'status': 'passed', 'notes': '尚未重新批准'},
+    )
+    assert blocked_check.status_code == 400
+    assert '批准' in blocked_check.json()['detail']
+
+    client.post(
+        f'/v1/review-runs/{run_id}/approve',
+        json={'approval_status': 'approved', 'notes': '改后正文已重新核对'},
+    )
+    recheck = client.post(
+        f'/v1/projects/{project_id}/stages/check',
+        json={'status': 'passed', 'notes': '重新批准后通过'},
+    )
+    assert recheck.status_code == 200, recheck.text
+    exported = client.post(
+        f'/v1/projects/{project_id}/export-jobs',
+        json={'bid_version_id': bid_id},
+    )
+    assert exported.status_code == 201, exported.text
+    path = object_store.path(exported.json()['artifact']['object_key'])
+    exported_doc = Document(str(path))
+    text = '\n'.join(paragraph.text for paragraph in exported_doc.paragraphs)
+    assert '批准绑定-改后' in text
+
+    logs = client.get(f'/v1/projects/{project_id}/audit-logs').json()['logs']
+    assert any(item['action'] == 'review.approval_revoked' for item in logs)
+
+    retitled = client.patch(
+        f'/v1/bid-sections/{section["id"]}',
+        json={'body_markdown': original + '\n补充应急联系人。【批准绑定-改后】', 'title': '技术响应（修订）'},
+    )
+    assert retitled.status_code == 200, retitled.text
+    assert retitled.json()['approvals_revoked'] == 1
+    assert retitled.json()['check_reopened'] is True
+    assert client.get(f'/v1/review-runs/{run_id}').json()['approval_status'] == 'pending'
+
+    client.post(
+        f'/v1/review-runs/{run_id}/approve',
+        json={'approval_status': 'approved', 'notes': '标题修订已核对'},
+    )
+    assert client.post(
+        f'/v1/projects/{project_id}/stages/check',
+        json={'status': 'passed', 'notes': '标题修订后通过'},
+    ).status_code == 200
+    finding_id = client.get(f'/v1/review-runs/{run_id}').json()['findings'][0]['id']
+    decided = client.post(
+        f'/v1/review-findings/{finding_id}/decide',
+        json={'decision_status': 'accepted', 'notes': '发现复核后需重批'},
+    )
+    assert decided.status_code == 200, decided.text
+    assert client.get(f'/v1/review-runs/{run_id}').json()['approval_status'] == 'pending'
+    check_after_finding = next(
+        item for item in client.get(f'/v1/projects/{project_id}/stages').json()['stages']
+        if item['stage'] == 'check'
+    )
+    assert check_after_finding['passed'] is False
+    assert client.post(
+        f'/v1/projects/{project_id}/export-jobs',
+        json={'bid_version_id': bid_id},
+    ).status_code == 400

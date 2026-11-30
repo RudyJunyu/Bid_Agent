@@ -17,6 +17,7 @@ LLM_VENDOR_BASE_URLS: Dict[str, str] = {
 
 
 SILICONFLOW_MODEL_OPTIONS: Dict[str, str] = {
+    "DeepSeek V4.1 Flash": "deepseek-ai/DeepSeek-V4.1-Flash",
     "DeepSeek-V4-Pro": "deepseek-ai/DeepSeek-V4-Pro",
     "Kimi-K2.6 (Pro)": "Pro/moonshotai/Kimi-K2.6",
     "GLM-5.1 (Pro)": "Pro/zai-org/GLM-5.1",

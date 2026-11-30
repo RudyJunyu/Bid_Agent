@@ -1,5 +1,51 @@
 # 0.3.0 验证记录
 
+## 2026-12-01 00:48：S3、向量、模板、OIDC、容器内 PDF
+
+`tests/test_platform_capabilities.py`、`test_retrieval_and_evidence.py`、`test_export_templates.py` 共 10 项通过。重建后的 api 容器里 `soffice` 为 LibreOffice 25.2.3.2。未配置 S3 和 OIDC，因此仍走本地对象目录和账号密码。Windows 上从 Python 连接 `docker_engine` 管道仍是 permission denied；脚本会再试另一条管道，交互终端里的 `docker` 命令本身是通的。
+
+## 2026-12-01 00:31：个人安装的运行目标与成章开关
+
+`tests/test_operator_and_generation.py` 4 项通过：恢复点默认 24 小时、恢复时间默认 2 小时，非法值不覆盖已保存选项；材料外的编号、姓名、金额会被换成【待补充】；管理员可重置密码并停用／恢复账号。api／worker／dispatcher／web 已重建为 healthy。没有做生产库切换。对象存储仍是本地卷。
+
+## 2026-12-01 00:20：Flash 精抽与批准绑定补洞
+
+安阳版本用默认精抽（硅基流动 `DeepSeek V4.1 Flash`，请求未再写死厂商）得到 `b07-hybrid-v1` 143 条。必填项仍是概览 9/9（证据 100%）、资格 4/4、废标 3/3。
+
+只改标题、以及批准后变更审查发现，都会把批准打回 pending 并重开 check，导出返回 400。相关 pytest 2 项通过。api／worker／dispatcher／web 已重建为 healthy。
+
+## 2026-12-01 00:14：默认模型改到硅基流动的 DeepSeek V4.1 Flash
+
+展示名 `DeepSeek V4.1 Flash` 在硅基流动上解析为 `deepseek-ai/DeepSeek-V4.1-Flash`，地址 `https://api.siliconflow.cn/v1`。重建 api、worker、dispatcher、web 后，容器环境与该解析一致，一次短对话返回 200，回复 `OK`。已发布的 `/workspace.js` 精抽请求厂商为 `siliconflow`。`tests/test_api.py::test_model_selection_does_not_mutate_environment` 通过。没有重跑整份安阳精抽。
+
+## 2026-12-01 00:10：安阳精抽 401 是厂商不匹配
+
+同一把 `LLM_API_KEY` 请求 `https://api.deepseek.com` 与 `/v1` 的模型列表、对话接口均为 401。容器内没有 HTTP 代理，密钥字符形态正常。同一密钥请求 `https://api.siliconflow.cn/v1/models` 返回 200，账号下有 `deepseek-ai/DeepSeek-V4.1-Flash` 与 `deepseek-ai/DeepSeek-V4-Pro`。工作台精抽请求写死 `llm_vendor=deepseek`，因此会打到 DeepSeek 官方并被拒绝。
+
+改用硅基流动的 `DeepSeek-V4-Pro` 对安阳版本 `dv_ba82450d859646aa9a98021a682409f0` 做 `b07-hybrid-v1`：142 条。黄金标注必填项为概览 9/9（证据 100%）、资格 4/4、废标 3/3。可选的合同期限仍未命中，与既有混合快照一致。
+
+## 2026-11-30 23:51：重建容器后复核正文变更与批准
+
+`docker compose -p bid-agent -f compose.yaml -f compose.postgres.yaml up -d --build --wait` 成功。api、worker、dispatcher、web 已换成含「正文变更使批准失效」的镜像；postgres 与 redis 未重建。`/api/ready` 仍为 `postgresql`，六个常驻服务 healthy，migrate 退出。
+
+对安阳验收项目 `prj_baf62ce856734a9aa3ca558dbd218558` 的技术章节追加一句正文：`approvals_revoked=1`，`check_reopened=true`，审查批准从 approved 回到 pending，check 闸门不再通过，导出返回 400，原因是合规审查闸门未通过。该项目现在需要重新批准并再次通过 check 才能导出。没有调用付费模型。
+
+## 2026-11-30 20:31：安阳样例在已运行的 PostgreSQL 栈上验收
+
+Docker Desktop 启动后，本仓库 Compose 项目 `bid-agent`（`compose.yaml` + `compose.postgres.yaml`）六个服务为 healthy。网页入口 `http://127.0.0.1:8080`，`/api/health` 为 ok，`/api/ready` 为 `postgresql`。api 与 worker 里 `LLM_API_KEY`、`LLM_MODEL_ID`、`LLM_BASE_URL`、`MINERU_API_TOKEN` 均有值；没有打印密钥。运行中的 API 镜像是 `bid-agent-api:local`，创建于 2026-11-18，不含同日稍后才写入工作区的「正文变更使批准失效」改动。
+
+样例为 `docs/samples/01-anyang-zhengwu-yunwei.pdf`。上传、自动解析成功（248 个章节，Markdown 约 10 万字），规则抽取 `b07-rule-v2` 共 131 条。对照黄金标注：概览 9/9、资格 4/4、废标 3/3。随后确认条目、通过要求闸门、生成目录（20 个章节，评分项 14）、保存技术章节、重建响应矩阵（117 行）、规则审查（74 条发现，高风险已带备注关闭）、批准、通过 check、导出 DOCX（41203 字节，文件头为 ZIP）。项目 `prj_baf62ce856734a9aa3ca558dbd218558`。没有调用付费 LLM，没有做浏览器点击。其余 5 份样例没有黄金标注，本轮没有逐份重跑。
+
+Windows 上用 Python 子进程执行 `docker info` 仍然是 `permission denied`（管道 `dockerDesktopLinuxEngine`）。同一终端里直接执行 `docker info` 可以得到 29.9.3。因此没有用 `scripts/backup_data.py` 做会停服务的备份。
+
+## 2026-11-30 15:57：审查批准与章节正文绑定
+
+不依赖 Docker。改正文后，同一标书版本已批准的审查任务回到 pending，check 闸门重新打开；未重新批准不能再通过 check，也不能导出。原文再保存不失效。重新批准并再次通过 check 后，导出 DOCX 含改后正文。审计日志有 `review.approval_revoked`。
+
+本机 `.env` 里 `BID_AUTH_ENABLED=true`，直接 `pytest` 会 401。设置 `BID_AUTH_ENABLED=false` 后：`tests/test_bid_pipeline.py`、`tests/test_export_templates.py`、`tests/test_retrieval_and_evidence.py` 共 **11 passed**。上述改动文件 `ruff check` 通过，`node --check frontend/web/workspace.js` 通过。没有跑全量 pytest，没有启动 Compose，没有浏览器点击。
+
+下方 2026-11-18 记录里的「审查批准与后续正文修改的绑定问题」指的是当时那一轮没有改；本节之后，该绑定已有回归。生产切流、业务签字、Windows 备份脚本访问 Docker 命名管道仍未做。
+
 ## 2026-11-18 19:21：PostgreSQL 切流实现与独立恢复验收
 
 本节是当前增量结果；下方 2026-11-02／11-06 记录保留为历史。没有迁移用户生产数据，也没有发布远程服务。仓库当前无 `.env` 或本地业务数据库，实际生产源库、目标部署与维护窗口仍待明确。

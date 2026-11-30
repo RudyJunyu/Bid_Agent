@@ -11,6 +11,40 @@ from bid_agent.services import bid_sections, enterprise_assets, evidence_search
 FORBIDDEN_FABRICATION = re.compile(
     r'(证书编号|合同编号|金额|人员姓名|身份证|手机号)[：:]\s*(?!【待补充】)(\S+)'
 )
+LABELED_FACT = re.compile(
+    r'(证书编号|合同编号|金额|人员姓名|身份证|手机号)[：:]\s*([^\s，。；\n]+)'
+)
+
+
+def scrub_unsupported_facts(body: str, corpus: str) -> str:
+    """Drop labeled facts the source evidence does not contain."""
+    def replace(match: re.Match) -> str:
+        label, value = match.group(1), match.group(2)
+        if value.startswith('【待补充】') or (value and value in corpus):
+            return match.group(0)
+        return f'{label}：【待补充】'
+
+    return LABELED_FACT.sub(replace, body or '')
+
+
+def draft_section_with_llm(title: str, evidence: dict, llm) -> str:
+    base = _compose_markdown(title=title, evidence=evidence)
+    messages = [
+        {
+            'role': 'system',
+            'content': (
+                '你是投标章节起草助手。只改写用户给出的材料，不得新增事实。'
+                '证书编号、人员姓名、金额、电话、身份证如果材料里没有，必须写成【待补充】。'
+                '输出 Markdown，不要代码围栏。'
+            ),
+        },
+        {'role': 'user', 'content': base},
+    ]
+    raw = llm.think(messages, temperature=0, stream=False)
+    cleaned = scrub_unsupported_facts(str(raw or ''), base)
+    if '【待补充】' not in cleaned:
+        cleaned = cleaned.rstrip() + '\n\n- 【待补充】需人工确认的金额、人员与证书编号。\n'
+    return cleaned
 
 
 def generate_from_evidence(
@@ -21,8 +55,6 @@ def generate_from_evidence(
     mark_generate_gate: bool = True,
     use_llm: bool = False,
 ) -> dict:
-    if use_llm:
-        raise ValueError('证据约束成章草稿暂不启用 LLM；请使用规则拼装或关闭 use_llm')
     current = bids.get_section(section_id, user)
     existing = str(current.get('body_markdown') or '').strip()
     if existing and not overwrite:
@@ -32,7 +64,19 @@ def generate_from_evidence(
     project_id = bid['project_id']
     title = current.get('title') or '本章'
     evidence = _collect_evidence(project_id, user, bid=bid, section=current)
-    body = _compose_markdown(title=title, evidence=evidence)
+    if use_llm:
+        from bid_agent.services.requirement_llm_refine import build_requirement_llm, llm_configured
+        if not llm_configured():
+            raise ValueError('未配置 LLM_API_KEY，无法用模型成章')
+        try:
+            llm = build_requirement_llm(vendor='siliconflow', model_name='DeepSeek V4.1 Flash')
+            body = draft_section_with_llm(title, evidence, llm)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f'模型成章失败：{exc}') from exc
+    else:
+        body = _compose_markdown(title=title, evidence=evidence)
     if FORBIDDEN_FABRICATION.search(body):
         # Defensive: strip fabricated-looking assignments to placeholders.
         body = FORBIDDEN_FABRICATION.sub(r'\1：【待补充】', body)

@@ -32,12 +32,12 @@ Content-Type: application/json
 {
   "job_id": "job_...",
   "use_llm": true,
-  "llm_vendor": "deepseek",
+  "llm_vendor": "siliconflow",
   "llm_model": "DeepSeek V4.1 Flash"
 }
 ```
 
-`use_llm=false`（默认）只跑规则。精抽需 `.env` 中 `LLM_API_KEY`；模型默认 DeepSeek 官方 `deepseek-flash`（DeepSeek V4.1 Flash），地址 `https://api.deepseek.com`。
+`use_llm=false`（默认）只跑规则。精抽需 `.env` 中硅基流动的 `LLM_API_KEY`；模型默认硅基流动上的 DeepSeek V4.1 Flash（`deepseek-ai/DeepSeek-V4.1-Flash`），地址 `https://api.siliconflow.cn/v1`。
 
 ```http
 GET /api/v1/document-versions/{version_id}/requirements?category=overview

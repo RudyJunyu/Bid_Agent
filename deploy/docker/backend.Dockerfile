@@ -32,4 +32,10 @@ RUN --mount=type=cache,target=/root/.cache/pip pip install --timeout 120 --retri
 USER bid
 
 # Default lightweight image; target=full enables local AI dependencies.
+# LibreOffice lives in the API image so PDF export does not depend on the host.
 FROM base AS runtime
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libreoffice-writer fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+USER bid

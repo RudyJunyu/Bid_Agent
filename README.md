@@ -306,8 +306,8 @@ docker compose -f compose.yaml -f compose.postgres.yaml up -d --build --wait --w
 | `BID_ADMIN_PASSWORD`                              | 空                       | 首次管理员密码，长度 12–256 字符                   |
 | `BID_COOKIE_SECURE`                               | `false`                | 浏览器使用 HTTPS 时设置为 `true`                  |
 | `BID_REDIS_URL`                                   | `redis://redis:6379/0` | 后台任务消息代理地址                                |
-| `LLM_MODEL_ID`                                    | `deepseek-flash`       | DeepSeek V4.1 Flash 的官方模型 ID                   |
-| `LLM_BASE_URL`                                    | `https://api.deepseek.com` | DeepSeek 的 OpenAI 兼容接口地址                  |
+| `LLM_MODEL_ID`                                    | `deepseek-ai/DeepSeek-V4.1-Flash` | 硅基流动上的 DeepSeek V4.1 Flash          |
+| `LLM_BASE_URL`                                    | `https://api.siliconflow.cn/v1` | 硅基流动的 OpenAI 兼容接口地址               |
 | `LLM_API_KEY`                                     | 空                       | 自己的模型密钥；留在本机 `.env`，不提交             |
 | `MINERU_API_TOKEN`                                | 空                       | 自己的远程 MinerU 令牌；不用远程解析可留空          |
 | `BID_VECTOR_STORE_ENABLED`                        | `false`                | 是否启用向量检索能力                                |
@@ -317,9 +317,9 @@ docker compose -f compose.yaml -f compose.postgres.yaml up -d --build --wait --w
 
 ### 模型与解析能力
 
-**本地解析无需密钥。** 模板里的模型展示名是 `DeepSeek V4.1 Flash`，接口 ID 是 `deepseek-flash`，地址是 `https://api.deepseek.com`。智能分析只需要把自己的密钥填进 `LLM_API_KEY`。旧分析页也可以改选硅基流动上的其他模型；选那些模型时要同时把厂商改回硅基流动，并使用对应供应商的密钥和地址。
+**本地解析无需密钥。** 模板里的模型展示名是 `DeepSeek V4.1 Flash`，走硅基流动，接口 ID 是 `deepseek-ai/DeepSeek-V4.1-Flash`，地址是 `https://api.siliconflow.cn/v1`。智能分析把硅基流动密钥填进 `LLM_API_KEY`。旧分析页仍可改选 DeepSeek 官方；那时候要换官方密钥，并把地址改回 `https://api.deepseek.com`。
 
-使用远程 MinerU 时配置自己的 `MINERU_API_TOKEN`。本地 OCR、Docling、Chroma 等能力需选择 full 镜像，按需启用配置并准备模型；仅切换镜像目标不会自动启用全部能力。DeepSeek 该模型默认开启思考模式，长文档精抽可能更慢。
+使用远程 MinerU 时配置自己的 `MINERU_API_TOKEN`。本地 OCR、Docling、Chroma 等能力需选择 full 镜像，按需启用配置并准备模型；仅切换镜像目标不会自动启用全部能力。要求精抽默认关闭深度思考。
 
 ### 团队账号与项目角色
 

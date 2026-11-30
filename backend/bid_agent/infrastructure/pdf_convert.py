@@ -1,14 +1,30 @@
 """Optional LibreOffice DOCX→PDF conversion (B14 draft; sync helper, not a queue worker)."""
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 
+def _soffice_binary() -> str | None:
+    found = shutil.which('soffice') or shutil.which('libreoffice')
+    if found:
+        return found
+    candidates = []
+    for root in (os.environ.get('PROGRAMFILES', ''), os.environ.get('PROGRAMFILES(X86)', '')):
+        if root:
+            candidates.append(Path(root) / 'LibreOffice' / 'program' / 'soffice.exe')
+    candidates.append(Path('/usr/bin/soffice'))
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
 def libreoffice_available() -> bool:
-    return bool(shutil.which('soffice') or shutil.which('libreoffice'))
+    return _soffice_binary() is not None
 
 
 def convert_docx_to_pdf(docx_bytes: bytes, *, timeout_seconds: int = 120) -> dict:
@@ -16,7 +32,7 @@ def convert_docx_to_pdf(docx_bytes: bytes, *, timeout_seconds: int = 120) -> dic
     Convert DOCX bytes to PDF via LibreOffice when installed.
     Returns {'ok': True, 'pdf_bytes': ...} or {'ok': False, 'reason': ...}.
     """
-    binary = shutil.which('soffice') or shutil.which('libreoffice')
+    binary = _soffice_binary()
     if not binary:
         return {
             'ok': False,

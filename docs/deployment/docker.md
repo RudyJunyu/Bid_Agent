@@ -91,8 +91,8 @@ BID_COOKIE_SECURE=false
 | `BID_ADMIN_USERNAME`／`BID_ADMIN_PASSWORD` | 空 | 首次认证启动的管理员；已存在时不重置 |
 | `BID_COOKIE_SECURE` | `false` | HTTPS 时 true |
 | `LLM_API_KEY` | 空 | 各部署自己的模型密钥，不提交到仓库 |
-| `LLM_MODEL_ID` | `deepseek-flash` | 模板默认 DeepSeek V4.1 Flash；须填供应商真实模型 ID |
-| `LLM_BASE_URL` | `https://api.deepseek.com` | 模板默认的 OpenAI 兼容地址 |
+| `LLM_MODEL_ID` | `deepseek-ai/DeepSeek-V4.1-Flash` | 模板默认硅基流动上的 DeepSeek V4.1 Flash |
+| `LLM_BASE_URL` | `https://api.siliconflow.cn/v1` | 模板默认的硅基流动 OpenAI 兼容地址 |
 | `LLM_TIMEOUT` | `180` | 模型超时秒数 |
 | `LLM_MAX_CONCURRENCY` | `2` | 同步分析并发参数 |
 | `LLM_STREAM_MAX_CONCURRENCY` | `4` | 流式模块并发参数 |
@@ -107,7 +107,7 @@ BID_COOKIE_SECURE=false
 | `RERANKER_MODEL_ID` | `BAAI/bge-reranker-v2-m3` | 重排模型 |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | 模型仓库镜像，与 Docker 镜像站不同 |
 
-资格预筛、结构化输出、MinerU 分页参数继续保留于 `.env.example`。模型界面选项会覆盖本次请求的模型选择，但不会改变其他请求的全局配置。供应商选择表现支持 DeepSeek 官方接口（`deepseek-flash`）和硅基流动。密钥、令牌和数据库密码都来自本机 `.env`，克隆仓库的人需要各自填写。
+资格预筛、结构化输出、MinerU 分页参数继续保留于 `.env.example`。模型界面选项会覆盖本次请求的模型选择，但不会改变其他请求的全局配置。默认走硅基流动上的 `deepseek-ai/DeepSeek-V4.1-Flash`。旧分析页仍可改选 DeepSeek 官方接口（`deepseek-flash`）。密钥、令牌和数据库密码都来自本机 `.env`，克隆仓库的人需要各自填写。
 
 Compose 强制设置容器内 `BID_DB_PATH=/app/storage/data/bid_agent.db`、`CHROMA_PERSIST_DIR=/app/storage/chroma`、`HF_HOME=/app/.cache/huggingface`、`BID_ROOT_PATH=/api`。不要把宿主机 Windows 路径写入容器环境。
 

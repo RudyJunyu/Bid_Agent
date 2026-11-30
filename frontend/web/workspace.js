@@ -71,7 +71,9 @@ function formatTime(value) { return value ? new Date(value).toLocaleString("zh-C
 function requestKey() { return globalThis.crypto?.randomUUID?.() || `request-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
 
 async function loadIdentity() {
-  state.auth = (await api.request("/auth/status")).enabled;
+  const status = await api.request("/auth/status");
+  state.auth = status.enabled;
+  if ($("oidcLogin")) $("oidcLogin").hidden = !status.oidc;
   const result = await api.request("/auth/me");
   state.user = result.user;
   $("identity").textContent = state.auth ? result.user.username : "本机单用户模式";
@@ -80,6 +82,7 @@ async function loadIdentity() {
   $("loginPanel").hidden = true;
   $("workspace").hidden = false;
   await loadProjects();
+  await loadOperator();
 }
 
 async function loadProjects() {
@@ -485,13 +488,22 @@ $("extractRequirements").addEventListener("click", async () => {
   try {
     const body = {
       use_llm: Boolean($("useLlmRefine").checked),
-      llm_vendor: "deepseek",
+      llm_vendor: "siliconflow",
       llm_model: "DeepSeek V4.1 Flash",
     };
     if (state.result?.jobId && state.result.document_version_id === versionId) body.job_id = state.result.jobId;
+    if (body.use_llm) body.background = true;
     const data = await api.request(`/v1/document-versions/${versionId}/requirements/extract`, {
       method: "POST", body,
     });
+    if (data.status === "running") {
+      notify("精抽已在后台运行，完成后列表会刷新");
+      const finished = await waitForRefine(versionId);
+      if (finished.status === "failed") throw new Error(finished.error || "精抽失败");
+      await loadRequirements(versionId);
+      notify(`精抽完成 ${finished.item_count || state.requirements.length} 条`);
+      return;
+    }
     state.requirementsVersionId = versionId;
     state.requirements = data.items || [];
     renderRequirements();
@@ -1008,13 +1020,25 @@ async function loadExportTemplates() {
     }
     select.value = [...select.options].some((item) => item.value === current) ? current : "full";
     $("exportInfo").textContent = data.pdf_converter_available
-      ? `模板版本 ${data.template_version}；本环境可尝试 LibreOffice 转 PDF。`
-      : `模板版本 ${data.template_version}；未检测到 LibreOffice，PDF 转换将跳过。`;
+      ? `模板版本 ${data.template_version}；当前服务里可以转 PDF，不要求你的电脑另装 LibreOffice。`
+      : `模板版本 ${data.template_version}；服务里还没有 LibreOffice，PDF 会跳过。`;
   } catch (error) {
     // Keep default option if templates API unavailable.
   }
 }
 
+$("uploadTemplate")?.addEventListener("click", async () => {
+  const file = $("templateFile")?.files?.[0];
+  if (!file) return notify("请选择 .docx 模板", true);
+  const body = new FormData();
+  body.append("file", file);
+  body.append("label", file.name.replace(/\.docx$/i, ""));
+  try {
+    await api.request("/v1/export-templates", { method: "POST", body });
+    notify("模板已上传");
+    await loadExportTemplates();
+  } catch (error) { handleError(error); }
+});
 $("reloadStages").addEventListener("click", () => loadPipeline().catch(handleError));
 $("reloadAssets").addEventListener("click", () => loadPipeline(true).catch(handleError));
 $("createAsset").addEventListener("click", async () => {
@@ -1087,11 +1111,11 @@ $("approveReview")?.addEventListener("click", async () => {
     const notes = ($("reviewDecisionNotes")?.value || "").trim();
     const force = Boolean(state.reviewReadiness?.open_high_risk);
     if (force && !notes) return notify("仍有高风险未闭环时，强制批准必须填写备注", true);
-    await api.request(`/v1/review-runs/${latest.id}/approve`, {
+    const approved = await api.request(`/v1/review-runs/${latest.id}/approve`, {
       method: "POST",
       body: { approval_status: "approved", notes: notes || "工作台批准", force },
     });
-    notify("审查任务已批准");
+    notify(approved.approval_status === "countersign" ? "已记录你的批准，还需要另一位成员会签" : "审查任务已批准");
     await loadPipeline(true);
   } catch (error) { handleError(error); }
   finally { $("approveReview").disabled = !canEdit() || !state.reviewRuns.length; }
@@ -1116,7 +1140,11 @@ $("saveSection").addEventListener("click", async () => {
         mark_generate_gate: Boolean($("markGenerateGate").checked),
       },
     });
-    notify(`已保存：${data.section?.title || "章节"}（${data.content_stats?.filled || 0}/${data.content_stats?.total || 0}）`);
+    const savedTitle = data.section?.title || "章节";
+    const filled = `${data.content_stats?.filled || 0}/${data.content_stats?.total || 0}`;
+    notify(data.approvals_revoked
+      ? `已保存：${savedTitle}（${filled}）。章节已变更，审查批准已失效，需重新批准后再通过审查闸门。`
+      : `已保存：${savedTitle}（${filled}）`);
     await loadPipeline(true);
     state.selectedSectionId = data.section?.id || state.selectedSectionId;
     await loadSelectedBidSections(true);
@@ -1145,7 +1173,11 @@ $("generateEvidenceSection")?.addEventListener("click", async () => {
     const overwrite = Boolean(($("sectionBody").value || "").trim());
     const data = await api.request(`/v1/bid-sections/${state.selectedSectionId}/generate-from-evidence`, {
       method: "POST",
-      body: { overwrite, mark_generate_gate: Boolean($("markGenerateGate").checked), use_llm: false },
+      body: {
+        overwrite,
+        mark_generate_gate: Boolean($("markGenerateGate").checked),
+        use_llm: Boolean($("useLlmSection")?.checked),
+      },
     });
     state.selectedSectionId = data.section?.id || state.selectedSectionId;
     notify(`证据约束成章：要求 ${data.evidence_summary?.requirement_count || 0} · 待补 ${data.evidence_summary?.pending_placeholders || 0}`);
@@ -1224,4 +1256,37 @@ setInterval(async () => {
   try { await refreshProject(); } catch (error) { handleError(error); }
   finally { state.refreshing = false; }
 }, 3000);
+async function waitForRefine(versionId) {
+  for (let attempt = 0; attempt < 90; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const status = await api.request(`/v1/document-versions/${versionId}/requirements/extract-status`);
+    if (status.status === "succeeded" || status.status === "failed") return status;
+  }
+  throw new Error("精抽仍在运行，请稍后刷新要求清单");
+}
+
+async function loadOperator() {
+  if (!$("rpoHours")) return;
+  const data = await api.request("/v1/operator-settings");
+  $("rpoHours").value = String(data.rpo_hours);
+  $("rtoHours").value = String(data.rto_hours);
+  $("approvalLevels").value = String(data.approval_levels);
+  $("operatorNote").textContent = `${data.cutover_note} 对象存储：${data.object_store}。恢复点 ${data.rpo_hours} 小时，恢复时间 ${data.rto_hours} 小时。`;
+}
+
+$("saveOperator")?.addEventListener("click", async () => {
+  try {
+    const data = await api.request("/v1/operator-settings", {
+      method: "PUT",
+      body: {
+        rpo_hours: Number($("rpoHours").value),
+        rto_hours: Number($("rtoHours").value),
+        approval_levels: Number($("approvalLevels").value),
+      },
+    });
+    $("operatorNote").textContent = `${data.cutover_note} 对象存储：${data.object_store}。恢复点 ${data.rpo_hours} 小时，恢复时间 ${data.rto_hours} 小时。`;
+    notify("已保存运行目标");
+  } catch (error) { handleError(error); }
+});
+
 loadIdentity().catch(handleError);

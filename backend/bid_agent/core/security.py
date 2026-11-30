@@ -66,6 +66,9 @@ def current_user(request: Request) -> Principal:
                            (token_hash(token), time.time())).fetchone()
     if not row:
         raise HTTPException(401, '请先登录')
+    from bid_agent.services.operator_settings import is_disabled
+    if is_disabled(row['id']):
+        raise HTTPException(401, '账号已停用')
     if request.method not in {'GET', 'HEAD', 'OPTIONS'}:
         if not hmac.compare_digest(request.headers.get('X-CSRF-Token', ''), csrf_token(token)):
             raise HTTPException(403, 'CSRF 校验失败，请刷新后重试')

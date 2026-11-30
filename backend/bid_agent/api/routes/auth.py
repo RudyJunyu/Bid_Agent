@@ -5,6 +5,7 @@ import time
 from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
 from bid_agent.core.identity import Principal
@@ -28,9 +29,56 @@ class NewUser(BaseModel):
     is_admin: bool = False
 
 
+class PasswordReset(BaseModel):
+    password: str = Field(min_length=12, max_length=256)
+
+
 @router.get('/status')
 def auth_status():
-    return {'enabled': env_bool('BID_AUTH_ENABLED')}
+    from bid_agent.services.oidc_login import configured
+    return {'enabled': env_bool('BID_AUTH_ENABLED'), 'oidc': configured()}
+
+
+@router.get('/oidc/start')
+def oidc_start():
+    from bid_agent.services.oidc_login import begin, configured
+    if not configured():
+        raise HTTPException(404, '未配置单点登录')
+    try:
+        return RedirectResponse(begin())
+    except ValueError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@router.get('/oidc/callback')
+def oidc_callback(code: str, state: str):
+    from bid_agent.services.oidc_login import finish
+    try:
+        profile = finish(code, state)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    username = profile['username']
+    with transaction() as conn:
+        row = conn.execute("SELECT * FROM users WHERE username=? AND id!='local'", (username,)).fetchone()
+        if not row:
+            user_id = new_id('usr')
+            conn.execute(
+                'INSERT INTO users VALUES(?,?,?,?,?)',
+                (user_id, username, hash_password(secrets.token_urlsafe(24)), False, now()),
+            )
+            row = conn.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
+        token = secrets.token_urlsafe(32)
+        conn.execute('DELETE FROM sessions WHERE expires_at<?', (time.time(),))
+        conn.execute(
+            'INSERT INTO sessions VALUES(?,?,?,?)',
+            (token_hash(token), row['id'], time.time() + SESSION_SECONDS, now()),
+        )
+    redirect = RedirectResponse('/workspace.html')
+    redirect.set_cookie(
+        COOKIE_NAME, token, httponly=True, samesite='lax',
+        secure=env_bool('BID_COOKIE_SECURE'), max_age=SESSION_SECONDS, path='/',
+    )
+    return redirect
 
 
 @router.post('/login')
@@ -87,3 +135,39 @@ def create_user(body: NewUser, actor: Principal = Depends(legacy_admin)):
     except sqlite3.IntegrityError as exc:
         raise HTTPException(409, '用户名已存在') from exc
     return {'id': user_id, 'username': body.username, 'is_admin': body.is_admin}
+
+
+@router.post('/users/{user_id}/password')
+def reset_password(user_id: str, body: PasswordReset, actor: Principal = Depends(legacy_admin)):
+    with transaction() as conn:
+        row = conn.execute("SELECT id FROM users WHERE id=? AND id!='local'", (user_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, '用户不存在')
+        conn.execute('UPDATE users SET password_hash=? WHERE id=?', (hash_password(body.password), user_id))
+        conn.execute('DELETE FROM sessions WHERE user_id=?', (user_id,))
+    return {'id': user_id, 'password_reset': True, 'actor': actor.id}
+
+
+@router.post('/users/{user_id}/disable')
+def disable_user(user_id: str, actor: Principal = Depends(legacy_admin)):
+    if user_id == actor.id:
+        raise HTTPException(400, '不能停用当前登录账号')
+    from bid_agent.services.operator_settings import set_user_disabled
+    with transaction() as conn:
+        row = conn.execute("SELECT id FROM users WHERE id=? AND id!='local'", (user_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, '用户不存在')
+        conn.execute('DELETE FROM sessions WHERE user_id=?', (user_id,))
+    set_user_disabled(user_id, True)
+    return {'id': user_id, 'disabled': True}
+
+
+@router.post('/users/{user_id}/enable')
+def enable_user(user_id: str, actor: Principal = Depends(legacy_admin)):
+    from bid_agent.services.operator_settings import set_user_disabled
+    with transaction() as conn:
+        row = conn.execute("SELECT id FROM users WHERE id=? AND id!='local'", (user_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, '用户不存在')
+    set_user_disabled(user_id, False)
+    return {'id': user_id, 'disabled': False, 'actor': actor.id}

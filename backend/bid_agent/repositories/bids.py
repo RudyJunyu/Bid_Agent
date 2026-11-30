@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 from bid_agent.core.identity import Principal
+from bid_agent.repositories import reviews
 from bid_agent.repositories.platform import NotFoundError, new_id, now, transaction
 from bid_agent.repositories.workspace import check_access
 
@@ -141,20 +142,43 @@ def update_section(
     *,
     body_markdown: str,
     title: str | None = None,
-) -> dict:
+) -> tuple[dict, dict]:
     timestamp = now()
+    binding = {'approvals_revoked': 0, 'check_reopened': False}
     with transaction(immediate=True) as conn:
         section = _load_section(conn, section_id, user, write=True)
         new_title = title if title is not None else section['title']
         if not str(new_title or '').strip():
             raise ValueError('章节标题不能为空')
+        new_body = body_markdown or ''
+        new_title = str(new_title).strip()
+        body_changed = new_body != (section.get('body_markdown') or '')
+        title_changed = new_title != (section.get('title') or '')
         conn.execute(
             '''UPDATE bid_sections
                SET body_markdown=?, title=?, updated_at=?, updated_by=?
                WHERE id=?''',
-            (body_markdown or '', str(new_title).strip(), timestamp, user.id, section_id),
+            (new_body, new_title, timestamp, user.id, section_id),
         )
-    return get_section(section_id, user)
+        if body_changed or title_changed:
+            reason = reviews.BODY_CHANGE_NOTE if body_changed else reviews.TITLE_CHANGE_NOTE
+            revoked = reviews.revoke_approved_runs_for_bid(
+                conn,
+                project_id=section['project_id'],
+                bid_version_id=section['bid_version_id'],
+                actor=user,
+                section_id=section_id,
+                reason=reason,
+            )
+            binding['approvals_revoked'] = len(revoked)
+            if revoked:
+                binding['check_reopened'] = reviews.reopen_check_stage(
+                    conn,
+                    project_id=section['project_id'],
+                    actor=user,
+                    notes=reason,
+                )
+    return get_section(section_id, user), binding
 
 
 def _load_section(

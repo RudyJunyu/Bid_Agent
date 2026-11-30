@@ -13,7 +13,7 @@ def save_section(
     title: str | None = None,
     mark_generate_gate: bool = False,
 ) -> dict:
-    section = bids.update_section(
+    section, binding = bids.update_section(
         section_id,
         user,
         body_markdown=body_markdown,
@@ -32,6 +32,8 @@ def save_section(
         'section': section,
         'bid_version_id': section['bid_version_id'],
         'content_stats': bid.get('content_stats') or {},
+        'approvals_revoked': binding['approvals_revoked'],
+        'check_reopened': binding['check_reopened'],
     }
 
 

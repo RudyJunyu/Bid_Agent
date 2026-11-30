@@ -6,8 +6,9 @@ from typing import Any
 
 from bid_agent.core.identity import Principal
 from bid_agent.repositories import assets, bids, indexes, requirements as requirement_repo, workspace
-from bid_agent.repositories.workspace import check_access
 from bid_agent.repositories.platform import transaction
+from bid_agent.repositories.workspace import check_access
+from bid_agent.services import vector_index
 
 
 def rebuild_index(project_id: str, user: Principal, *, notes: str = '') -> dict:
@@ -23,10 +24,11 @@ def rebuild_index(project_id: str, user: Principal, *, notes: str = '') -> dict:
             'asset_count': corpus['asset_count'],
             'chunk_count': len(corpus['chunks']),
         },
-        notes=notes or '工作台重建关键词索引',
+        notes=notes or '工作台重建关键词与持久向量索引',
         status='ready',
     )
-    return {'index_version': version, 'chunk_count': len(corpus['chunks'])}
+    vector_index.save(version['id'], corpus['chunks'])
+    return {'index_version': version, 'chunk_count': len(corpus['chunks']), 'vector_count': len(corpus['chunks'])}
 
 
 def search(
@@ -45,15 +47,23 @@ def search(
         check_access(conn, project_id, user)
     corpus = _build_corpus(project_id, user)
     index = indexes.latest_ready(project_id, user) or rebuild_index(project_id, user)['index_version']
+    vectors = {item['id']: item.get('vector') or [] for item in vector_index.load(index['id'])}
+    if not vectors and corpus['chunks']:
+        vector_index.save(index['id'], corpus['chunks'])
+        vectors = {item['id']: item.get('vector') or [] for item in vector_index.load(index['id'])}
+    query_vector = vector_index.embed(query)
     tokens = _tokens(query)
     scored: list[dict[str, Any]] = []
     for chunk in corpus['chunks']:
-        score = _score(tokens, chunk['text'], chunk.get('title') or '')
-        if score <= 0:
+        keyword_score = _score(tokens, chunk['text'], chunk.get('title') or '')
+        vector_score = vector_index.cosine(query_vector, vectors.get(chunk['id']) or [])
+        if keyword_score <= 0 and vector_score < 0.2:
             continue
+        score = keyword_score + (0.35 * vector_score)
         scored.append({
             **chunk,
             'score': round(score, 4),
+            'vector_score': round(vector_score, 4),
             'project_id': project_id,
         })
     scored.sort(key=lambda item: (-item['score'], item.get('title') or ''))

@@ -1,6 +1,6 @@
 # 投标闭环骨架：闸门／目录／章节／矩阵／资产／检索／成章／审查／导出
 
-版本：2026-11-18。在 0.3.0（B01–B07 草案）之上，工作台具备「要求确认 → 企业资产 → 目录 → 章节／证据成章 → 响应矩阵 → 审查审批 → 模板化 DOCX／可选 PDF」闭环骨架。支持 SQLite platform v9 与 PostgreSQL Alembic `b08_0001`；生产切流按 [B08](b08-postgres.md) 执行，本轮未改变审查闸门业务规则。
+版本：2026-11-18，审查闸门补充于 2026-11-30。在 0.3.0（B01–B07 草案）之上，工作台具备「要求确认 → 企业资产 → 目录 → 章节／证据成章 → 响应矩阵 → 审查审批 → 模板化 DOCX／可选 PDF」闭环骨架。支持 SQLite platform v9 与 PostgreSQL Alembic `b08_0001`；生产切流按 [B08](b08-postgres.md) 执行。2026-11-30 起，章节正文实际变化会使该标书版本的审查批准失效，并重新打开 check；未重新批准不能通过 check 或导出。
 
 ## 1. 能力与落点
 
@@ -12,7 +12,7 @@
 | 企业资产（B09） | `enterprise_assets` 等 | 过期不可用于生成 |
 | 证据检索（B10） | `evidence_search`／`index_versions` | 项目内关键词；Recall@K |
 | 证据成章（B12） | `evidence_section` | 规则拼装；无依据标【待补充】；暂关 LLM |
-| 审查审批（B15） | `compliance_*`／`audit_logs` | 高风险必填备注；任务批准 |
+| 审查审批（B15） | `compliance_*`／`audit_logs` | 高风险必填备注；任务批准。标题或正文变化、发现状态变更后，该标书版本的批准失效，check 需重新通过 |
 | 导出模板（B14） | `export_templates`／`docx_export`／`pdf_convert` | full／technical／commercial／dark_technical；页码／目录／附录；可选 LibreOffice PDF |
 | 运维演练（B16） | `scripts/drill_*`、`docs/operations/drills.md` | 备份哈希／健康延迟探测，非生产 RTO 签字 |
 | MinerU 状态 | `/v1/integrations/mineru` | 只读／探活 |

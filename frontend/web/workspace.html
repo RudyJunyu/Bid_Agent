@@ -17,6 +17,7 @@
     <form id="loginForm"><label>用户名<input id="username" autocomplete="username" required maxlength="64" /></label>
       <label>密码<input id="password" type="password" autocomplete="current-password" required maxlength="256" /></label>
       <button class="primary" type="submit">登录</button></form>
+    <p><a id="oidcLogin" href="/api/auth/oidc/start" hidden>使用组织账号登录</a></p>
   </section>
   <main id="workspace" class="layout" hidden>
     <aside class="project-panel">
@@ -59,7 +60,7 @@
               <button id="reloadRequirements" type="button">重新加载</button>
             </div>
           </div>
-          <p id="llmHint" class="muted">默认规则抽取。勾选精抽需在 `.env` 配置 `LLM_API_KEY`；模型默认 DeepSeek V4.1 Flash。</p>
+          <p id="llmHint" class="muted">默认规则抽取。勾选精抽需在 `.env` 配置硅基流动的 `LLM_API_KEY`；模型为硅基流动上的 DeepSeek V4.1 Flash。</p>
           <div id="requirementFilters" class="requirement-filters" role="tablist" aria-label="要求类别"></div>
           <div id="requirements" class="requirements"></div>
         </section>
@@ -155,6 +156,7 @@
               <div class="actions">
                 <label class="check"><input id="markGenerateGate" type="checkbox" checked /> 保存时通过「章节生成」闸门</label>
                 <button id="seedSection" type="button">填入待补草稿</button>
+                <label class="check"><input id="useLlmSection" type="checkbox" /> 用模型改写（仍禁止编造编号和姓名）</label>
                 <button id="generateEvidenceSection" type="button">证据约束生成</button>
                 <button id="saveSection" class="primary" type="button">保存本章</button>
               </div>
@@ -203,6 +205,32 @@
           <div id="reviewFindings" class="review-findings"></div>
           <div id="auditLogs" class="audit-logs" hidden></div>
         </section>
+        <section id="operatorPanel" class="card">
+          <div class="section-heading">
+            <div>
+              <h2>运行目标</h2>
+              <p id="operatorNote" class="muted">个人安装的默认恢复目标。没有单独的生产库时，不需要做切流。</p>
+            </div>
+            <button id="saveOperator" type="button">保存目标</button>
+          </div>
+          <div class="form-grid">
+            <label>恢复点目标（小时）
+              <select id="rpoHours">
+                <option value="1">1</option><option value="6">6</option><option value="12">12</option>
+                <option value="24" selected>24</option><option value="48">48</option><option value="72">72</option>
+              </select>
+            </label>
+            <label>恢复时间目标（小时）
+              <select id="rtoHours">
+                <option value="1">1</option><option value="2" selected>2</option><option value="4">4</option>
+                <option value="8">8</option><option value="24">24</option>
+              </select>
+            </label>
+            <label>批准级数
+              <select id="approvalLevels"><option value="1" selected>单级</option><option value="2">两人会签</option></select>
+            </label>
+          </div>
+        </section>
         <section id="exportPanel" class="card" hidden>
           <div class="section-heading">
             <div>
@@ -218,6 +246,7 @@
           </div>
           <div class="form-grid">
             <label>导出模板<select id="exportTemplate"><option value="full">完整投标文件</option></select></label>
+            <label>上传 Word 模板<input id="templateFile" type="file" accept=".docx" /><button id="uploadTemplate" type="button">上传模板</button></label>
             <label>投标人名称<input id="bidderName" maxlength="200" placeholder="可选，写入封面；暗标模板将隐藏" /></label>
             <label>跳过备注<input id="exportNotes" maxlength="200" placeholder="强制跳过时填写" /></label>
           </div>

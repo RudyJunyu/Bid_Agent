@@ -15,6 +15,7 @@ from bid_agent.api.routes import (
     health,
     integrations,
     knowledge,
+    operator,
     projects,
     requirements,
     responses,
@@ -53,6 +54,7 @@ def create_app() -> FastAPI:
     app.include_router(assets.router)
     app.include_router(retrieval.router)
     app.include_router(integrations.router)
+    app.include_router(operator.router)
     for route in (documents.router, projects.router, knowledge.router):
         app.include_router(route, dependencies=[Depends(legacy_admin)])
 

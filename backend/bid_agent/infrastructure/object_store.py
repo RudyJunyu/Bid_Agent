@@ -108,4 +108,14 @@ class LocalObjectStore:
             raise ValueError('HTML 文件头无效')
 
 
-object_store: ObjectStore = LocalObjectStore()
+def build_object_store() -> ObjectStore:
+    mode = os.getenv('BID_OBJECT_STORE', 'local').strip().lower() or 'local'
+    if mode == 's3':
+        from bid_agent.infrastructure.s3_store import build_s3_store
+        return build_s3_store()
+    if mode != 'local':
+        raise ValueError('BID_OBJECT_STORE 只能是 local 或 s3')
+    return LocalObjectStore()
+
+
+object_store: ObjectStore = build_object_store()

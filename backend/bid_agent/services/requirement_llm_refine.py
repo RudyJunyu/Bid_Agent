@@ -93,7 +93,7 @@ def build_requirement_llm(
     except ValueError:
         # Allow raw provider model ids already stored in env.
         resolved_model = display_or_id
-        base_url = os.getenv('LLM_BASE_URL') or resolve_llm_selection('deepseek', 'DeepSeek V4.1 Flash')[1]
+        base_url = os.getenv('LLM_BASE_URL') or resolve_llm_selection('siliconflow', 'DeepSeek V4.1 Flash')[1]
     return LLM_Invoke(
         model=resolved_model,
         base_url=base_url,

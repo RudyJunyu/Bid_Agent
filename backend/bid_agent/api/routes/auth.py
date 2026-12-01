@@ -57,16 +57,25 @@ def oidc_callback(code: str, state: str):
         profile = finish(code, state)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    from bid_agent.services.oidc_login import account_action, identity_hash
+    from bid_agent.services.operator_settings import is_disabled
     username = profile['username']
     with transaction() as conn:
         row = conn.execute("SELECT * FROM users WHERE username=? AND id!='local'", (username,)).fetchone()
-        if not row:
+        action = account_action(row['password_hash'] if row else None, profile['subject'])
+        if action == 'local':
+            raise HTTPException(409, '该用户名已有本地账号，不能用单点登录进入')
+        if action == 'conflict':
+            raise HTTPException(409, '该用户名已绑定其他单点身份')
+        if action == 'create':
             user_id = new_id('usr')
             conn.execute(
                 'INSERT INTO users VALUES(?,?,?,?,?)',
-                (user_id, username, hash_password(secrets.token_urlsafe(24)), False, now()),
+                (user_id, username, identity_hash(profile['subject']), False, now()),
             )
             row = conn.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
+        if is_disabled(row['id']):
+            raise HTTPException(401, '账号已停用')
         token = secrets.token_urlsafe(32)
         conn.execute('DELETE FROM sessions WHERE expires_at<?', (time.time(),))
         conn.execute(

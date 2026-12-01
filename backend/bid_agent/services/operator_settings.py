@@ -8,7 +8,7 @@ from pathlib import Path
 
 from bid_agent.core.settings import DATABASE_URL, STORAGE_DIR
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 _OVERRIDE: Path | None = None
 RPO_CHOICES = (1, 6, 12, 24, 48, 72)
 RTO_CHOICES = (1, 2, 4, 8, 24)
@@ -50,29 +50,31 @@ def load() -> dict:
 
 
 def update(patch: dict) -> dict:
-    current = load()
-    next_value = {
-        'rpo_hours': _choice(patch.get('rpo_hours', current['rpo_hours']), RPO_CHOICES, current['rpo_hours']),
-        'rto_hours': _choice(patch.get('rto_hours', current['rto_hours']), RTO_CHOICES, current['rto_hours']),
-        'approval_levels': 2 if int(patch.get('approval_levels', current['approval_levels']) or 1) >= 2 else 1,
-        'disabled_user_ids': list(current['disabled_user_ids']),
-    }
-    _write(next_value)
-    return load()
+    with _LOCK:
+        current = load()
+        next_value = {
+            'rpo_hours': _choice(patch.get('rpo_hours', current['rpo_hours']), RPO_CHOICES, current['rpo_hours']),
+            'rto_hours': _choice(patch.get('rto_hours', current['rto_hours']), RTO_CHOICES, current['rto_hours']),
+            'approval_levels': 2 if int(patch.get('approval_levels', current['approval_levels']) or 1) >= 2 else 1,
+            'disabled_user_ids': list(current['disabled_user_ids']),
+        }
+        _write(next_value)
+        return load()
 
 
 def set_user_disabled(user_id: str, disabled: bool) -> dict:
-    current = load()
-    ids = [item for item in current['disabled_user_ids'] if item != user_id]
-    if disabled:
-        ids.append(user_id)
-    _write({
-        'rpo_hours': current['rpo_hours'],
-        'rto_hours': current['rto_hours'],
-        'approval_levels': current['approval_levels'],
-        'disabled_user_ids': ids,
-    })
-    return load()
+    with _LOCK:
+        current = load()
+        ids = [item for item in current['disabled_user_ids'] if item != user_id]
+        if disabled:
+            ids.append(user_id)
+        _write({
+            'rpo_hours': current['rpo_hours'],
+            'rto_hours': current['rto_hours'],
+            'approval_levels': current['approval_levels'],
+            'disabled_user_ids': ids,
+        })
+        return load()
 
 
 def is_disabled(user_id: str) -> bool:

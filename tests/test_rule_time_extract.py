@@ -53,6 +53,16 @@ def test_rule_profile_reads_datetime_on_next_line():
     assert profile.get('是否允许联合体投标') == '否'
 
 
+def test_yes_no_does_not_treat_template_as_no():
+    from bid_agent.analysis.rule_extractor import _yes_no_from_text
+    keywords = ('联合体投标', '接受联合体')
+    assert _yes_no_from_text('本项目（是/否）接受联合体投标：是', keywords) == '是'
+    assert _yes_no_from_text('本项目（是/否）接受联合体投标：否', keywords) == '否'
+    assert _yes_no_from_text('本项目不接受联合体投标', keywords) == '否'
+    assert _yes_no_from_text('本项目接受联合体投标', keywords) == '是'
+    assert _yes_no_from_text('招标公告没有这项说明', keywords) == '未提及'
+
+
 def test_requirement_extract_times_and_joint_venture_evidence():
     sections = _anyang_announcement_sections()
     blocks = [

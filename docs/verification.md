@@ -1,5 +1,9 @@
 # 0.3.0 验证记录
 
+## 2026-12-01 16:49：闸门、抽取、登录与工作台编辑
+
+`BID_AUTH_ENABLED=false` 下全量 `python -m pytest -q` 为 85 passed、4 skipped。覆盖未批准版本不能导出、占位正文不算已起草、再抽取保留矩阵状态、「是否」模板不再判成否、单点登录不绑定本地密码、无项目身份不能创建企业资产、S3 哈希不一致拒绝缓存、MinerU 401 不算探活成功、精抽不重复启动。`ruff check` 与 `node --check frontend/web/workspace.js frontend/web/api.js` 通过。没有浏览器点击，没有重建容器，没有对真实 S3、OIDC 或 LibreOffice 做联调。
+
 ## 2026-12-01 00:48：S3、向量、模板、OIDC、容器内 PDF
 
 `tests/test_platform_capabilities.py`、`test_retrieval_and_evidence.py`、`test_export_templates.py` 共 10 项通过。重建后的 api 容器里 `soffice` 为 LibreOffice 25.2.3.2。未配置 S3 和 OIDC，因此仍走本地对象目录和账号密码。Windows 上从 Python 连接 `docker_engine` 管道仍是 permission denied；脚本会再试另一条管道，交互终端里的 `docker` 命令本身是通的。

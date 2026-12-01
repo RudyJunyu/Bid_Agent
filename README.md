@@ -281,7 +281,7 @@ BID_ADMIN_PASSWORD=自己的网页登录密码
 BID_COOKIE_SECURE=false
 ```
 
-`LLM_API_KEY` 填自己的 DeepSeek 密钥。`MINERU_API_TOKEN` 只在使用远程解析时填写。向量、重排和搜索保持模板里的关闭状态即可。
+`LLM_API_KEY` 填自己的硅基流动密钥。`MINERU_API_TOKEN` 只在使用远程解析时填写。向量、重排和搜索保持模板里的关闭状态即可。
 
 ```powershell
 docker compose -f compose.yaml -f compose.postgres.yaml up -d --build --wait --wait-timeout 180

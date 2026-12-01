@@ -408,13 +408,29 @@ def _infer_project_domain(text: str) -> str:
 
 
 def _yes_no_from_text(text: str, positive_keywords: tuple[str, ...]) -> str:
+    """Read an explicit yes/no. A bare 否 inside 是否 or 否决 is not an answer."""
     value = str(text or "")
-    if any(keyword in value for keyword in positive_keywords):
-        window = value[max(0, min(value.find(k) for k in positive_keywords if k in value) - 12) :]
-        if re.search(r"不接受|不允许|不得|否", window[:60]):
-            return "否"
-        return "是"
-    return "否"
+    indexes = [value.find(keyword) for keyword in positive_keywords if keyword in value]
+    if not indexes:
+        return "未提及"
+    for keyword in positive_keywords:
+        start = 0
+        while True:
+            found = value.find(keyword, start)
+            if found < 0:
+                break
+            snippet = re.sub(r"[（(]\s*是\s*/\s*否\s*[)）]", "", value[max(0, found - 16):found + 48])
+            if re.search(r"[：:]\s*否(?:\s|$|[，。；)）])", snippet):
+                return "否"
+            if re.search(r"[：:]\s*是(?:\s|$|[，。；)）])", snippet):
+                return "是"
+            start = found + len(keyword)
+    window = value[max(0, min(indexes) - 16):min(indexes) + 48]
+    window = re.sub(r"[（(]\s*是\s*/\s*否\s*[)）]", "", window)
+    window = re.sub(r"是否|否则|否决|否认", "", window)
+    if re.search(r"不接受|不允许|不得|不可以|不可|禁止|拒绝", window):
+        return "否"
+    return "是"
 
 
 def _guess_title_level(title: str) -> int:

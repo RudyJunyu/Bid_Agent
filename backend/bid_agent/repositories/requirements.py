@@ -11,6 +11,14 @@ def public_item(row) -> dict:
     return item
 
 
+def _draft_key(category: str, field_key: str | None, title: str) -> str:
+    token = (field_key or '').strip() or ''.join((title or '').split())[:80]
+    return f'{category}\0{token}'
+
+
+_HUMAN_REVIEW = {'confirmed', 'rejected', 'conflict'}
+
+
 def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | None,
                    items: list[dict], user, extractor_version: str) -> list[dict]:
     with transaction(immediate=True) as conn:
@@ -23,15 +31,44 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
         ).fetchone()
         if not version:
             raise NotFoundError('文档版本不存在')
-        # Keep human-confirmed rows; refresh drafts from this extractor only.
-        conn.execute(
-            '''DELETE FROM requirement_items
-               WHERE document_version_id=? AND extractor_version=? AND review_status='draft' ''',
-            (document_version_id, extractor_version),
-        )
+        existing = {
+            _draft_key(row['category'], row['field_key'], row['title']): row
+            for row in conn.execute(
+                'SELECT * FROM requirement_items WHERE document_version_id=?',
+                (document_version_id,),
+            ).fetchall()
+        }
         timestamp = now()
-        saved = []
+        saved: list[str] = []
         for item in items:
+            key = _draft_key(item['category'], item.get('field_key'), item['title'])
+            previous = existing.get(key)
+            if previous and (previous['review_status'] or 'draft') in _HUMAN_REVIEW:
+                # Keep the human decision and the id that matrix rows point at.
+                conn.execute(
+                    '''UPDATE requirement_items
+                       SET extractor_version=?, job_id=?, updated_at=?
+                       WHERE id=?''',
+                    (extractor_version, job_id, timestamp, previous['id']),
+                )
+                saved.append(previous['id'])
+                continue
+            if previous:
+                conn.execute(
+                    '''UPDATE requirement_items
+                       SET job_id=?, category=?, field_key=?, title=?, raw_text=?,
+                           normalized_value=?, confidence=?, source_refs_json=?,
+                           extractor_version=?, updated_at=?
+                       WHERE id=?''',
+                    (
+                        job_id, item['category'], item.get('field_key'), item['title'], item['raw_text'],
+                        item.get('normalized_value'), float(item.get('confidence') or 0),
+                        json.dumps(item.get('source_refs') or [], ensure_ascii=False),
+                        extractor_version, timestamp, previous['id'],
+                    ),
+                )
+                saved.append(previous['id'])
+                continue
             item_id = item.get('id') or new_id('req')
             conn.execute(
                 '''INSERT INTO requirement_items(
@@ -50,13 +87,27 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
                 ),
             )
             saved.append(item_id)
+            existing[key] = {'id': item_id, 'review_status': item.get('review_status') or 'draft'}
+        if saved:
+            marks = ','.join('?' for _ in saved)
+            conn.execute(
+                f'''DELETE FROM requirement_items
+                    WHERE document_version_id=? AND review_status='draft' AND id NOT IN ({marks})''',
+                (document_version_id, *saved),
+            )
+        else:
+            conn.execute(
+                '''DELETE FROM requirement_items
+                   WHERE document_version_id=? AND review_status='draft' ''',
+                (document_version_id,),
+            )
         if not saved:
             return []
         rows = conn.execute(
             f'''SELECT * FROM requirement_items WHERE id IN ({','.join('?' for _ in saved)})
                 ORDER BY category, created_at''',
             saved,
-        ).fetchall() if saved else []
+        ).fetchall()
         return [public_item(row) for row in rows]
 
 

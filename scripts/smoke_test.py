@@ -20,7 +20,7 @@ def main():
             if key:
                 assert key in json.loads(content), path
             if path == '/':
-                assert b'./app.js' in content
+                assert b'./workspace.js' in content
             print('PASS', path)
 
 

@@ -17,17 +17,17 @@ def mark_stage(
     notes = (notes or '').strip()
     if stage == 'check' and status in {'passed', 'skipped'}:
         open_high = reviews.count_open_high_risk(project_id, user)
-        if open_high:
+        readiness = reviews.review_readiness(project_id, user)
+        approved = bool(readiness['latest_run_id']) and readiness['latest_approval_status'] == 'approved'
+        if open_high or not approved:
             if not force_skip_high_risk:
-                raise ValueError(
-                    f'仍有 {open_high} 条高风险／严重审查发现未处理，不能通过合规审查闸门'
-                )
-            if not (user.is_admin or notes):
-                raise ValueError('强制跳过高风险未闭环需管理员身份或填写备注')
-        if not force_skip_high_risk:
-            readiness = reviews.review_readiness(project_id, user)
-            if readiness['latest_run_id'] and readiness['latest_approval_status'] != 'approved':
+                if open_high:
+                    raise ValueError(
+                        f'仍有 {open_high} 条高风险／严重审查发现未处理，不能通过合规审查闸门'
+                    )
                 raise ValueError('最近一次审查尚未批准，不能通过合规审查闸门')
+            if not (user.is_admin or notes):
+                raise ValueError('强制跳过审查批准或高风险未闭环需管理员身份或填写备注')
     item = stages.mark_stage(
         project_id, stage, user, status=status, notes=notes,
     )

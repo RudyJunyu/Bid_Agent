@@ -1,6 +1,8 @@
 """Optional OpenID Connect login. Disabled until the issuer and client are configured."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -46,11 +48,30 @@ def finish(code: str, state: str) -> dict:
     if not access:
         raise ValueError('身份提供者没有返回访问令牌')
     profile = _get_json(document.get('userinfo_endpoint') or '', access) if document.get('userinfo_endpoint') else {}
-    username = str(profile.get('preferred_username') or profile.get('email') or profile.get('sub') or '').strip()
+    subject = str(profile.get('sub') or profile.get('email') or profile.get('preferred_username') or '').strip()
+    username = str(profile.get('preferred_username') or profile.get('email') or subject).strip()
     username = ''.join(char for char in username if char.isalnum() or char in '_.@-')[:64]
-    if len(username) < 3:
+    if len(username) < 3 or not subject:
         raise ValueError('身份提供者没有返回可用的用户名')
-    return {'username': username, 'email': str(profile.get('email') or '')}
+    return {'username': username, 'email': str(profile.get('email') or ''), 'subject': subject}
+
+
+def identity_hash(subject: str) -> str:
+    """Stable marker for an OIDC account. It is not a password hash."""
+    digest = hashlib.sha256(subject.encode()).hexdigest()
+    return f'oidc${digest}'
+
+
+def account_action(existing_hash: str | None, subject: str) -> str:
+    """Return create, login, conflict, or local. Never attach OIDC to a password account."""
+    if not existing_hash:
+        return 'create'
+    expected = identity_hash(subject)
+    if len(existing_hash) == len(expected) and hmac.compare_digest(existing_hash, expected):
+        return 'login'
+    if existing_hash.startswith('oidc$'):
+        return 'conflict'
+    return 'local'
 
 
 def _issuer() -> str:

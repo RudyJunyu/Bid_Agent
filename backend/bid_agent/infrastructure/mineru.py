@@ -292,7 +292,8 @@ def _find_markdown_name(archive: zipfile.ZipFile) -> str:
 
 
 def _auth_headers() -> Dict[str, str]:
-    token = os.getenv("MINERU_API_TOKEN") or os.getenv("MINERU_TOKEN")
+    from bid_agent.services.mineru_config import _token
+    token = _token() or os.getenv("MINERU_TOKEN")
     if not token:
         raise ValueError("Please set MINERU_API_TOKEN in .env before calling MinerU.")
     return {
@@ -319,4 +320,5 @@ def _json_response(response: requests.Response) -> Dict[str, Any]:
 
 
 def _request_timeout() -> int:
-    return int(os.getenv("MINERU_REQUEST_TIMEOUT", "60"))
+    from bid_agent.services.mineru_config import _timeout
+    return _timeout()

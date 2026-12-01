@@ -47,6 +47,89 @@ def test_custom_template_roundtrip(tmp_path, monkeypatch):
     assert json.loads((tmp_path / 'custom_templates.json').read_text(encoding='utf-8'))
 
 
+def test_oidc_does_not_bind_a_local_password(client):
+    del client
+    from bid_agent.core.security import hash_password
+    from bid_agent.services.oidc_login import account_action, identity_hash
+    subject = 'oidc-subject-1'
+    assert account_action(None, subject) == 'create'
+    assert account_action(identity_hash(subject), subject) == 'login'
+    assert account_action(identity_hash('other-subject'), subject) == 'conflict'
+    assert account_action(hash_password('correct-horse-battery'), subject) == 'local'
+
+
+def test_s3_cache_checks_content_hash(tmp_path):
+    import hashlib
+    from bid_agent.infrastructure.object_store import LocalObjectStore
+    from bid_agent.infrastructure.s3_store import S3ConfigError, S3ObjectStore
+    cache = LocalObjectStore(tmp_path)
+    store = S3ObjectStore(
+        endpoint='http://example.invalid', bucket='bid', access_key='key', secret_key='secret', cache=cache,
+    )
+    store._request = lambda *_args, **_kwargs: b'not-the-object'
+    with pytest.raises(S3ConfigError):
+        store.path('ab/' + ('a' * 64) + '.pdf')
+    payload = b'hello-object'
+    digest = hashlib.sha256(payload).hexdigest()
+    key = f'{digest[:2]}/{digest}.pdf'
+    store._request = lambda *_args, **_kwargs: payload
+    assert store.path(key).read_bytes() == payload
+    store._request = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError('cached object should not be downloaded again'))
+    assert store.path(key).read_bytes() == payload
+
+
+def test_pdf_conversion_uses_writable_profile(tmp_path):
+    from bid_agent.infrastructure.pdf_convert import libreoffice_args, libreoffice_env
+    root = tmp_path / 'pdf'
+    args = libreoffice_args('soffice', root, root / 'input.docx')
+    assert any(item.startswith('-env:UserInstallation=') for item in args)
+    env = libreoffice_env(root)
+    assert env['HOME'] == str(root)
+
+
+def test_mineru_override_is_shared_and_auth_failure_is_not_ok(tmp_path, monkeypatch):
+    from bid_agent.services import mineru_config
+    monkeypatch.setattr(mineru_config, '_OVERRIDE', tmp_path / 'mineru.json')
+    mineru_config._runtime_overrides.clear()
+    mineru_config.set_runtime_override(token='persisted-token-1234', timeout=40)
+    mineru_config._runtime_overrides.clear()
+    assert mineru_config._token() == 'persisted-token-1234'
+    assert mineru_config._timeout() == 40
+
+    class Response:
+        status_code = 401
+        text = 'unauthorized'
+
+    monkeypatch.setattr(mineru_config.requests, 'get', lambda *_args, **_kwargs: Response())
+    assert mineru_config.test_connection()['ok'] is False
+
+
+def test_refine_running_job_is_not_started_twice(tmp_path, monkeypatch):
+    import os
+    import time
+    from bid_agent.core.identity import Principal
+    from bid_agent.services import refine_jobs
+    monkeypatch.setattr(refine_jobs, '_OVERRIDE', tmp_path)
+    version = 'dv_refine'
+    refine_jobs._write(version, {
+        'status': 'running', 'pid': os.getpid(), 'started_at': time.time(),
+        'document_version_id': version, 'error': '',
+    })
+    called = {}
+    monkeypatch.setattr(refine_jobs, '_run', lambda **_kwargs: called.setdefault('ran', True))
+    result = refine_jobs.start(
+        version, 'prj', 'job', {}, Principal('local', '__local__', True),
+        llm_vendor=None, llm_model=None,
+    )
+    assert result['status'] == 'running'
+    assert 'ran' not in called
+    refine_jobs._write(version, {
+        'status': 'running', 'pid': -1, 'started_at': time.time(),
+        'document_version_id': version, 'error': '',
+    })
+    assert refine_jobs.read(version)['status'] == 'failed'
+
+
 def test_oidc_disabled_by_default(client):
     status = client.get('/auth/status')
     assert status.status_code == 200

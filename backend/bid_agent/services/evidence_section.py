@@ -14,17 +14,36 @@ FORBIDDEN_FABRICATION = re.compile(
 LABELED_FACT = re.compile(
     r'(证书编号|合同编号|金额|人员姓名|身份证|手机号)[：:]\s*([^\s，。；\n]+)'
 )
+_PHONE = re.compile(r'(?<!\d)1[3-9]\d{9}(?!\d)')
+_ID_CARD = re.compile(r'(?<!\d)\d{17}[\dXx](?!\d)')
+_MONEY = re.compile(r'(?<!\d)\d[\d,]*(?:\.\d+)?\s*(?:万元|元)')
+_PERSON_ROLE = re.compile(r'(项目经理|负责人|联系人)(?:为|是|[:：])?\s*([\u4e00-\u9fff]{2,4})')
+
+
+def _keep_or_placeholder(value: str, corpus: str) -> str:
+    return value if value and value in corpus else '【待补充】'
 
 
 def scrub_unsupported_facts(body: str, corpus: str) -> str:
-    """Drop labeled facts the source evidence does not contain."""
+    """Drop facts the source evidence does not contain."""
     def replace(match: re.Match) -> str:
         label, value = match.group(1), match.group(2)
         if value.startswith('【待补充】') or (value and value in corpus):
             return match.group(0)
         return f'{label}：【待补充】'
 
-    return LABELED_FACT.sub(replace, body or '')
+    cleaned = LABELED_FACT.sub(replace, body or '')
+    cleaned = _PHONE.sub(lambda match: _keep_or_placeholder(match.group(0), corpus), cleaned)
+    cleaned = _ID_CARD.sub(lambda match: _keep_or_placeholder(match.group(0), corpus), cleaned)
+    cleaned = _MONEY.sub(lambda match: _keep_or_placeholder(match.group(0), corpus), cleaned)
+
+    def replace_role(match: re.Match) -> str:
+        name = match.group(2)
+        if name in corpus:
+            return match.group(0)
+        return f'{match.group(1)}【待补充】'
+
+    return _PERSON_ROLE.sub(replace_role, cleaned)
 
 
 def draft_section_with_llm(title: str, evidence: dict, llm) -> str:

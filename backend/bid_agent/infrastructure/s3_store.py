@@ -43,11 +43,16 @@ class S3ObjectStore:
 
     def path(self, key: str) -> Path:
         target = self.cache.path(key)
-        if target.is_file():
+        expected = _key_digest(key)
+        if target.is_file() and _file_sha256(target) == expected:
             return target
         payload = self._request('GET', key)
+        if hashlib.sha256(payload).hexdigest() != expected:
+            raise S3ConfigError('S3 对象内容与保存的 SHA-256 不一致')
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(payload)
+        temporary = target.with_name(f'.{target.name}.part')
+        temporary.write_bytes(payload)
+        os.replace(temporary, target)
         return target
 
     def _request(self, method: str, key: str, body: bytes = b'', content_type: str = 'application/octet-stream') -> bytes:
@@ -101,6 +106,18 @@ def build_s3_store() -> S3ObjectStore:
         secret_key=os.getenv('BID_S3_SECRET_KEY', '').strip(),
         region=os.getenv('BID_S3_REGION', 'us-east-1').strip() or 'us-east-1',
     )
+
+
+def _key_digest(key: str) -> str:
+    return Path(key).stem
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _derive(secret: str, datestamp: str, region: str) -> bytes:

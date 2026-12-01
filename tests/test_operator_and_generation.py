@@ -12,6 +12,10 @@ def test_scrub_replaces_facts_missing_from_evidence():
     assert '100元' not in cleaned
     assert '已备案-1' in cleaned
     assert cleaned.count('【待补充】') >= 2
+    prose = scrub_unsupported_facts('项目经理张三，电话13800138000，报价80万元', corpus)
+    assert '张三' not in prose
+    assert '13800138000' not in prose
+    assert '80万元' not in prose
 
 
 def test_operator_defaults_and_choices(tmp_path, monkeypatch):

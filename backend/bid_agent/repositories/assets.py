@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 BUSINESS_TZ = ZoneInfo('Asia/Shanghai')
 
 from bid_agent.core.identity import Principal
-from bid_agent.repositories.platform import NotFoundError, new_id, now, transaction
+from bid_agent.repositories.platform import ForbiddenError, NotFoundError, new_id, now, transaction
 from bid_agent.repositories.workspace import check_access
 
 CATEGORIES = {
@@ -16,6 +16,32 @@ CATEGORIES = {
 }
 STATUSES = {'draft', 'pending_review', 'active', 'expired', 'disabled'}
 USABLE_STATUSES = {'active'}
+
+
+def ensure_member(user: Principal) -> None:
+    """Organization library is visible to admins and project members."""
+    if user.is_admin:
+        return
+    with transaction() as conn:
+        row = conn.execute(
+            'SELECT 1 FROM project_members WHERE user_id=?',
+            (user.id,),
+        ).fetchone()
+    if not row:
+        raise ForbiddenError('需要项目成员身份才能查看企业资产')
+
+
+def ensure_writer(user: Principal) -> None:
+    """Viewers and users without a project cannot change certificates or personnel files."""
+    if user.is_admin:
+        return
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM project_members WHERE user_id=? AND role IN ('owner','editor')",
+            (user.id,),
+        ).fetchone()
+    if not row:
+        raise ForbiddenError('只有管理员或项目编辑可以修改企业资产')
 
 
 def create_asset(
@@ -41,6 +67,7 @@ def create_asset(
     title = (title or '').strip()
     if not title:
         raise ValueError('资产标题不能为空')
+    ensure_writer(user)
     asset_id = new_id('ea')
     timestamp = now()
     status = _effective_status(status, expires_on)
@@ -78,6 +105,7 @@ def update_asset(
     metadata: dict | None = None,
     clear_expires_on: bool = False,
 ) -> dict:
+    ensure_writer(user)
     timestamp = now()
     with transaction(immediate=True) as conn:
         row = conn.execute('SELECT * FROM enterprise_assets WHERE id=?', (asset_id,)).fetchone()
@@ -116,6 +144,7 @@ def update_asset(
 
 
 def get_asset(asset_id: str, user: Principal) -> dict:
+    ensure_member(user)
     with transaction(immediate=True) as conn:
         row = conn.execute('SELECT * FROM enterprise_assets WHERE id=?', (asset_id,)).fetchone()
         if not row:
@@ -148,6 +177,7 @@ def list_assets(
     organization_key: str = 'default',
     limit: int = 200,
 ) -> list[dict]:
+    ensure_member(user)
     with transaction(immediate=True) as conn:
         _refresh_all_expired(conn, organization_key)
         clauses = ['organization_key=?']
@@ -195,6 +225,7 @@ def add_version(
     stored: dict,
     notes: str = '',
 ) -> dict:
+    ensure_writer(user)
     timestamp = now()
     with transaction(immediate=True) as conn:
         row = conn.execute('SELECT id FROM enterprise_assets WHERE id=?', (asset_id,)).fetchone()
@@ -237,6 +268,7 @@ def add_version(
 
 
 def get_version(version_id: str, user: Principal) -> dict:
+    ensure_member(user)
     with transaction() as conn:
         row = conn.execute(
             '''SELECT v.*, a.organization_key

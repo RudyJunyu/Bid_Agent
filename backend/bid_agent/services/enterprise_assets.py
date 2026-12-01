@@ -116,7 +116,7 @@ def match_assets_for_requirement(requirement: dict, candidate_assets: list[dict]
         for tag in asset.get('tags') or []:
             if tag and str(tag) in text:
                 score += 1
-        if score or (allowed and asset.get('category') in allowed and category == 'qualification'):
+        if score > 0:
             matches.append({**asset, 'match_score': score})
     matches.sort(key=lambda item: (-item.get('match_score', 0), item.get('title') or ''))
     return matches[:5]

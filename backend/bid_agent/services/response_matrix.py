@@ -9,6 +9,23 @@ from bid_agent.services import enterprise_assets
 from bid_agent.services.score_coverage import compute_score_coverage, scoring_matrix_from_requirements
 
 MATRIX_CATEGORIES = {'qualification', 'rejection', 'commercial', 'technical', 'scoring'}
+_BOILERPLATE = (
+    '请在此填写本章响应要点、证据引用与企业材料对应说明。',
+    '缺少企业侧事实时保留【待补充】，不要编造证书编号、金额或人员姓名。',
+    '【待补充】',
+)
+
+
+def _substantive_body(body: str) -> bool:
+    """Placeholder-only chapter text is not a drafted response."""
+    text = str(body or '')
+    for marker in _BOILERPLATE:
+        text = text.replace(marker, '')
+    lines = [
+        line.strip(' \t，。；、') for line in text.splitlines()
+        if line.strip() and not line.strip().startswith('#')
+    ]
+    return any(line for line in lines)
 CATEGORY_DEFAULT_SECTION = {
     'qualification': 'qualification',
     'commercial': 'commercial',
@@ -47,7 +64,7 @@ def rebuild_matrix(bid_version_id: str, user: Principal) -> dict:
     rows: list[dict] = []
     for item in eligible:
         section = _suggest_section(item, sections, section_by_key, score_map)
-        has_body = bool(str((section or {}).get('body_markdown') or '').strip())
+        has_body = _substantive_body((section or {}).get('body_markdown') or '')
         if section and has_body:
             status = 'drafted'
         elif section:

@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
+import time
 from pathlib import Path
 
 from bid_agent.core.identity import Principal
 from bid_agent.core.settings import STORAGE_DIR
 from bid_agent.services.requirement_extract import extract_and_store
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 _OVERRIDE: Path | None = None
+_STALE_SECONDS = 30 * 60
 
 
 def _dir() -> Path:
@@ -22,7 +25,7 @@ def _path(version_id: str) -> Path:
     return _dir() / f'{safe}.json'
 
 
-def read(version_id: str) -> dict | None:
+def _load(version_id: str) -> dict | None:
     path = _path(version_id)
     if not path.is_file():
         return None
@@ -33,10 +36,43 @@ def read(version_id: str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def read(version_id: str) -> dict | None:
+    with _LOCK:
+        data = _load(version_id)
+        if not data or data.get('status') != 'running':
+            return data
+        started = float(data.get('started_at') or 0)
+        same_process = data.get('pid') == os.getpid()
+        if same_process and time.time() - started < _STALE_SECONDS:
+            return data
+        failed = {
+            **data,
+            'status': 'failed',
+            'error': '精抽已中断，请重新发起',
+        }
+        _write(version_id, failed)
+        return failed
+
+
 def start(version_id: str, project_id: str, job_id: str, parsed: dict, user: Principal,
           *, llm_vendor: str | None, llm_model: str | None) -> dict:
-    record = {'status': 'running', 'document_version_id': version_id, 'error': ''}
-    _write(version_id, record)
+    with _LOCK:
+        current = _load(version_id)
+        if (
+            current
+            and current.get('status') == 'running'
+            and current.get('pid') == os.getpid()
+            and time.time() - float(current.get('started_at') or 0) < _STALE_SECONDS
+        ):
+            return current
+        record = {
+            'status': 'running',
+            'document_version_id': version_id,
+            'error': '',
+            'pid': os.getpid(),
+            'started_at': time.time(),
+        }
+        _write(version_id, record)
     thread = threading.Thread(
         target=_run,
         kwargs={

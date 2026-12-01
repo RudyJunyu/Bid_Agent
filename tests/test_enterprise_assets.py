@@ -17,6 +17,18 @@ def _docx_bytes(text='证明材料'):
     return stream.getvalue()
 
 
+def test_stranger_cannot_create_enterprise_asset(client):
+    from bid_agent.core.identity import Principal
+    from bid_agent.repositories import assets
+    from bid_agent.repositories.platform import ForbiddenError
+    try:
+        assets.create_asset(Principal('usr_stranger', 'stranger', False), category='other', title='不应写入')
+    except ForbiddenError as exc:
+        assert '编辑' in str(exc)
+    else:
+        raise AssertionError('无项目身份不应能创建企业资产')
+
+
 def test_expired_asset_not_usable_and_flagged_in_review(client):
     project = _project(client)
     project_id = project['id']

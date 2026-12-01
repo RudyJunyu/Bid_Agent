@@ -55,6 +55,8 @@ def search(
     tokens = _tokens(query)
     scored: list[dict[str, Any]] = []
     for chunk in corpus['chunks']:
+        if chunk.get('source_type') == 'enterprise_asset' and not chunk.get('usable'):
+            continue
         keyword_score = _score(tokens, chunk['text'], chunk.get('title') or '')
         vector_score = vector_index.cosine(query_vector, vectors.get(chunk['id']) or [])
         if keyword_score <= 0 and vector_score < 0.2:

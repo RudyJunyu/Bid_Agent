@@ -38,8 +38,8 @@ def export_docx(
     else:
         stages.require_passed(project_id, 'check', user)
         approval = reviews.latest_bid_approval(project_id, bid_version_id, user)
-        if approval is not None and approval != 'approved':
-            raise ValueError('该标书版本的审查批准已失效或尚未批准，请重新批准并通过合规审查后再导出')
+        if approval != 'approved':
+            raise ValueError('该标书版本尚未完成审查批准，请先对本版本执行审查、批准并通过合规审查后再导出')
 
     bid = bids.get_bid_version(bid_version_id, user)
     if bid['project_id'] != project_id:

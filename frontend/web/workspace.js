@@ -28,6 +28,8 @@ const matrixStatusLabels = {
   responded: "已响应", waived: "豁免", missing_material: "缺材料",
 };
 let noticeTimer;
+const unsavedSections = new Map();
+let matrixDirty = false;
 
 function element(tag, text = "", className = "") {
   const node = document.createElement(tag);
@@ -401,7 +403,7 @@ function renderRequirementCard(item) {
 async function reviewRequirement(itemId, reviewStatus, normalizedValue) {
   await api.request(`/v1/requirements/${itemId}/review`, {
     method: "POST",
-    body: { review_status: reviewStatus, normalized_value: normalizedValue || null },
+    body: { review_status: reviewStatus, normalized_value: normalizedValue },
   });
   notify(reviewStatus === "confirmed" ? "已确认该要求" : reviewStatus === "rejected" ? "已驳回该要求" : "已恢复为草稿");
   await loadRequirements(state.requirementsVersionId, true);
@@ -805,7 +807,8 @@ function renderSectionEditor() {
   editor.hidden = false;
   $("sectionEditorTitle").textContent = current.title || "章节";
   $("sectionEditorMeta").textContent = `${current.section_key} · ${current.id}${current.updated_at ? ` · 更新于 ${formatTime(current.updated_at)}` : ""}`;
-  $("sectionBody").value = current.body_markdown || "";
+  const nextBody = unsavedSections.has(current.id) ? unsavedSections.get(current.id) : (current.body_markdown || "");
+  if ($("sectionBody").value !== nextBody) $("sectionBody").value = nextBody;
   $("sectionBody").disabled = !canEdit();
 }
 
@@ -813,6 +816,7 @@ function renderMatrix() {
   const rowsBox = $("matrixRows");
   const missingBox = $("matrixMissing");
   if (!rowsBox || !missingBox) return;
+  if (matrixDirty) return;
   rowsBox.replaceChildren();
   missingBox.replaceChildren();
   $("rebuildMatrix").disabled = !canEdit() || !state.selectedBidId;
@@ -879,6 +883,10 @@ function renderMatrix() {
       notes.className = "matrix-notes";
       notes.placeholder = "响应说明／豁免理由";
       notes.value = row.response_summary || row.notes || "";
+      const markDirty = () => { matrixDirty = true; };
+      statusSelect.addEventListener("change", markDirty);
+      sectionSelect.addEventListener("change", markDirty);
+      notes.addEventListener("input", markDirty);
       const actions = element("div", "", "actions");
       actions.append(action("保存", async () => {
         await api.request(`/v1/requirement-responses/${row.id}`, {
@@ -892,6 +900,7 @@ function renderMatrix() {
           },
         });
         notify("响应矩阵条目已更新");
+        matrixDirty = false;
         await loadMatrix(false);
       }));
       card.append(statusSelect, sectionSelect, notes, actions);
@@ -921,7 +930,7 @@ function renderFindings() {
   const approval = latest?.approval_status || "pending";
   $("reviewInfo").textContent = `共 ${state.findings.length} 条 · 待处理 ${open.length} · 高风险待闭环 ${openHigh.length} · 最近审批 ${approval}`;
   const rows = filteredFindings();
-  for (const item of rows.slice(0, 40)) {
+  for (const item of rows) {
     const card = element("article", "", "finding");
     card.append(element("div", `${item.title} · ${item.check_name}`, `finding-title sev-${item.severity}`));
     card.append(element("div", `${item.severity} · ${item.detail || ""}`, "muted"));
@@ -1081,8 +1090,11 @@ $("createAsset").addEventListener("click", async () => {
   finally { $("createAsset").disabled = !canEdit(); }
 });
 $("reloadBids").addEventListener("click", () => loadPipeline(true).catch(handleError));
-$("reloadSections").addEventListener("click", () => loadSelectedBidSections(false).catch(handleError));
-$("reloadMatrix").addEventListener("click", () => loadMatrix(false).catch(handleError));
+$("reloadSections").addEventListener("click", () => {
+  if (state.selectedSectionId) unsavedSections.delete(state.selectedSectionId);
+  loadSelectedBidSections(false).catch(handleError);
+});
+$("reloadMatrix").addEventListener("click", () => { matrixDirty = false; loadMatrix(false).catch(handleError); });
 $("rebuildMatrix").addEventListener("click", async () => {
   if (!state.selectedBidId) return notify("请先选用目录版本", true);
   $("rebuildMatrix").disabled = true;
@@ -1093,6 +1105,7 @@ $("rebuildMatrix").addEventListener("click", async () => {
     state.matrixRows = data.rows || [];
     state.matrixSummary = data.summary || null;
     state.matrixMissing = data.missing_materials || [];
+    matrixDirty = false;
     renderMatrix();
     notify(`矩阵已重建：${data.summary?.total || 0} 条，强制待闭环 ${data.summary?.mandatory_open || 0}`);
   } catch (error) { handleError(error); }
@@ -1129,6 +1142,9 @@ $("reloadAudit")?.addEventListener("click", async () => {
   } catch (error) { handleError(error); }
 });
 $("reloadExports").addEventListener("click", () => loadPipeline(true).catch(handleError));
+$("sectionBody")?.addEventListener("input", () => {
+  if (state.selectedSectionId) unsavedSections.set(state.selectedSectionId, $("sectionBody").value);
+});
 $("saveSection").addEventListener("click", async () => {
   if (!state.selectedSectionId) return notify("请先选择章节", true);
   $("saveSection").disabled = true;
@@ -1145,6 +1161,7 @@ $("saveSection").addEventListener("click", async () => {
     notify(data.approvals_revoked
       ? `已保存：${savedTitle}（${filled}）。章节已变更，审查批准已失效，需重新批准后再通过审查闸门。`
       : `已保存：${savedTitle}（${filled}）`);
+    unsavedSections.delete(state.selectedSectionId);
     await loadPipeline(true);
     state.selectedSectionId = data.section?.id || state.selectedSectionId;
     await loadSelectedBidSections(true);
@@ -1161,6 +1178,7 @@ $("seedSection").addEventListener("click", async () => {
       body: { overwrite },
     });
     state.selectedSectionId = data.section?.id || state.selectedSectionId;
+    unsavedSections.delete(state.selectedSectionId);
     notify(`已写入待补草稿：${data.section?.title || "章节"}`);
     await loadPipeline(true);
   } catch (error) { handleError(error); }
@@ -1180,6 +1198,7 @@ $("generateEvidenceSection")?.addEventListener("click", async () => {
       },
     });
     state.selectedSectionId = data.section?.id || state.selectedSectionId;
+    unsavedSections.delete(state.selectedSectionId);
     notify(`证据约束成章：要求 ${data.evidence_summary?.requirement_count || 0} · 待补 ${data.evidence_summary?.pending_placeholders || 0}`);
     await loadPipeline(true);
     await loadSelectedBidSections(true);
@@ -1257,7 +1276,7 @@ setInterval(async () => {
   finally { state.refreshing = false; }
 }, 3000);
 async function waitForRefine(versionId) {
-  for (let attempt = 0; attempt < 90; attempt += 1) {
+  for (let attempt = 0; attempt < 180; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 2000));
     const status = await api.request(`/v1/document-versions/${versionId}/requirements/extract-status`);
     if (status.status === "succeeded" || status.status === "failed") return status;

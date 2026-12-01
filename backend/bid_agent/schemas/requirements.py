@@ -53,4 +53,4 @@ class RequirementExtractResponse(BaseModel):
 class RequirementReviewBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
     review_status: ReviewStatus
-    normalized_value: str | None = Field(default=None, max_length=2000)
+    normalized_value: str | None = Field(default=None, max_length=20000)

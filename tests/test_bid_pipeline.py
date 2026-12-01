@@ -78,6 +78,101 @@ def _seed_project_with_version(client):
     return project['id'], version['id']
 
 
+def test_export_requires_approval_for_the_bid_version(client):
+    project_id, version_id = _seed_project_with_version(client)
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    bid_id = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    ).json()['bid_version']['id']
+    forced = client.post(
+        f'/v1/projects/{project_id}/stages/check',
+        json={'status': 'passed', 'force_skip_high_risk': True, 'notes': '没有审查任务时强制通过闸门'},
+    )
+    assert forced.status_code == 200, forced.text
+    blocked = client.post(
+        f'/v1/projects/{project_id}/export-jobs',
+        json={'bid_version_id': bid_id},
+    )
+    assert blocked.status_code == 400
+    assert '批准' in blocked.json()['detail']
+
+
+def test_placeholder_body_does_not_count_as_drafted(client):
+    project_id, version_id = _seed_project_with_version(client)
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    ).json()
+    section_id = next(
+        item['id'] for item in outline['bid_version']['sections'] if item['section_key'] == 'technical'
+    )
+    seeded = client.post(f'/v1/bid-sections/{section_id}/seed-placeholder', json={})
+    assert seeded.status_code == 200, seeded.text
+    matrix = client.post(f'/v1/bid-versions/{outline["bid_version"]["id"]}/response-matrix/rebuild')
+    assert matrix.status_code == 200, matrix.text
+    technical = [
+        item for item in matrix.json()['rows'] if item['requirement_category'] == 'technical'
+    ]
+    assert technical
+    assert all(item['response_status'] != 'drafted' for item in technical)
+
+
+def test_reextract_keeps_requirement_id_and_matrix_status(client):
+    project_id, version_id = _seed_project_with_version(client)
+    user = Principal('local', '__local__', True)
+    created = requirement_repo.replace_drafts(
+        project_id=project_id,
+        document_version_id=version_id,
+        job_id=None,
+        extractor_version='test-v1',
+        user=user,
+        items=[{
+            'category': 'commercial',
+            'title': '付款进度',
+            'raw_text': '签约后支付',
+            'normalized_value': '签约后支付',
+            'confidence': 0.4,
+            'review_status': 'draft',
+            'source_refs': [],
+        }],
+    )
+    draft = next(item for item in created if item['title'] == '付款进度')
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    bid_id = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    ).json()['bid_version']['id']
+    matrix = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild').json()
+    row = next(item for item in matrix['rows'] if item['requirement_item_id'] == draft['id'])
+    client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'response_status': 'responded', 'response_summary': '已响应，重新抽取后应保留'},
+    )
+    refreshed = requirement_repo.replace_drafts(
+        project_id=project_id,
+        document_version_id=version_id,
+        job_id=None,
+        extractor_version='test-v1',
+        user=user,
+        items=[{
+            'id': 'req_should_not_replace',
+            'category': 'commercial',
+            'title': '付款进度',
+            'raw_text': '重新抽取后的付款进度',
+            'normalized_value': '重新抽取后的付款进度',
+            'confidence': 0.6,
+            'review_status': 'draft',
+            'source_refs': [],
+        }],
+    )
+    assert any(item['id'] == draft['id'] and '重新抽取' in item['raw_text'] for item in refreshed)
+    listed = client.get(f'/v1/bid-versions/{bid_id}/response-matrix').json()
+    kept = next(item for item in listed['rows'] if item['requirement_item_id'] == draft['id'])
+    assert kept['response_status'] == 'responded'
+
+
 def test_outline_blocked_without_requirements_gate(client):
     project_id, version_id = _seed_project_with_version(client)
     blocked = client.post(

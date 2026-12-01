@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 from bid_agent.core.settings import STORAGE_DIR
 from bid_agent.infrastructure.export_templates import TEMPLATE_VERSION
 
+_LOCK = threading.RLock()
 _OVERRIDE: Path | None = None
 
 
@@ -49,6 +51,11 @@ def get_custom(template_id: str) -> dict | None:
 
 
 def register(*, template_id: str, label: str, object_key: str, file_name: str) -> dict:
+    with _LOCK:
+        return _register(template_id=template_id, label=label, object_key=object_key, file_name=file_name)
+
+
+def _register(*, template_id: str, label: str, object_key: str, file_name: str) -> dict:
     items = [item for item in _load() if item['id'] != template_id]
     items.append({
         'id': template_id,

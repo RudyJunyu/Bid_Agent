@@ -14,7 +14,17 @@ export class ApiClient {
       body = JSON.stringify(body);
     }
     const response = await fetch(`${this.base}${path}`, { ...options, method, headers, body, credentials: "same-origin" });
-    const data = await response.json();
+    const text = await response.text();
+    let data = {};
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        const error = new Error(response.status === 413 ? "文件超过上传大小限制" : `请求失败（HTTP ${response.status}）`);
+        error.status = response.status;
+        throw error;
+      }
+    }
     if (!response.ok) {
       const error = new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || data));
       error.status = response.status;

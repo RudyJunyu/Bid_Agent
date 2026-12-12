@@ -13,8 +13,9 @@
 | `04-dongbei-daxue-yunxing-tuoguan.pdf` | 服务 | 较大 | 东北大学浑南校区运行保障与服务托管项目 | [中国政府采购网 OSS](http://download.ccgp.gov.cn/oss/download?uuid=1A7E52A21C3FF680A7D56CBD85D8A6) |
 | `05-beijing-zhengwuyun-zuyong.pdf` | 服务／云资源 | 138 | 北京市住建委综合事务中心 2026 年度市级政务云租用 | [北京市公共资源交易中心](https://ggzyfw.beijing.gov.cn/cmsbj/u/cms/cn.gov.bjggzyfw.www/202609/0215485278eq.pdf) |
 | `06-shenzhen-xiaofang-yunwei.pdf` | 服务／运维 | 114 | 深圳市消防救援支队 2024 年度信息化运维服务 | [中国政府采购网 OSS](http://download.ccgp.gov.cn/oss/download?uuid=BF7F16B2D956CCCC77816754C70118) |
+| `海关总署2025年数据治理咨询及实施服务采购项目(CG2025-BJ-GK-FW-017-包2)招标文件.docx` | 服务／咨询（DOCX） | — | 海关总署 2025 年数据治理咨询及实施服务采购项目（包2：智能助手） | [中国海关政府采购网招标公告（2025-10-20）](http://hgcg.customs.gov.cn/portalweb/bid/detail?id=e303457ec62ac3bfb354d3b4bd5be2e7) |
 
-覆盖场景：政务信息化运维、货物类设备、短信服务、物业／运行托管、云资源租用。  
+覆盖场景：政务信息化运维、货物类设备、短信服务、物业／运行托管、云资源租用、数据治理咨询（DOCX）。  
 便于后续对照 B07 六类要求（概览、资格、废标、商务、技术、评分）做样本标注。
 
 ## 使用建议
@@ -50,4 +51,4 @@ python scripts/eval_requirement_recall.py \
   --version-id <version_id>
 ```
 
-下载日期：2026-11-02。
+下载日期：2026-11-02（PDF 样例）。DOCX 样例 2026-12-12 入库；页数随 Word 排版变化，故页数栏不填。

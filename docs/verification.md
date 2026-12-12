@@ -270,9 +270,11 @@ python scripts/eval_requirement_recall.py \
 ### 队列改造：移除 Redis／Celery，改数据库轮询 Worker（2026-12-09 17:20）
 
 - `python -m pytest -q`（`BID_AUTH_ENABLED=false`、不指向 PostgreSQL）：**92 passed、4 skipped**；新增 `tests/test_worker_lifecycle.py` 7 项覆盖认领、续租、硬超时、取消、子进程异常退出、失去租约与停机释放。
+- SQLite 全量由改造前的 65 passed 增至 92 passed；PostgreSQL 全量仍是改造前的 69 passed，认领并发用例尚未在 PostgreSQL 重跑。
 - `ruff check backend tests scripts`、`python -m compileall`、`docker compose config --quiet` 均通过。
 - 未覆盖：容器重建后的端到端解析、真实 Worker 强杀后的恢复演练、PostgreSQL 下的同一套认领并发用例。
 - 本文件 2026-12-09 之前的 Redis／Celery 相关记录（含“真实队列”“Redis 故障恢复”）属历史验证，对应组件已在本次移除，不再代表当前部署形态。
+
 ## 尚未验证／未实施
 
 - 真实 MinerU／LLM 服务调用、OCR／扫描件质量、复杂跨页表格、真实招标业务验收。本轮没有使用业务密钥或付费外部调用。

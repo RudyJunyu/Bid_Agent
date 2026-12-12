@@ -148,7 +148,7 @@ flowchart LR
 | 部署        | Docker Compose、Nginx、DaoCloud 镜像      | 三服务运行、同源代理、健康检查与日志轮转 |
 | 桌面外壳    | Electron                                  | 打开同一网页，不单独启动 Python 后端     |
 
-默认 API 单进程、Worker 并发为 1。PostgreSQL 已可在单机 Compose 中运行；S3 和多主机扩容尚未验收，详见[架构说明](docs/architecture/overview.md)。
+默认 API 单进程，Worker 同一时间只跑一个解析进程。PostgreSQL 已可在单机 Compose 中运行；S3 和多主机扩容尚未验收，详见[架构说明](docs/architecture/overview.md)。
 
 ## 快速开始
 
@@ -411,7 +411,7 @@ Electron 默认连接 `http://127.0.0.1:8080`，使用其他端口时通过 `BID
 | 闭环骨架  | 闸门、目录、章节、矩阵、资产、检索、审查、DOCX   | 骨架已落地 |
 | B14–B16   | 正式排版与 PDF、生产恢复和容量验收                | 未签字 |
 
-当前验证记录中，PostgreSQL 全量 pytest 为 69 项通过，SQLite 为 65 项通过、4 项跳过。另有真实 Docker 队列、浏览器操作、容器重建和 Worker 强制终止后的恢复。范围和尚未覆盖项见[验证记录](docs/verification.md)。
+当前验证记录中，SQLite 全量 pytest 为 92 passed、4 skipped（2026-12-09 队列改造后）；PostgreSQL 全量最近一次为 69 passed，仍是改造前的口径。另有浏览器操作、容器重建和历史 Redis／Celery 队列记录；数据库轮询 Worker 尚未做容器级端到端验收。范围和尚未覆盖项见[验证记录](docs/verification.md)。
 
 当前解析结构以章节为主要粒度；未提供真实页码或坐标的解析器会保留空值并提示。扫描件、复杂表格和真实 LLM／MinerU 的质量仍需业务样本评测；full 镜像的完整推理能力尚未实测验收。
 

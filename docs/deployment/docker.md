@@ -170,7 +170,7 @@ PowerShell 示例（源路径替换为已核对的备份）：
 
 ```powershell
 docker compose up -d --wait
-docker compose stop web dispatcher worker api
+docker compose stop web worker api
 docker compose cp .\backups\legacy\bid_agent.db api:/app/storage/data/bid_agent.db
 docker compose run --rm --no-deps --user 0 api chown -R 10001:10001 /app/storage
 docker compose up -d --wait

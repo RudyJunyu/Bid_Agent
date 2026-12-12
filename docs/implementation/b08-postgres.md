@@ -1,20 +1,20 @@
 # B08：PostgreSQL 切流实施与回滚手册
 
-更新：2026-11-18。已实现双数据库运行、完整 Alembic 基线、离线迁移校验、受限应用账号和 PostgreSQL 备份路径；已在独立环境验证真实队列与恢复。**没有对用户生产库执行切流，也不代表整个产品已达到上线验收。** 实测范围见 [验证记录](../verification.md)。
+更新：2026-12-12（按移除 Redis／Celery 后的三服务口径同步；原 2026-11-18）。已实现双数据库运行、完整 Alembic 基线、离线迁移校验、受限应用账号和 PostgreSQL 备份路径；已在独立环境验证 PostgreSQL 运行、离线迁移与备份恢复。**没有对用户生产库执行切流，也不代表整个产品已达到上线验收。** 实测范围见 [验证记录](../verification.md)。
 
 ## 1. 实现与边界
 
-- `DATABASE_URL` 为空时使用 SQLite（`BID_DB_PATH`）；配置 PostgreSQL 后，新工作台、旧分析、知识库、检索、认证、API／Worker／Dispatcher 全部使用 PostgreSQL。连接或 schema 错误直接失败，不回退 SQLite。
-- `infrastructure/db_connection.py` 统一 SQLAlchemy／psycopg 事务、连接池和参数绑定；Celery 按进程创建池，避免 fork 后复用连接。普通语句超时 60 秒，锁等待 30 秒，连接 5 秒，每进程最多 10 个池连接。
+- `DATABASE_URL` 为空时使用 SQLite（`BID_DB_PATH`）；配置 PostgreSQL 后，新工作台、旧分析、知识库、检索、认证、API／Worker 全部使用 PostgreSQL。连接或 schema 错误直接失败，不回退 SQLite。
+- `infrastructure/db_connection.py` 统一 SQLAlchemy／psycopg 事务、连接池和参数绑定；Worker 每次解析尝试都在独立子进程里创建连接池，不复用父进程连接。普通语句超时 60 秒，锁等待 30 秒，连接 5 秒，每进程最多 10 个池连接。
 - 首版保留整数布尔值、TEXT JSON 和 ISO 时间字符串，避免同时改变 API 类型；REAL 映射 DOUBLE PRECISION，事件序号为 BIGINT identity。类型优化须另建 revision。
 - `deploy/postgres/versions/b08_0001.py` 覆盖旧业务表和 SQLite platform v9。`schema_v1.sql` 是固定基线，不能手工执行或对旧草稿库直接 stamp。基线拒绝非空 schema；API 仅核验 Alembic revision，不自行建表。
-- PostgreSQL 写事务使用事务级 advisory lock 保持现有串行写语义，跨 API／Worker／Dispatcher 生效。本版不宣称高并发扩容已经完成。
+- PostgreSQL 写事务使用事务级 advisory lock 保持现有串行写语义，跨 API／Worker 生效。本版不宣称高并发扩容已经完成。
 - PostgreSQL 旧分片检索使用 `pg_trgm` 子串候选与既有关键词评分；SQLite 继续 FTS5。迁库重建派生检索表，不复制 FTS 内部表。工作台检索仍是关键词实现；Chroma 向量索引需另行重建。
 - 原件和导出仍存于本地 `bid-data` 对象目录；本次为单主机 Compose，不因换库就获得跨主机对象共享。
 
 ## 2. 配置与账号
 
-基础依赖和锁文件已包含 SQLAlchemy、Alembic、psycopg。默认 Compose 五服务保持 SQLite 兼容；PostgreSQL 使用 `compose.yaml` 加 `compose.postgres.yaml`，新增常驻 postgres 和一次性 migrate。
+基础依赖和锁文件已包含 SQLAlchemy、Alembic、psycopg。默认 Compose 三服务保持 SQLite 兼容；PostgreSQL 使用 `compose.yaml` 加 `compose.postgres.yaml`，新增常驻 postgres 和一次性 migrate。
 
 在受保护的 `.env` 中配置实际强随机密码，URL 的特殊字符需编码：
 
@@ -29,7 +29,7 @@ BID_ADMIN_PASSWORD=<12-to-256-character-password>
 BID_COOKIE_SECURE=true
 ```
 
-migrate 使用 schema owner 执行升级并创建／授权应用角色。API／Worker／Dispatcher 使用独立应用角色，只能读取 schema 版本、读写业务表和使用序列，不能在 public 建表或修改 Alembic 版本。拒绝高权限、继承其他角色、持有 DDL／对象所有权或迁移版本表写权限的应用账号；已有角色的密码不会自动重置。owner URL 与 owner 密码在业务容器环境中显式清空。
+migrate 使用 schema owner 执行升级并创建／授权应用角色。API／Worker 使用独立应用角色，只能读取 schema 版本、读写业务表和使用序列，不能在 public 建表或修改 Alembic 版本。拒绝高权限、继承其他角色、持有 DDL／对象所有权或迁移版本表写权限的应用账号；已有角色的密码不会自动重置。owner URL 与 owner 密码在业务容器环境中显式清空。
 
 overlay 强制开启应用登录；公网须先配置 HTTPS，再使用 Secure Cookie。本机隔离演练可显式设 `BID_COOKIE_SECURE=false`。数据库不发布宿主机端口，镜像固定为已验证的 PostgreSQL 17 摘要。
 
@@ -44,13 +44,13 @@ docker compose -f compose.yaml -f compose.postgres.yaml up -d --wait --wait-time
 curl --fail http://127.0.0.1:8080/api/ready
 ```
 
-API 在 migrate 成功后启动，Worker／Dispatcher 等待 API healthy。ready 返回 `database=postgresql`。已有 SQLite 业务卷必须按下一节导入，不能把空 PostgreSQL 当作原业务库。
+API 在 migrate 成功后启动，Worker 等待 API healthy。ready 返回 `database=postgresql`。已有 SQLite 业务卷必须按下一节导入，不能把空 PostgreSQL 当作原业务库。
 
 ## 4. SQLite 离线切流
 
 本版采用**停写后全量导入**，不提供双写或在线增量。先在独立项目和卷上演练，正式执行需维护窗口。
 
-1. 保存旧提交、镜像 digest 和受保护的环境配置，源库升级至 SQLite platform v9。停止 web 入口，等待 running／cancelling 任务结束，再停止 dispatcher、worker、api。迁移器拒绝仍在执行或取消中的任务；queued／retry_wait 和 outbox 可保留。
+1. 保存旧提交、镜像 digest 和受保护的环境配置，源库升级至 SQLite platform v9。停止 web 入口，等待 running／cancelling 任务结束，再停止 worker、api。迁移器拒绝仍在执行或取消中的任务；queued／retry_wait 和 outbox 可保留。
 2. 保持旧 SQLite 配置，执行 `python scripts/backup_data.py`。业务服务已停时脚本不会重新启动它们。用 `python scripts/drill_recovery.py --backup-dir <cold-backup> --expect-db` 校验；备份必须包含整个 storage，不能只复制 `.db`。
 3. 更新 `.env` 为 PostgreSQL 配置，构建新镜像，仅启动 PostgreSQL 和 migration，暂不启动业务服务：
 

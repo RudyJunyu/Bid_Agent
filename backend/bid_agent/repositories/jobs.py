@@ -1,4 +1,4 @@
-"""Transactional job state and outbox. Redis delivery is at-least-once; commits are fenced."""
+"""Transactional job state, lease fencing and the historic outbox ledger."""
 import hashlib
 import json
 import time
@@ -121,6 +121,33 @@ def retry_job(job_id: str, user) -> dict:
         return public_job(conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone())
 
 
+def claim_next_job() -> dict | None:
+    """Claim one due attempt atomically, including jobs published by older releases."""
+    with transaction(immediate=True) as conn:
+        row = conn.execute("""SELECT * FROM jobs WHERE status IN ('queued','retry_wait')
+            AND available_at<=? ORDER BY created_at,id LIMIT 1""", (time.time(),)).fetchone()
+        if not row:
+            return None
+        token = new_id('lease')
+        conn.execute("""UPDATE jobs SET status='running',stage='starting',attempts=attempts+1,
+            lease_token=?,lease_expires_at=?,updated_at=? WHERE id=?""",
+            (token, time.time()+LEASE_SECONDS, now(), row['id']))
+        # Keep the historic outbox rows for audit only; delivery is now the worker's own poll.
+        conn.execute("""UPDATE outbox_events SET status='published',published_at=?,
+            lease_token=NULL,lease_expires_at=NULL WHERE job_id=? AND status IN ('pending','publishing')""",
+            (now(), row['id']))
+        _event(conn, row['id'], 'running', status='running', attempt=row['attempts']+1)
+        return dict(conn.execute('SELECT * FROM jobs WHERE id=?', (row['id'],)).fetchone())
+
+
+def owned_job(job_id: str, token: str) -> dict | None:
+    with transaction() as conn:
+        row = conn.execute("""SELECT * FROM jobs WHERE id=? AND lease_token=?
+            AND status IN ('running','cancelling') AND lease_expires_at>?""",
+            (job_id, token, time.time())).fetchone()
+        return dict(row) if row else None
+
+
 def claim_job(job_id: str) -> dict | None:
     with transaction(immediate=True) as conn:
         row = conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
@@ -191,7 +218,7 @@ def fail(job_id: str, token: str, code: str, message: str, retryable: bool) -> N
 
 
 def recover_stale_jobs() -> int:
-    """Worker death and lost broker deliveries are recovered using database state."""
+    """Worker death and never-claimed work are recovered from database state alone."""
     recovered = 0
     with transaction(immediate=True) as conn:
         for row in conn.execute("SELECT * FROM jobs WHERE status IN ('running','cancelling') AND lease_expires_at<?", (time.time(),)).fetchall():

@@ -64,12 +64,12 @@ def main():
         parsed = urlsplit(database_url)
         if parsed.hostname != 'postgres' or unquote(parsed.path.lstrip('/')) != pg_env.get('POSTGRES_DB'):
             raise RuntimeError('External PostgreSQL needs a coordinated pg_dump + objects backup; this script only backs up the Compose postgres service')
-        for service in ('worker', 'dispatcher'):
+        for service in ('worker',):
             if services[service].get('environment', {}).get('DATABASE_URL') != database_url:
-                raise RuntimeError('API/worker/dispatcher DATABASE_URL mismatch; refusing incomplete backup')
+                raise RuntimeError('API/worker DATABASE_URL mismatch; refusing incomplete backup')
     destination = args.output_dir.resolve() / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     running = compose('ps', '--status', 'running', '--services', capture=True).stdout.splitlines()
-    owned_running = [service for service in ('web', 'dispatcher', 'worker', 'api') if service in running]
+    owned_running = [service for service in ('web', 'worker', 'api') if service in running]
     destination.mkdir(parents=True, exist_ok=False)
     (destination / 'storage').mkdir()
     dump_path = f'/tmp/bid-backup-{uuid4().hex}.dump'

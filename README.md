@@ -22,8 +22,7 @@ Bid_Agent/
 │   └── desktop/                # 可选 Electron 外壳
 ├── backend/bid_agent/
 │   ├── main.py                 # FastAPI 入口与数据库初始化
-│   ├── worker.py               # Celery 解析任务消费者
-│   ├── dispatcher.py           # outbox 发布及失联任务恢复
+│   ├── worker.py               # 数据库轮询 Worker 与解析进程守护
 │   ├── api/routes/             # auth／workspace／requirements／stages／bids／reviews…
 │   ├── repositories/           # 项目、知识、权限、版本、任务、闸门、标书与合规
 │   ├── schemas/                # 输入模型与 ParsedDocument
@@ -44,7 +43,7 @@ Bid_Agent/
 ├── docs/                       # 方案、架构、实施、部署、验证、样例招标文件
 ├── archives/                   # 历史迁移包（非开发基线）
 ├── storage/                    # 本地／Compose 数据挂载点（gitignore）
-├── compose.yaml                # web／api／worker／dispatcher／redis（默认 SQLite）
+├── compose.yaml                # web／api／worker（默认 SQLite）
 ├── compose.postgres.yaml       # PostgreSQL overlay：postgres + migrate
 ├── AGENTS.md                   # AI／协作者仓库指南
 ├── pyproject.toml
@@ -119,10 +118,8 @@ flowchart LR
     User[浏览器 / 可选 Electron] --> Web[Nginx · web]
     Web -->|/api| API[FastAPI · api]
     API -->|原件保存 / 下载| Files[(原件持久卷)]
-    API -->|项目 / 版本 / 任务 / outbox| DB[(SQLite 或 PostgreSQL)]
-    DB --> Dispatcher[outbox · dispatcher]
-    Dispatcher --> Redis[(Redis)]
-    Redis --> Worker[Celery · worker]
+    API -->|项目 / 版本 / 任务| DB[(SQLite 或 PostgreSQL)]
+    DB -->|认领待执行任务 · 续租| Worker[worker · 数据库轮询]
     Worker -->|读取原件| Files
     Worker --> Parse[本地解析 / 可选 MinerU]
     Worker -->|状态 / 事件 / 结果| DB
@@ -130,11 +127,11 @@ flowchart LR
     Legacy --> AI[可选 LLM / 向量检索]
 ```
 
-默认 `docker compose` 包含 **web、api、redis、worker、dispatcher 五个服务**，数据库是 SQLite，只有 web 发布宿主机端口。浏览器通过同源 `/api` 访问后端，API、Worker 和 Dispatcher 共用应用镜像及业务数据卷。
+默认 `docker compose` 包含 **web、api、worker 三个服务**，数据库是 SQLite，只有 web 发布宿主机端口。浏览器通过同源 `/api` 访问后端，API 与 Worker 共用应用镜像及业务数据卷。
 
 加上 `compose.postgres.yaml` 后，额外启动本机容器里的 PostgreSQL 和一次性迁移。数据库不映射到宿主机端口。连接串里的主机名 `postgres` 是 Compose 服务名，不是另一台云数据库。
 
-任务状态与 outbox 保存在所选数据库中，Redis 负责消息投递。消息发布失败或 Worker 失联时，Dispatcher 根据数据库记录重新投递；任务结果不依赖浏览器长连接。
+任务状态就是队列本身：Worker 直接按数据库状态认领待执行任务，没有消息中间件。任务写入与状态更新在同一事务提交，Worker 掉线靠租约过期重新排队，因此不需要外部队列；任务结果也不依赖浏览器长连接。
 
 ### 核心技术栈
 
@@ -143,12 +140,12 @@ flowchart LR
 | Web 界面    | HTML、CSS、JavaScript                     | 文档工作台、解析结果与原分析界面         |
 | 后端 API    | Python、FastAPI、Pydantic                 | 请求校验、登录、项目权限和业务接口       |
 | 数据访问    | Repository、SQLite WAL 或 PostgreSQL      | 项目、知识、版本、任务、事件和 outbox    |
-| 任务系统    | Celery、Redis、独立 Dispatcher            | 消息投递、后台执行、心跳与恢复           |
+| 任务系统    | 数据库轮询 Worker、租约与心跳              | 任务认领、进程隔离、硬超时与失联恢复     |
 | 原件存储    | LocalObjectStore、SHA-256                 | 持久化原件、内容寻址和下载校验           |
 | 文档处理    | pdfplumber、PyMuPDF、docx2python          | 本地 PDF／DOCX 解析与结构转换            |
 | 智能能力    | OpenAI 兼容接口、可选 MinerU              | 条款分析、草稿生成和文档解析             |
 | 可选本地 AI | Docling、OCR、Chroma、Embedding／Reranker | full 镜像中的扩展能力                    |
-| 部署        | Docker Compose、Nginx、DaoCloud 镜像      | 五服务运行、同源代理、健康检查与日志轮转 |
+| 部署        | Docker Compose、Nginx、DaoCloud 镜像      | 三服务运行、同源代理、健康检查与日志轮转 |
 | 桌面外壳    | Electron                                  | 打开同一网页，不单独启动 Python 后端     |
 
 默认 API 单进程、Worker 并发为 1。PostgreSQL 已可在单机 Compose 中运行；S3 和多主机扩容尚未验收，详见[架构说明](docs/architecture/overview.md)。
@@ -187,7 +184,7 @@ powershell -File scripts/start.ps1
 sh scripts/start.sh
 ```
 
-脚本会在 `.env` 不存在时复制配置模板，构建镜像并等待五个服务健康。Windows 已有镜像时可用 `powershell -File scripts/start.ps1 -NoBuild`。
+脚本会在 `.env` 不存在时复制配置模板，构建镜像并等待三个服务健康。Windows 已有镜像时可用 `powershell -File scripts/start.ps1 -NoBuild`。
 
 ### 方式二：手动 Docker 部署
 
@@ -205,7 +202,7 @@ Copy-Item .env.example .env
 docker compose up -d --build --wait --wait-timeout 180
 ```
 
-已有 `.env` 时保留现有配置，仅补充所需字段。默认镜像来自 **DaoCloud**：Python 3.12 slim、Redis 7 Alpine，以及固定摘要的 Nginx 1.31.3。
+已有 `.env` 时保留现有配置，仅补充所需字段。默认镜像来自 **DaoCloud**：Python 3.12 slim 与固定摘要的 Nginx 1.31.3。
 
 | 入口             | 默认地址                         |
 | ---------------- | -------------------------------- |
@@ -223,18 +220,16 @@ docker compose up -d --build --wait --wait-timeout 180
 ```text
 SERVICE       STATUS                    PORTS
 api           Up ... (healthy)          8000/tcp
-dispatcher    Up ... (healthy)          8000/tcp
-redis         Up ... (healthy)          6379/tcp
 web           Up ... (healthy)          127.0.0.1:8080->8080/tcp
 worker        Up ... (healthy)          8000/tcp
 
 ============================================================
   BID AGENT | READY
-  web / api / worker / dispatcher / redis: healthy
+  web / api / worker: healthy
   Workspace : http://127.0.0.1:8080/
   API docs  : http://127.0.0.1:8080/api/docs
   Next: Create project -> Upload original -> View parse result
-  Logs: docker compose logs -f --tail 100 api worker dispatcher
+  Logs: docker compose logs -f --tail 100 api worker
 ============================================================
 ```
 
@@ -305,7 +300,6 @@ docker compose -f compose.yaml -f compose.postgres.yaml up -d --build --wait --w
 | `BID_ADMIN_USERNAME`                              | 空                       | 首次启用认证时创建的管理员用户名                    |
 | `BID_ADMIN_PASSWORD`                              | 空                       | 首次管理员密码，长度 12–256 字符                   |
 | `BID_COOKIE_SECURE`                               | `false`                | 浏览器使用 HTTPS 时设置为 `true`                  |
-| `BID_REDIS_URL`                                   | `redis://redis:6379/0` | 后台任务消息代理地址                                |
 | `LLM_MODEL_ID`                                    | `deepseek-ai/DeepSeek-V4.1-Flash` | 硅基流动上的 DeepSeek V4.1 Flash          |
 | `LLM_BASE_URL`                                    | `https://api.siliconflow.cn/v1` | 硅基流动的 OpenAI 兼容接口地址               |
 | `LLM_API_KEY`                                     | 空                       | 自己的模型密钥；留在本机 `.env`，不提交             |
@@ -313,7 +307,7 @@ docker compose -f compose.yaml -f compose.postgres.yaml up -d --build --wait --w
 | `BID_VECTOR_STORE_ENABLED`                        | `false`                | 是否启用向量检索能力                                |
 | `RERANKER_ENABLED`                                | `false`                | 是否启用本地重排模型                                |
 
-镜像地址通过 `PYTHON_IMAGE`、`NGINX_IMAGE`、`REDIS_IMAGE` 覆盖。全部参数、模型缓存及迁移方式见 [Docker 部署手册](docs/deployment/docker.md)。
+镜像地址通过 `PYTHON_IMAGE`、`NGINX_IMAGE` 覆盖。全部参数、模型缓存及迁移方式见 [Docker 部署手册](docs/deployment/docker.md)。
 
 ### 模型与解析能力
 
@@ -348,7 +342,6 @@ BID_ADMIN_PASSWORD=replace-with-a-unique-password
 | ------------------------- | -------------------------------------- |
 | `bid-agent_bid-data`      | 原件 objects、可选 Chroma；SQLite 部署时还有数据库文件 |
 | `bid-agent_postgres-data` | PostgreSQL 数据目录；只有加载 overlay 时存在           |
-| `bid-agent_queue-data`    | Redis AOF 消息持久化                                   |
 | `bid-agent_model-cache`   | 模型下载缓存                                           |
 
 卷名前缀随 Compose 项目名变化。宿主机 `storage/` 用于本地开发，与 Docker 命名卷不是同一位置。
@@ -362,7 +355,7 @@ BID_ADMIN_PASSWORD=replace-with-a-unique-password
 docker compose ps
 
 # 跟踪业务日志
-docker compose logs -f --tail 100 api worker dispatcher
+docker compose logs -f --tail 100 api worker
 
 # 停止与再次启动
 docker compose stop
@@ -378,7 +371,7 @@ docker compose exec web nginx -t
 python scripts/backup_data.py
 ```
 
-脚本短暂停止业务写入服务，备份数据库和原件、生成哈希清单，再恢复此前运行的服务。备份不包含 `.env`、模型缓存和 Redis 卷；恢复及升级步骤见[部署手册](docs/deployment/docker.md#6-备份与恢复)。
+脚本短暂停止业务写入服务，备份数据库和原件、生成哈希清单，再恢复此前运行的服务。备份不包含 `.env` 和模型缓存；恢复及升级步骤见[部署手册](docs/deployment/docker.md#6-备份与恢复)。
 
 ## 本地开发
 
@@ -394,7 +387,7 @@ python -m pytest -q
 ruff check backend tests scripts
 ```
 
-推荐先使用 Compose 调试完整链路。宿主机分别运行 API、Worker 和 Dispatcher 时，须配置一致的数据库、原件目录及 Redis 地址，并先完成 API 初始化；仅启动 uvicorn 不会执行后台解析任务。具体启动方式见[本地调试说明](docs/deployment/docker.md#9-本地调试后台任务)。
+推荐先使用 Compose 调试完整链路。宿主机分别运行 API 和 Worker 时，须配置一致的数据库与原件目录，并先完成 API 初始化；仅启动 uvicorn 不会执行后台解析任务。具体启动方式见[本地调试说明](docs/deployment/docker.md#9-本地调试后台任务)。
 
 需要桌面窗口时，在服务已启动的前提下执行：
 
@@ -418,7 +411,7 @@ Electron 默认连接 `http://127.0.0.1:8080`，使用其他端口时通过 `BID
 | 闭环骨架  | 闸门、目录、章节、矩阵、资产、检索、审查、DOCX   | 骨架已落地 |
 | B14–B16   | 正式排版与 PDF、生产恢复和容量验收                | 未签字 |
 
-当前验证记录中，PostgreSQL 全量 pytest 为 69 项通过，SQLite 为 65 项通过、4 项跳过。另有真实 Docker 队列、浏览器操作、容器重建、Redis 中断和 Worker 强制终止后的恢复。范围和尚未覆盖项见[验证记录](docs/verification.md)。
+当前验证记录中，PostgreSQL 全量 pytest 为 69 项通过，SQLite 为 65 项通过、4 项跳过。另有真实 Docker 队列、浏览器操作、容器重建和 Worker 强制终止后的恢复。范围和尚未覆盖项见[验证记录](docs/verification.md)。
 
 当前解析结构以章节为主要粒度；未提供真实页码或坐标的解析器会保留空值并提示。扫描件、复杂表格和真实 LLM／MinerU 的质量仍需业务样本评测；full 镜像的完整推理能力尚未实测验收。
 
@@ -427,7 +420,7 @@ Electron 默认连接 `http://127.0.0.1:8080`，使用其他端口时通过 `BID
 | 问题                              | 处理方式                                                                          |
 | --------------------------------- | --------------------------------------------------------------------------------- |
 | 没有模型密钥能用吗？              | 可以管理项目、原件和版本，并使用本地 PDF 文本／DOCX 解析；智能分析另需 LLM 配置。 |
-| 页面能打开，任务一直排队？        | 检查 worker、dispatcher、redis 是否 healthy，再查看任务服务日志。                 |
+| 页面能打开，任务一直排队？        | 检查 worker 是否 healthy、心跳文件是否在更新，再查看 worker 日志。                 |
 | 8080 端口被占用？                 | 修改 `.env` 中的 `BID_HTTP_PORT`，重新创建服务，按终端给出的地址访问。        |
 | 自动解析提示 MinerU 错误？        | 多为扫描件或缺文本层；配置 `MINERU_API_TOKEN`，或对有文字层 PDF 用本地解析／重试（0.3.0 后自动默认本地）。 |
 | 点了取消为何仍在处理？            | 运行中的解析需等待当前调用结束再丢弃结果；取消不是立即杀死进程。                  |

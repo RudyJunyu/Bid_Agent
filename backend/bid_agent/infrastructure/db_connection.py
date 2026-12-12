@@ -3,7 +3,7 @@
 Repository SQL uses DB-API qmark parameters. PostgreSQL binds them through
 SQLAlchemy's driver API; values are never interpolated into SQL. The first
 PostgreSQL release keeps SQLite's serialized write semantics using a transaction
-advisory lock, including across API/worker/dispatcher processes.
+advisory lock, including across API and worker processes.
 """
 from contextlib import contextmanager
 from functools import lru_cache
@@ -25,7 +25,7 @@ def is_postgres() -> bool:
 
 @lru_cache(maxsize=4)
 def _engine(url: str, pid: int):
-    # Cache by PID so Celery children never reuse a parent's pooled sockets.
+    # Cache by PID so worker attempt processes never reuse a parent pooled sockets.
     return create_engine(
         url, pool_pre_ping=True, pool_size=5, max_overflow=5,
         pool_timeout=30, hide_parameters=True,

@@ -267,6 +267,12 @@ python scripts/eval_requirement_recall.py \
 - Compose 重建后安徽样例 `job_58e63c16…`：sections **169**；章序 第一…第八无重复；采购需求前附表 **156** 字且保留「二、货物需求」；页脚 **0**；table blocks **62**。对比 v1（292／页脚98）与 v2 首跑（61／前附表吞 4.7 万字）。
 - 未覆盖：浏览器截图；MinerU 章节 bbox。
 
+### 队列改造：移除 Redis／Celery，改数据库轮询 Worker（2026-12-09 17:20）
+
+- `python -m pytest -q`（`BID_AUTH_ENABLED=false`、不指向 PostgreSQL）：**92 passed、4 skipped**；新增 `tests/test_worker_lifecycle.py` 7 项覆盖认领、续租、硬超时、取消、子进程异常退出、失去租约与停机释放。
+- `ruff check backend tests scripts`、`python -m compileall`、`docker compose config --quiet` 均通过。
+- 未覆盖：容器重建后的端到端解析、真实 Worker 强杀后的恢复演练、PostgreSQL 下的同一套认领并发用例。
+- 本文件 2026-12-09 之前的 Redis／Celery 相关记录（含“真实队列”“Redis 故障恢复”）属历史验证，对应组件已在本次移除，不再代表当前部署形态。
 ## 尚未验证／未实施
 
 - 真实 MinerU／LLM 服务调用、OCR／扫描件质量、复杂跨页表格、真实招标业务验收。本轮没有使用业务密钥或付费外部调用。

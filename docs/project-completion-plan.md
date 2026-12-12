@@ -38,7 +38,7 @@
 | 章节生成 | `generation/section_writer.py` | 草稿已有 | 持久化、引用、事实约束、逐章重写与版本比较 |
 | 内容审查 | `review/content_review.py` | 规则与模型辅助已有 | 响应矩阵、一致性规则、人工审批、闭环状态 |
 | 成品导出 | 浏览器 Markdown 下载 | 不满足正式标书交付 | DOCX 样式模板、页码、目录、表格和 PDF |
-| 长任务 | 解析接入 Celery／Redis／outbox；旧分析保留原流程 | 解析支持幂等、恢复、取消、重试、事件补读 | 抽取／生成／导出接入后台任务 |
+| 长任务 | 解析接入数据库任务表＋独立 Worker；旧分析保留原流程 | 解析支持幂等、恢复、取消、重试、事件补读 | 抽取／生成／导出接入后台任务 |
 | 身份与权限 | users／sessions／project_members，旧接口限管理员 | 登录和项目角色骨架已实现 | 账号生命周期、统一审计和生产加固 |
 | 工程部署 | 本次新增 Docker、测试与 CI | 基础完成 | 生产配置、版本制品、监控及恢复演练 |
 | 辅助投标决策 | 原文档规划 | 待开发，首版可后置 | 可解释规则评估，避免无依据“胜率预测” |
@@ -54,7 +54,7 @@
 | 前端 | 静态 HTML／CSS／JavaScript | Vue 3 + TypeScript + Vite + Pinia | 复杂表单、表格、章节编辑拆组件，类型化接口 |
 | 后端 | FastAPI + Pydantic | 保留 FastAPI，统一应用服务与仓储 | 已有大量 Python 文档和 AI 能力，减少迁移成本 |
 | 数据库 | SQLite；可选 PostgreSQL + SQLAlchemy + Alembic | 按容量优化 PostgreSQL 锁粒度与类型 | 保留契约和迁移校验，初版仍串行写 |
-| 任务系统 | 解析已接入 Celery + Redis + outbox；旧分析仍请求内执行 | Celery + Redis | 解析／OCR／生成可重试、独立并发和超时 |
+| 任务系统 | 解析已接入数据库任务表＋独立 Worker；旧分析仍请求内执行 | 数据库任务表＋独立 Worker | 解析／OCR／生成可重试、独立并发和超时 |
 | 文件存储 | 原件按内容哈希写入持久卷 | S3 兼容存储，开发可用 MinIO | 原件、解析中间件、附件、导出物独立持久化 |
 | 向量检索 | Chroma 可选 | 先保持接口；验证后选 PostgreSQL pgvector | 避免同时永久维护两个向量真源，统一权限过滤 |
 | 关键词检索 | SQLite FTS5／PostgreSQL pg_trgm + 关键词评分 | 中文分词与召回优化，必要时独立搜索引擎 | 以真实召回评测决定 |
@@ -62,7 +62,7 @@
 | Agent 编排 | 现有服务函数与独立示例 | 显式状态机优先 | 招投标流程需要可复核的确定步骤 |
 | 文档导出 | Markdown | python-docx／模板引擎 + 独立 LibreOffice 转换 Worker | 样式可控、生成与转换隔离 |
 | 网关 | Nginx | Nginx + TLS／身份网关 | 同源路由、流式代理、上传和速率限制 |
-| 部署 | Docker Compose 五服务：web／api／redis／worker／dispatcher | Compose 的 API／Worker／存储服务组合 | 单机团队版易运维，达到容量瓶颈再考虑编排平台 |
+| 部署 | Docker Compose 三服务：web／api／worker | Compose 的 API／Worker／存储服务组合 | 单机团队版易运维，达到容量瓶颈再考虑编排平台 |
 
 不需要为了“智能体”立即引入通用 Agent 框架。若后续出现多节点检查点恢复、人工批准后续跑、分支流程可视化等明确需求，可评估 LangGraph，但数据库任务状态与业务记录仍是权威状态。
 
@@ -75,7 +75,7 @@ flowchart TB
   Gateway --> API[FastAPI 应用服务]
   API --> PG[(PostgreSQL)]
   API --> Object[(S3 原件 / 附件 / 导出物)]
-  API --> Queue[(Redis 任务队列)]
+  API --> Queue[(数据库任务表)]
   Queue --> ParseWorker[解析 / OCR Worker]
   Queue --> AIWorker[抽取 / 检索 / 生成 Worker]
   Queue --> ExportWorker[文档导出 Worker]
@@ -89,7 +89,7 @@ flowchart TB
   Events --> UI
 ```
 
-此图不是当前 Compose 配置。引入这些组件前，必须先完成仓储接口和任务边界，避免“容器有 Redis、代码仍在请求中运行”的表面迁移。
+此图不是当前 Compose 配置。引入这些组件前，必须先完成仓储接口和任务边界，避免“容器里有队列、代码仍在请求中运行”的表面迁移。
 
 ## 4. 业务流程详细设计
 

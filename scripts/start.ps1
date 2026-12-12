@@ -24,11 +24,11 @@ try {
     Write-Host ''
     Write-Host '============================================================' -ForegroundColor Cyan
     Write-Host '  BID AGENT | READY' -ForegroundColor Green
-    Write-Host '  web / api / worker / dispatcher / redis: healthy'
+    Write-Host '  web / api / worker: healthy'
     Write-Host "  Workspace : http://$browserAddress/"
     Write-Host "  API docs  : http://$browserAddress/api/docs"
     Write-Host '  Next: Create project -> Upload original -> View parse result'
-    Write-Host '  Logs: docker compose logs -f --tail 100 api worker dispatcher'
+    Write-Host '  Logs: docker compose logs -f --tail 100 api worker'
     Write-Host '============================================================' -ForegroundColor Cyan
 } finally {
     Pop-Location

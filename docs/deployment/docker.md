@@ -1,6 +1,6 @@
 # Docker 部署与运维手册
 
-0.3.0 默认使用 web、api、redis、worker、dispatcher 五服务与 SQLite。PostgreSQL 部署额外加载 `compose.postgres.yaml`，增加 postgres 和一次性 migrate，采用独立 schema owner 与受限应用账号。原件和可选 Chroma 仍在本地共享卷，仍按单主机部署；不能直接跨主机扩容。配置、离线切流和恢复步骤以 [B08 手册](../implementation/b08-postgres.md) 为准。
+0.3.0 默认使用 web、api、worker 三服务与 SQLite，后台任务由数据库任务表驱动，不依赖消息中间件。PostgreSQL 部署额外加载 `compose.postgres.yaml`，增加 postgres 和一次性 migrate，采用独立 schema owner 与受限应用账号。原件和可选 Chroma 仍在本地共享卷，仍按单主机部署；不能直接跨主机扩容。配置、离线切流和恢复步骤以 [B08 手册](../implementation/b08-postgres.md) 为准。
 
 ## 1. 环境与镜像
 
@@ -10,7 +10,6 @@
 - 默认基础镜像按本次要求改用 DaoCloud：
   - `m.daocloud.io/docker.io/library/python:3.12-slim`
   - `m.daocloud.io/docker.io/library/nginx@sha256:4a73073bd557c65b759505da037898b61f1be6cbcc3c2c3aeac22d2a470c1752`
-  - `m.daocloud.io/docker.io/library/redis:7-alpine`
 - 初次构建需要访问镜像站和 PyPI；完整版本地模型首次使用还要访问模型仓库。
 - 基础版建议从 4 GB 内存起验证；完整 OCR／向量依赖建议 16 GB 以上并预留较多磁盘，实际用量以样本测试为准。
 
@@ -85,8 +84,6 @@ BID_COOKIE_SECURE=false
 | `BID_IMAGE_TAG` | `local` | 应用镜像标签，发布时改成明确版本 |
 | `PYTHON_IMAGE` | DaoCloud Python 3.12 | 可替换为私有仓库／固定 digest |
 | `NGINX_IMAGE` | DaoCloud Nginx 1.31.3（固定摘要） | 可替换为私有仓库／固定 digest |
-| `REDIS_IMAGE` | DaoCloud Redis 7 Alpine | 消息代理镜像 |
-| `BID_REDIS_URL` | `redis://redis:6379/0` | Worker 与 Dispatcher 共用 broker；Redis 不发布宿主端口 |
 | `BID_AUTH_ENABLED` | `false` | 团队访问设置 true |
 | `BID_ADMIN_USERNAME`／`BID_ADMIN_PASSWORD` | 空 | 首次认证启动的管理员；已存在时不重置 |
 | `BID_COOKIE_SECURE` | `false` | HTTPS 时 true |
@@ -153,7 +150,6 @@ docker compose exec api python scripts/reindex.py
 | 卷 | 容器路径 | 内容 |
 |---|---|---|
 | `bid-agent_bid-data` | `/app/storage` | SQLite、objects 原件、可选 Chroma |
-| `bid-agent_queue-data` | Redis `/data` | AOF 消息持久化；业务真源是 SQLite outbox |
 | `bid-agent_model-cache` | `/app/.cache` | 下载的模型缓存 |
 | tmpfs | `/tmp` | 临时解析文件，容器重建后消失 |
 
@@ -192,9 +188,9 @@ python scripts/backup_data.py
 python scripts/backup_data.py -f compose.yaml -f compose.postgres.yaml
 ```
 
-脚本识别当前项目运行中的 web／dispatcher／worker／api，停止所有业务写入，复制 `/app/storage`，生成 SHA-256 清单，并恢复此前运行的服务。默认输出 `backups/UTC时间/`。备份期间服务短暂不可用，必须在可接受窗口执行。
+脚本识别当前项目运行中的 web／worker／api，停止所有业务写入，复制 `/app/storage`，生成 SHA-256 清单，并恢复此前运行的服务。默认输出 `backups/UTC时间/`。备份期间服务短暂不可用，必须在可接受窗口执行。
 
-SQLite 备份包含数据库和原件 objects；PostgreSQL 备份还必须包含 `postgres.dump`，仅复制 storage 不足以恢复。两者都不包含 `.env`、模型缓存和 Redis 卷。Redis 投递可由数据库 outbox 恢复。密钥另行保管；脚本失败时不能把不完整目录视作有效备份。`drill_recovery.py --expect-db` 按 manifest 的数据库类型检查 SQLite 文件或有哈希覆盖的 PostgreSQL custom dump。
+SQLite 备份包含数据库和原件 objects；PostgreSQL 备份还必须包含 `postgres.dump`，仅复制 storage 不足以恢复。两者都不包含 `.env` 和模型缓存。任务状态就在数据库里，随数据库一起备份。密钥另行保管；脚本失败时不能把不完整目录视作有效备份。`drill_recovery.py --expect-db` 按 manifest 的数据库类型检查 SQLite 文件或有哈希覆盖的 PostgreSQL custom dump。
 
 恢复建议先使用一个**新 Compose 项目和新卷**演练，避免覆盖当前数据。PowerShell 示例：
 
@@ -228,7 +224,7 @@ SQLite schema 仍由 API 追加维护，当前 platform_migrations v9。PostgreS
 
 ```bash
 docker compose ps
-docker compose logs --tail 100 api worker dispatcher redis web
+docker compose logs --tail 100 api worker web
 docker compose exec api python -c "from bid_agent.core.settings import DB_PATH; print(DB_PATH)"
 docker compose exec web nginx -t
 curl --fail http://127.0.0.1:8080/healthz
@@ -245,7 +241,7 @@ curl --fail http://127.0.0.1:8080/api/ready
 | 容器里无法连接宿主模型 | Docker Desktop 使用 `host.docker.internal`，不要填容器自身的 `127.0.0.1` |
 | 数据库只读／Permission denied | 检查命名卷权限和导入文件的 UID/GID 10001 |
 | 上传 413 | 文件上限／Nginx 上限需一起检查 |
-| 任务一直排队 | 检查 redis、worker、dispatcher 是否 healthy；查看 dispatcher 投递日志和 worker 的 bid-parse 队列 |
+| 任务一直排队 | 检查 worker 是否 healthy；确认 `worker-heartbeat` 心跳文件在更新，再查看 worker 日志中的认领记录 |
 | 任务解析阶段无变化 | 进度是阶段标记；本地解析／远程服务尚未结束时不会逐页更新。检查 Worker 日志 |
 | 取消后仍在运行 | 当前解析调用结束后才终止；失联 Worker 等租约恢复 |
 | 登录后写入 403 | 刷新页面获取 CSRF；核对项目角色、Cookie 与 HTTPS 的 Secure 设置 |
@@ -257,11 +253,10 @@ curl --fail http://127.0.0.1:8080/api/ready
 
 ## 9. 本地调试后台任务
 
-优先使用 Compose，能同时验证 Linux Worker。宿主 Python 调试时，需要自行启动 Redis，在 API／Worker／Dispatcher 三个终端设置一致的 `BID_DB_PATH`、`BID_STORAGE_DIR`、`BID_REDIS_URL` 和 `PYTHONPATH=backend`。API 先启动完成建表，然后运行：
+优先使用 Compose，能同时验证 Linux Worker。宿主 Python 调试时，在 API／Worker 两个终端设置一致的 `BID_DB_PATH`、`BID_STORAGE_DIR` 和 `PYTHONPATH=backend`。API 先启动完成建表，然后运行：
 
 ```bash
-python -m celery -A bid_agent.worker:app worker --loglevel=INFO --concurrency=1
-python -m bid_agent.dispatcher
+python -m bid_agent.worker
 ```
 
-Windows 本机调试 Celery 可加 `--pool=solo`；该模式不能替代 Linux 生产进程池与硬超时验证。仅启动 uvicorn 不会执行新工作台的后台解析任务。
+Worker 在同一时间只运行一个解析进程，硬超时后终止该进程并按可重试失败处理。仅启动 uvicorn 不会执行新工作台的后台解析任务。

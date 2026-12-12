@@ -17,8 +17,8 @@ def safe_error(exc: Exception) -> str:
     return message[:1000]
 
 
-def execute_parse_job(job_id: str) -> bool:
-    job = jobs.claim_job(job_id)
+def execute_parse_job(job_id: str, *, lease_token: str | None = None) -> bool:
+    job = jobs.owned_job(job_id, lease_token) if lease_token else jobs.claim_job(job_id)
     if not job:
         return False  # Duplicate delivery or cancelled/terminal job.
     token, stopped = job['lease_token'], threading.Event()
@@ -33,7 +33,8 @@ def execute_parse_job(job_id: str) -> bool:
                 return
 
     thread = threading.Thread(target=heartbeat, daemon=True, name=f'heartbeat-{job_id}')
-    thread.start()
+    if lease_token is None:
+        thread.start()  # Direct callers retain their heartbeat; supervised attempts use the parent.
     try:
         version = jobs.version_for_worker(job['document_version_id'])
         path = object_store.path(version['object_key'])
@@ -50,4 +51,5 @@ def execute_parse_job(job_id: str) -> bool:
         return False
     finally:
         stopped.set()
-        thread.join(timeout=2)
+        if thread.is_alive():
+            thread.join(timeout=2)

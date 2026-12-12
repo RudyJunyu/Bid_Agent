@@ -22,8 +22,7 @@ Bid_Agent/
 │   └── desktop/                 # 可选 Electron 外壳（无本地拉起 Python）
 ├── backend/bid_agent/
 │   ├── main.py                  # FastAPI 入口、建表／迁移钩子、路由挂载
-│   ├── worker.py                # Celery 解析任务消费者
-│   ├── dispatcher.py            # outbox 发布与失联任务恢复
+│   ├── worker.py                # 数据库轮询 Worker：认领、续租、硬超时与恢复
 │   ├── cli.py                   # 可选 Plan-and-Solve 命令行入口
 │   ├── api/routes/              # auth／workspace／requirements／stages／bids／reviews…
 │   ├── repositories/            # workspace／jobs／requirements／stages／bids／compliance
@@ -47,19 +46,19 @@ Bid_Agent/
 ├── docs/                        # 方案、架构、实施、部署、验证、样例招标文件
 ├── archives/                    # 历史迁移包说明（非开发基线）
 ├── storage/                     # 本地／Compose 数据卷挂载点（gitignore）
-├── compose.yaml                 # web／api／worker／dispatcher／redis（默认 SQLite）
+├── compose.yaml                 # web／api／worker（默认 SQLite）
 ├── compose.postgres.yaml        # PostgreSQL overlay：postgres + migrate
 ├── pyproject.toml
 └── .env.example
 ```
 
-**当前版本 0.3.0。** 已落地 B01–B06：Repository 拆分、原件对象存储与不可覆盖版本、任务表／outbox／Redis／Celery、统一 `ParsedDocument`、登录与项目角色骨架、文档工作台。另有 B07 要求清单草案，以及阶段闸门／目录／章节／矩阵／资产／检索／成章／审查／导出骨架（见 [bid-pipeline](docs/implementation/bid-pipeline.md)）。B08 已实现 PostgreSQL 运行、Alembic 基线 `b08_0001`、离线迁移与独立恢复验证；实际生产切流尚未执行。SQLite 保持 `platform_migrations` v9。B16 仍需生产容量与恢复指标签字。主业务调用链：
+**当前版本 0.3.0。** 已落地 B01–B06：Repository 拆分、原件对象存储与不可覆盖版本、任务表／outbox／数据库轮询 Worker、统一 `ParsedDocument`、登录与项目角色骨架、文档工作台。另有 B07 要求清单草案，以及阶段闸门／目录／章节／矩阵／资产／检索／成章／审查／导出骨架（见 [bid-pipeline](docs/implementation/bid-pipeline.md)）。B08 已实现 PostgreSQL 运行、Alembic 基线 `b08_0001`、离线迁移与独立恢复验证；实际生产切流尚未执行。SQLite 保持 `platform_migrations` v9。B16 仍需生产容量与恢复指标签字。主业务调用链：
 
-`api/routes` → `services` → `repositories`／`infrastructure` → `db_connection` → SQLite WAL 或 PostgreSQL，与本地对象目录配合；解析任务另经 `dispatcher` → Redis → `worker` → `services.document_parser` → `parsing`。两代业务共享数据库选择，禁止新增绕开统一入口的 SQLite 直连（明确的离线盘点／迁移工具除外）。
+`api/routes` → `services` → `repositories`／`infrastructure` → `db_connection` → SQLite WAL 或 PostgreSQL，与本地对象目录配合；解析任务另经 `worker` 按数据库状态认领 → `services.parse_jobs` → `services.document_parser` → `parsing`。两代业务共享数据库选择，禁止新增绕开统一入口的 SQLite 直连（明确的离线盘点／迁移工具除外）。
 
 旧分析长请求仍走 `services/analysis_workflow` 与 `api/routes/documents`，尚未全部迁入任务队列。PostgreSQL 生产放行须按 [b08-postgres](docs/implementation/b08-postgres.md) 完成真实数据与容量验收；S3、向量持久索引、独立 PDF Worker 仍属后续。
 
-Compose 五服务：仅 `web`（Nginx）发布宿主机端口；`api`／`worker`／`dispatcher` 共用后端镜像与 `bid-data` 卷；`redis` 独立卷。默认 API 单进程、Worker 并发 1；不能用网络文件系统共享 SQLite 做多主机写扩容。
+Compose 三服务：仅 `web`（Nginx）发布宿主机端口；`api`／`worker` 共用后端镜像与 `bid-data` 卷。默认 API 单进程、Worker 同一时间只跑一个解析进程；不能用网络文件系统共享 SQLite 做多主机写扩容。
 
 PostgreSQL overlay 增加 postgres 与一次性 migrate；应用账号和 schema owner 分离。迁移通过 Alembic，应用仅检查版本；连接失败禁止静默回退 SQLite。初版写事务仍串行，原件仍为单机卷，不能宣称高并发／多主机部署已验收。数据库备份必须同时覆盖 PostgreSQL dump 和对象目录。
 
@@ -111,7 +110,7 @@ python -m pip install --no-deps -e .
 | 前端静态脚本 | `node --check frontend/web/*.js frontend/desktop/*.js` |
 | Compose 配置 | `docker compose config --quiet` |
 | 整栈冒烟 | `docker compose up -d --build --wait`，再 `curl` `/healthz` 与 `/api/ready`，或 `python scripts/smoke_test.py` |
-| 仅 API 本地调试 | 须同时配置一致的 DB／原件目录／Redis，并启动 worker＋dispatcher；只跑 uvicorn **不会**消费解析队列 |
+| 仅 API 本地调试 | 须同时配置一致的 DB 与原件目录，并启动 worker（`python -m bid_agent.worker`）；只跑 uvicorn **不会**消费解析队列 |
 | 纯文档 | 检查链接与事实；不宣称完成业务回归 |
 
 CI（`.github/workflows/ci.yml`）覆盖 pytest、ruff、前端 `node --check`、Compose 构建与健康检查。完整队列／恢复类验证以 [verification](docs/verification.md) 为准；本地未提交的额外脚本不得当作仓库默认可复现步骤。

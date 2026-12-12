@@ -54,8 +54,6 @@ services:
         condition: service_completed_successfully
   worker:
     environment: *postgres-environment
-  dispatcher:
-    environment: *postgres-environment
 
 volumes:
   postgres-data:

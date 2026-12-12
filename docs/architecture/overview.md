@@ -21,9 +21,7 @@ flowchart LR
   Repos --> Connection[统一 db_connection]
   Connection --> DB[(SQLite WAL 或 PostgreSQL / 任务 / outbox)]
   API --> Originals[(原件持久卷)]
-  DB --> Dispatcher[outbox dispatcher]
-  Dispatcher --> Redis[(Redis)]
-  Redis --> Worker[Celery worker]
+  DB --> Worker[worker：数据库轮询认领]
   Worker --> Originals
   Worker -->|结果 / 状态 / 事件| DB
   Worker --> Parse[本地 PDF / DOCX / 可选 MinerU]
@@ -34,7 +32,7 @@ flowchart LR
 
 只有 `web` 发布宿主机端口。浏览器默认请求当前站点 `/api`，部署到服务器后不会误连浏览器所在机器的 8000 端口。Nginx 禁用响应缓冲，并保留长请求读取超时，以支持原有 NDJSON 流。
 
-FastAPI 使用单进程，Celery 默认并发 1；Dispatcher 独立运行。默认 SQLite，设置 DATABASE_URL 可切换 PostgreSQL。后者由 Alembic 显式升级，启动仅核验版本，写事务使用 advisory lock 保持串行语义；schema owner 与应用账号分离。完整版本地向量索引仍为 Chroma PersistentClient，原件仍为单机对象卷；不能据此宣称多主机扩容已验收。
+FastAPI 使用单进程，Worker 是独立进程且同一时间只跑一个解析进程。默认 SQLite，设置 DATABASE_URL 可切换 PostgreSQL。后者由 Alembic 显式升级，启动仅核验版本，写事务使用 advisory lock 保持串行语义；schema owner 与应用账号分离。完整版本地向量索引仍为 Chroma PersistentClient，原件仍为单机对象卷；不能据此宣称多主机扩容已验收。
 
 ## 3. 各层职责与边界
 
@@ -62,10 +60,10 @@ FastAPI 使用单进程，Celery 默认并发 1；Dispatcher 独立运行。默�
 ### 文档工作台（默认入口）
 
 1. 校验登录和项目权限，保存原件到对象目录；版本元数据进入选定数据库。
-2. 创建解析任务与 outbox，HTTP 返回 202；Dispatcher 向 Redis 发布，Celery 领取。
+2. 创建解析任务与 outbox 记录，HTTP 返回 202；Worker 按数据库状态认领。
 3. Worker 校验原件哈希，解析并规范化为 ParsedDocument；状态、结果与事件持久化。
 4. 页面轮询恢复任务进度，按版本下载原件、查看结果与 Markdown；成功结果可交接给管理员旧工具。
-5. 失联租约和未领取消息由 Dispatcher 恢复；新版本不会覆盖旧结果。
+5. 失联租约与从未被认领的任务都由 Worker 的恢复扫描重新排队；新版本不会覆盖旧结果。
 6. B07 要求清单抽取／确认后，经 `project_stages` 闸门进入目录、章节、资产、检索、矩阵、审查审批及导出，详见 [bid-pipeline](../implementation/bid-pipeline.md)。B08 已具备双库运行、逐表校验迁移和独立恢复验证，正式生产切流与 B16 容量签字仍未执行。
 
 ### 保留的旧分析入口

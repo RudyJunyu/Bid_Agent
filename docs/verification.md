@@ -1,5 +1,14 @@
 # 0.3.0 验证记录
 
+## 2026-12-15 01:00：真实全链路走通（解析→精抽→目录→成章→审查→导出）
+
+- 环境：本机隔离 SQLite（`BID_STORAGE_DIR=.tmp-e2e`）、`uvicorn` 单进程 API + 数据库轮询 Worker，`BID_AUTH_ENABLED=false`，使用 `.env` 真实模型凭据。
+- **MinerU 解析**：上传 `02-anhui-shuili-wenxianxitong.pdf` 后任务进入 `parsing`，最终 `failed`/`parse_failed`，原因是下载结果包时 `cdn-mineru.openxlab.org.cn` SSL EOF——即本机代理 fake-ip DNS 导致，与上一节单次调用结论一致；容器与正常 DNS 环境不触发。为继续验证业务链，改用本地可解析的 DOCX。
+- **链路结果**（海关总署包2 DOCX，173 KB）：解析成功 → 规则抽取 50 条 → LLM 精抽任务 `succeeded`（82 秒，最终 67 条要求）→ 要求闸门通过 → 目录生成（10 章、`bid_99c522...`）→ 前两章由模型真实撰写（首章 4699 字，其余因已有正文按 `overwrite` 规则拒绝覆盖）→ 响应矩阵重建 → 合规审查 `compliance-v3` 产出 34 条发现（32 条高风险）→ 备注强制批准 → 备注强制通过检查闸门 → 导出任务 `202` 排队并由 Worker 执行 `succeeded`。
+- **导出产物**：`bid_99c5225f9abd4737b85293246e760acb-full.docx`，45,066 字节，SHA-256 `23ba0cc4…1e721`，`PK` 文件头；python-docx 读出 677 个非空段落、10 章标题，89 处「待补充」占位（未起草的 8 章与证据缺口）。
+- **观察**：`athink`（异步）未累加 token 用量，图片分析与异步精抽的成本统计会显示 0；闸门在「有高风险发现」与「已批准」同时存在时，仍要求显式 `force_skip_high_risk` + 备注才能通过，行为与实现一致。
+- **未覆盖**：未跑 MinerU 扫描件 OCR 模式；导出未开启 `convert_pdf`；其余 8 章未起草，导出内容含占位符，不能视为可投付成品。
+
 ## 2026-12-15 00:45：真实 LLM／MinerU／OCR 联调
 
 - **LLM**：用 `.env` 的硅基流动凭据调用 `deepseek-ai/DeepSeek-V4.1-Flash`，一次极短请求返回“可用”，用量 67 token（prompt 35／completion 32），说明密钥、地址、模型名与网络均有效。

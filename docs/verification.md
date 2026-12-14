@@ -1,5 +1,12 @@
 # 0.3.0 验证记录
 
+## 2026-12-15 00:10：本机 PostgreSQL 全量回归 108 passed
+
+- 在隔离栈上临时发布 `127.0.0.1:15432`，创建 `CREATEDB`／`CREATEROLE` 的非超级用户 `bid_test`，并新建其拥有的空库 `bid_test_ci`（不是业务库）。
+- `BID_TEST_DATABASE_URL` 指向该空库后，全量 `python -m pytest -q` 为 **108 passed**，与 CI 的 `postgres` job 一致；SQLite 仍为 **104 passed、4 skipped**。
+- 过程中修掉一处测试缺陷：`test_runtime_role_can_write_business_but_not_schema` 的清理用 `DROP OWNED BY 应用角色`，要求当前角色是该角色成员。CI 的测试账号恰好是超级用户所以一直通过；非超级用户测试账号会报 `permission denied to drop objects`。现改为先 `GRANT ... TO CURRENT_USER`、再 `DROP OWNED`、`REVOKE`、`DROP ROLE`，使文档声明的 CREATEDB／CREATEROLE 角色即可跑通。
+- 另一处使用陷阱：把 `BID_TEST_DATABASE_URL` 指向业务库会因 `alembic_version` 权限失败；夹具需要由测试角色拥有的空库，因为它会自己执行 `upgrade()`。已写入 `AGENTS.md`。
+
 ## 2026-12-14 23:55：本机 Docker + PostgreSQL 全栈实测
 
 - 开启虚拟化后在本机以 `docker compose -p bid-agent-localverify -f compose.yaml -f compose.postgres.yaml` 启动隔离栈（端口 `18089`，独立数据卷），未触碰既有项目与数据卷。

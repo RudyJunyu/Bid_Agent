@@ -141,5 +141,9 @@ def test_runtime_role_can_write_business_but_not_schema(target_url, monkeypatch)
     finally:
         db_connection.postgres_engine(runtime_url).dispose()
         with owner.begin() as conn:
+            # DROP OWNED needs membership in the target role; a CREATEROLE test
+            # account is not a superuser, so join it first and leave clean.
+            conn.exec_driver_sql(f'GRANT "{role}" TO CURRENT_USER')
             conn.exec_driver_sql(f'DROP OWNED BY "{role}"')
+            conn.exec_driver_sql(f'REVOKE "{role}" FROM CURRENT_USER')
             conn.exec_driver_sql(f'DROP ROLE "{role}"')

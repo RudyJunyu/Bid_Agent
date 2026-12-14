@@ -106,7 +106,7 @@ python -m pip install --no-deps -e .
 | 修改范围 | 检查命令或验收要求 |
 | --- | --- |
 | 后端／仓储／服务 | `python -m pytest -q`；`ruff check backend tests scripts` |
-| 数据库兼容／迁移 | 在独立 PostgreSQL 设置 `BID_TEST_DATABASE_URL` 后跑同一 pytest；测试角色需 CREATEDB／CREATEROLE 供独立迁移与权限用例使用，禁止指向生产；不设置时默认测试 SQLite |
+| 数据库兼容／迁移 | 在独立 PostgreSQL 设置 `BID_TEST_DATABASE_URL` 后跑同一 pytest；测试角色需 CREATEDB／CREATEROLE，且测试库必须是**该角色拥有的空库**（夹具会自己跑 `upgrade()`，指向业务库会因 `alembic_version` 权限失败）；禁止指向生产；不设置时默认测试 SQLite |
 | 前端静态脚本 | `node --check frontend/web/*.js frontend/desktop/*.js` |
 | Compose 配置 | `docker compose config --quiet` |
 | 整栈冒烟 | `docker compose up -d --build --wait`，再 `curl` `/healthz` 与 `/api/ready`，或 `python scripts/smoke_test.py` |

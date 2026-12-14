@@ -1,5 +1,15 @@
 # 0.3.0 验证记录
 
+## 2026-12-15 00:45：真实 LLM／MinerU／OCR 联调
+
+- **LLM**：用 `.env` 的硅基流动凭据调用 `deepseek-ai/DeepSeek-V4.1-Flash`，一次极短请求返回“可用”，用量 67 token（prompt 35／completion 32），说明密钥、地址、模型名与网络均有效。
+- **MinerU**：用 `mineru_parse_document_file` 真实上传 `docs/samples/02-anhui-shuili-wenxianxitong.pdf`，批次状态 `done`，结果包 8.18 MB，`full.md` 为带多级标题、表格标记的完整中文 Markdown，项目概况、预算、包号等正文识别正确。
+- **OCR**：本机 venv 原缺 OCR 引擎；按 `requirements/full.lock` 安装 `rapidocr-onnxruntime==1.4.4`、`onnxruntime==1.31.1`、`numpy==1.26.4`、`opencv-python==4.11.0.86`、`protobuf==7.36.2`。对样例 PDF 第 1 页渲染图执行 `_ocr_image`，4.0 秒识别 147 字，标题、项目名称、项目编号 `2024BFAHZ01300`、采购人与代理机构均正确。
+- **图片分析链路**：两份样例（DOCX／PDF）均为纯文本件，`extract_document_images` 返回 0，模块按预期早退；另单独用 OCR 文本调用 `_annotate_image`，模型备注准确还原封面页用途与关键字段。
+- **环境差异**：本机 DNS 将 `cdn-mineru.openxlab.org.cn` 解析到代理 fake-ip `198.18.0.59`，导致项目内 `requests` 下载结果包 SSL EOF；改用 `--resolve` 指向真实移动 CDN 地址后下载成功。容器／正常 DNS 环境无此问题，属本机网络配置，不是代码缺陷。
+- **未覆盖**：未对扫描件执行 MinerU OCR 模式解析（`is_ocr=True`）；未跑完整「上传→解析→精抽→审查→导出」付费链路；`EMBEDDING_API_KEY` 为空，向量检索仍走本地实现。
+- 安装 OCR 依赖后 SQLite 全量仍为 **104 passed、4 skipped**。
+
 ## 2026-12-15 00:10：本机 PostgreSQL 全量回归 108 passed
 
 - 在隔离栈上临时发布 `127.0.0.1:15432`，创建 `CREATEDB`／`CREATEROLE` 的非超级用户 `bid_test`，并新建其拥有的空库 `bid_test_ci`（不是业务库）。

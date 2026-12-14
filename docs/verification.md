@@ -6,6 +6,7 @@
 - 失败日志显示 api 与 worker 已 healthy，`container bid-agent-web-1 is unhealthy`。根因是 CI 用的 `nginx:1.31.3`（Debian 变体）缺少 `wget`，而 `compose.yaml` 默认摘要对应 `1.31.3-alpine`。
 - 已把 CI 的 `NGINX_IMAGE` 改为 `docker.io/library/nginx:1.31.3-alpine`，并给前端健康检查加上 `curl` 回退。带该环境变量的 `docker compose config --quiet` 与 `git diff --check` 通过。
 - 未在本机构建容器（虚拟化未开启），容器级复验依赖后续 GitHub Actions。
+- **远端复验通过**：运行 `49324548365`（提交 `37774f1`）结论为 **success**，`postgres` 与 `test` 两个 job 全绿；`test` 的容器步骤 `docker compose up -d --build --wait` 成功，`/healthz` 与 `/api/ready` 探活均返回成功。
 
 ## 2026-12-14 23:24：GitHub Actions 数据库语法与镜像来源修复
 

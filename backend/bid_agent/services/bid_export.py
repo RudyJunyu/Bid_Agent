@@ -20,6 +20,30 @@ def available_templates() -> dict:
     }
 
 
+def validate_export(
+    project_id: str,
+    user: Principal,
+    *,
+    bid_version_id: str,
+    force_skip_gate: bool = False,
+    notes: str = '',
+) -> dict:
+    """Validate gates when queuing and again when the worker executes."""
+    stages.ensure_project_exists(project_id, user)
+    if force_skip_gate:
+        if not (user.is_admin or notes.strip()):
+            raise ValueError('强制跳过检查闸门需要管理员身份或填写备注')
+    else:
+        stages.require_passed(project_id, 'check', user)
+        approval = reviews.latest_bid_approval(project_id, bid_version_id, user)
+        if approval != 'approved':
+            raise ValueError('该标书版本尚未完成审查批准，请先对本版本执行审查、批准并通过合规审查后再导出')
+    bid = bids.get_bid_version(bid_version_id, user)
+    if bid['project_id'] != project_id:
+        raise ValueError('标书版本不属于当前项目')
+    return bid
+
+
 def export_docx(
     project_id: str,
     user: Principal,
@@ -31,19 +55,13 @@ def export_docx(
     template_id: str = 'full',
     convert_pdf: bool = False,
 ) -> dict:
-    stages.ensure_project_exists(project_id, user)
-    if force_skip_gate:
-        if not (user.is_admin or notes.strip()):
-            raise ValueError('强制跳过检查闸门需要管理员身份或填写备注')
-    else:
-        stages.require_passed(project_id, 'check', user)
-        approval = reviews.latest_bid_approval(project_id, bid_version_id, user)
-        if approval != 'approved':
-            raise ValueError('该标书版本尚未完成审查批准，请先对本版本执行审查、批准并通过合规审查后再导出')
-
-    bid = bids.get_bid_version(bid_version_id, user)
-    if bid['project_id'] != project_id:
-        raise ValueError('标书版本不属于当前项目')
+    bid = validate_export(
+        project_id,
+        user,
+        bid_version_id=bid_version_id,
+        force_skip_gate=force_skip_gate,
+        notes=notes,
+    )
 
     template = get_template(template_id)
     matrix = response_matrix.get_matrix(bid_version_id, user)

@@ -624,56 +624,112 @@ def save_analysis_result(
     document_type: str = "招标文件",
     parse_method: str = "",
     db_path: Path = DB_PATH,
+    project_id: str | None = None,
+    document_version_id: str | None = None,
+    source_job_id: str | None = None,
 ) -> dict[str, Any]:
-    """Persist parsed sections and five extracted modules into the selected database."""
+    """Persist analysis while retaining workspace project/version identity when supplied."""
     init_database(db_path)
     analysis = clean_analysis_dict(analysis)
     now = _now()
-    project_id = f"prj_{uuid4().hex}"
-    document_id = f"doc_{uuid4().hex}"
+    requested_project_id = project_id
+    project_id = project_id or f"prj_{uuid4().hex}"
+    document_id = document_version_id or f"doc_{uuid4().hex}"
     profile_values = _parse_project_profile(analysis.get("project_overview", ""))
     project_name = profile_values.get("项目名称") or "未命名项目"
     project_code = profile_values.get("项目编号") or ""
 
     with _connect(db_path) as conn:
-        conn.execute(
-            """
-            insert into projects
-                (id, project_name, project_code, project_category, buyer_name, agency_name, budget_amount, status, created_at, updated_at)
-            values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                project_id,
-                project_name,
-                project_code,
-                profile_values.get("项目类别（服务类，货物类，工程类）和服务年限", ""),
-                profile_values.get("招标人", ""),
-                profile_values.get("招标代理机构", ""),
-                _extract_budget_amount(profile_values),
-                "待核对",
-                now,
-                now,
-            ),
+        existing_project = None
+        if document_version_id:
+            existing_project = conn.execute(
+                """SELECT p.* FROM document_versions dv
+                   JOIN documents d ON d.id=dv.document_id
+                   JOIN projects p ON p.id=d.project_id WHERE dv.id=?""",
+                (document_version_id,),
+            ).fetchone()
+            if not existing_project:
+                raise ValueError("关联的工作台文档版本不存在")
+            if requested_project_id and requested_project_id != existing_project["id"]:
+                raise ValueError("项目与文档版本不匹配")
+            if source_job_id:
+                source_job = conn.execute(
+                    "SELECT document_version_id,project_id FROM jobs WHERE id=?", (source_job_id,),
+                ).fetchone()
+                if not source_job or source_job["document_version_id"] != document_version_id:
+                    raise ValueError("解析任务与文档版本不匹配")
+                if source_job["project_id"] != existing_project["id"]:
+                    raise ValueError("解析任务与项目不匹配")
+            project_id = existing_project["id"]
+        elif requested_project_id:
+            existing_project = conn.execute(
+                "SELECT * FROM projects WHERE id=?", (requested_project_id,),
+            ).fetchone()
+            if not existing_project:
+                raise ValueError("关联的工作台项目不存在")
+
+        project_values = (
+            project_name,
+            project_code,
+            profile_values.get("项目类别（服务类，货物类，工程类）和服务年限", ""),
+            profile_values.get("招标人", ""),
+            profile_values.get("招标代理机构", ""),
+            _extract_budget_amount(profile_values),
+            "待核对",
+            now,
         )
-        conn.execute(
-            """
-            insert into source_documents
-                (id, project_id, document_type, file_name, file_ext, file_path, parse_method, parse_status, page_count, created_at)
-            values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                document_id,
-                project_id,
-                document_type,
-                file_name,
-                Path(file_name).suffix.lstrip(".").lower(),
-                file_name,
-                parse_method,
-                "解析成功",
-                None,
-                now,
-            ),
-        )
+        if existing_project:
+            conn.execute(
+                """UPDATE projects SET project_name=?, project_code=?, project_category=?,
+                   buyer_name=?, agency_name=?, budget_amount=?, status=?, updated_at=? WHERE id=?""",
+                (*project_values, project_id),
+            )
+            # 旧表仅作为最新分析的兼容展示模型，重跑不能重复追加条款。
+            for table in (
+                "document_chunks", "project_profile", "qualification_requirements",
+                "rejection_items", "business_requirements", "technical_requirements",
+                "scoring_items", "review_findings", "extraction_runs",
+            ):
+                conn.execute(f"DELETE FROM {table} WHERE project_id=?", (project_id,))
+            conn.execute(
+                """INSERT OR IGNORE INTO source_documents
+                   (id, project_id, document_type, file_name, file_ext, file_path,
+                    parse_method, parse_status, page_count, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    document_id, project_id, document_type, file_name,
+                    Path(file_name).suffix.lstrip(".").lower(), file_name,
+                    parse_method, "解析成功", None, now,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                insert into projects
+                    (id, project_name, project_code, project_category, buyer_name, agency_name, budget_amount, status, created_at, updated_at)
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (project_id, *project_values, now),
+            )
+            conn.execute(
+                """
+                insert into source_documents
+                    (id, project_id, document_type, file_name, file_ext, file_path, parse_method, parse_status, page_count, created_at)
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    document_id,
+                    project_id,
+                    document_type,
+                    file_name,
+                    Path(file_name).suffix.lstrip(".").lower(),
+                    file_name,
+                    parse_method,
+                    "解析成功",
+                    None,
+                    now,
+                ),
+            )
 
         chunk_ids = _insert_sections_as_chunks(conn, project_id, document_id, sections, now)
         chunk_ids.extend(
@@ -713,7 +769,7 @@ def save_analysis_result(
             values (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                f"run_{uuid4().hex}",
+                f"run_{source_job_id}" if source_job_id else f"run_{uuid4().hex}",
                 project_id,
                 document_id,
                 "五大模块结构化入库",

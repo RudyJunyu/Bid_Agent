@@ -1,128 +1,99 @@
-"""Background requirement refine so a long model call does not hold the HTTP request."""
+"""Database-backed requirement refinement jobs."""
 from __future__ import annotations
 
 import json
-import os
-import threading
-import time
-from pathlib import Path
 
 from bid_agent.core.identity import Principal
-from bid_agent.core.settings import STORAGE_DIR
+from bid_agent.repositories import jobs
+from bid_agent.services.job_runtime import heartbeat, principal
 from bid_agent.services.requirement_extract import extract_and_store
 
-_LOCK = threading.RLock()
-_OVERRIDE: Path | None = None
-_STALE_SECONDS = 30 * 60
+KIND = 'requirement_refine'
+ACTIVE = {'queued', 'running', 'retry_wait', 'cancelling'}
 
 
-def _dir() -> Path:
-    return _OVERRIDE or (STORAGE_DIR / 'data' / 'refine_status')
-
-
-def _path(version_id: str) -> Path:
-    safe = ''.join(ch for ch in version_id if ch.isalnum() or ch in {'_', '-'})
-    return _dir() / f'{safe}.json'
-
-
-def _load(version_id: str) -> dict | None:
-    path = _path(version_id)
-    if not path.is_file():
+def _record(job: dict | None, version_id: str) -> dict | None:
+    if not job:
         return None
-    try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+    result = {}
+    if job['status'] == 'succeeded':
+        try:
+            result = jobs.get_result(job['id'], principal(job['created_by']))
+        except Exception:
+            result = {}
+    return {
+        'status': job['status'],
+        'job_id': job['id'],
+        'parse_job_id': job.get('options', {}).get('parse_job_id'),
+        'document_version_id': version_id,
+        'progress': job.get('progress', 0),
+        'stage': job.get('stage', ''),
+        'error': job.get('error_message') or '',
+        **result,
+    }
 
 
-def read(version_id: str) -> dict | None:
-    with _LOCK:
-        data = _load(version_id)
-        if not data or data.get('status') != 'running':
-            return data
-        started = float(data.get('started_at') or 0)
-        same_process = data.get('pid') == os.getpid()
-        if same_process and time.time() - started < _STALE_SECONDS:
-            return data
-        failed = {
-            **data,
-            'status': 'failed',
-            'error': '精抽已中断，请重新发起',
-        }
-        _write(version_id, failed)
-        return failed
+def read(version_id: str, user: Principal) -> dict | None:
+    return _record(jobs.latest_version_job(version_id, user, kind=KIND), version_id)
 
 
-def start(version_id: str, project_id: str, job_id: str, parsed: dict, user: Principal,
-          *, llm_vendor: str | None, llm_model: str | None) -> dict:
-    with _LOCK:
-        current = _load(version_id)
-        if (
-            current
-            and current.get('status') == 'running'
-            and current.get('pid') == os.getpid()
-            and time.time() - float(current.get('started_at') or 0) < _STALE_SECONDS
-        ):
-            return current
-        record = {
-            'status': 'running',
-            'document_version_id': version_id,
-            'error': '',
-            'pid': os.getpid(),
-            'started_at': time.time(),
-        }
-        _write(version_id, record)
-    thread = threading.Thread(
-        target=_run,
-        kwargs={
-            'version_id': version_id,
-            'project_id': project_id,
-            'job_id': job_id,
-            'parsed': parsed,
-            'user': user,
-            'llm_vendor': llm_vendor,
-            'llm_model': llm_model,
-        },
-        daemon=True,
-        name=f'refine-{version_id}',
-    )
-    thread.start()
-    return record
+def start(
+    version_id: str,
+    project_id: str,
+    job_id: str,
+    parsed: dict,
+    user: Principal,
+    *,
+    llm_vendor: str | None,
+    llm_model: str | None,
+) -> dict:
+    del parsed  # The worker reloads the immutable parse result by job ID.
+    source = jobs.get_job(job_id, user)
+    if source.get('kind') != 'parse' or source['status'] != 'succeeded':
+        raise ValueError('精抽必须关联已成功完成的解析任务')
+    if source['document_version_id'] != version_id or source['project_id'] != project_id:
+        raise ValueError('解析任务与文档版本不匹配')
+
+    current = jobs.latest_version_job(version_id, user, kind=KIND)
+    if current and current['status'] in ACTIVE:
+        return _record(current, version_id)
+    if current and current['status'] in {'failed', 'cancelled'}:
+        return _record(jobs.retry_job(current['id'], user), version_id)
+
+    # The previous job ID permits explicit reruns while concurrent clicks share one key.
+    options = {
+        'parse_job_id': job_id,
+        'llm_vendor': llm_vendor,
+        'llm_model': llm_model,
+    }
+    suffix = current['id'] if current else 'initial'
+    job, _ = jobs.create_job(version_id, options, f'refine:{job_id}:{suffix}', user, kind=KIND)
+    return _record(job, version_id)
 
 
-def _run(**kwargs) -> None:
-    version_id = kwargs['version_id']
-    try:
+def execute_job(job_id: str, lease_token: str) -> bool:
+    owned = jobs.owned_job(job_id, lease_token)
+    if not owned or owned['status'] != 'running':
+        return False
+    options = json.loads(owned['options_json'])
+    user = principal(owned['created_by'])
+    parsed = jobs.get_result(options['parse_job_id'], user)
+    with heartbeat(job_id, lease_token):
+        jobs.progress(job_id, lease_token, 20, 'requirement_refine')
         items, extractor_version = extract_and_store(
-            kwargs['project_id'],
-            version_id,
-            kwargs['job_id'],
-            kwargs['parsed'],
-            kwargs['user'],
+            owned['project_id'],
+            owned['document_version_id'],
+            options['parse_job_id'],
+            parsed,
+            user,
             use_llm=True,
-            llm_vendor=kwargs['llm_vendor'],
-            llm_model=kwargs['llm_model'],
+            llm_vendor=options.get('llm_vendor'),
+            llm_model=options.get('llm_model'),
         )
-        _write(version_id, {
-            'status': 'succeeded',
-            'document_version_id': version_id,
-            'extractor_version': extractor_version,
-            'item_count': len(items),
-            'error': '',
-        })
-    except Exception as exc:  # noqa: BLE001
-        _write(version_id, {
-            'status': 'failed',
-            'document_version_id': version_id,
-            'error': str(exc)[:500],
-        })
-
-
-def _write(version_id: str, payload: dict) -> None:
-    path = _path(version_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix('.json.tmp')
-    with _LOCK:
-        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
-        temporary.replace(path)
+    return jobs.complete(job_id, lease_token, {
+        'document_version_id': owned['document_version_id'],
+        'parse_job_id': options['parse_job_id'],
+        'extractor_version': extractor_version,
+        'item_count': len(items),
+        'use_llm': True,
+    })

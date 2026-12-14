@@ -93,6 +93,7 @@ BID_COOKIE_SECURE=false
 | `LLM_TIMEOUT` | `180` | 模型超时秒数 |
 | `LLM_MAX_CONCURRENCY` | `2` | 同步分析并发参数 |
 | `LLM_STREAM_MAX_CONCURRENCY` | `4` | 流式模块并发参数 |
+| `LLM_LOG_CONTENT` | `false` | 是否打印完整模型正文；含招标敏感内容，仅受控调试时临时开启 |
 | `MINERU_API_TOKEN` | 空 | 远程 MinerU 解析凭据 |
 | `BID_MAX_UPLOAD_MB` | `50` | 单个文件上限，单位 MiB |
 | `BID_ALLOW_SERVER_PATHS` | `false` | 是否允许服务器文件路径／output_dir |
@@ -259,4 +260,4 @@ curl --fail http://127.0.0.1:8080/api/ready
 python -m bid_agent.worker
 ```
 
-Worker 在同一时间只运行一个解析进程，硬超时后终止该进程并按可重试失败处理。仅启动 uvicorn 不会执行新工作台的后台解析任务。
+Worker 在同一时间只运行一个后台任务进程，按 `kind` 执行解析、要求精抽或导出；硬超时后终止该进程并按可重试失败处理。仅启动 uvicorn 不会执行这些后台任务。

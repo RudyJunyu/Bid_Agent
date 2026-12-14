@@ -272,3 +272,43 @@ def test_table_meta_comment_roundtrip():
     assert tables[0]['page'] == 3
     assert tables[0]['bbox'] == (10.5, 20.0, 100.25, 200.5)
     assert tables[0]['headers'] == ['条款', '内容']
+
+
+def test_short_chapters_with_prose_are_not_toc_shells():
+    markdown = '''示例采购项目招标文件
+第一章 投标人资格要求
+1. 投标人必须具有独立法人资格，并提供有效营业执照。
+2. 投标人须具有有效质量管理体系认证。
+第二章 商务要求
+项目交付期为合同签订后 30 个日历日。质保期为验收合格后 12 个月。
+第三章 技术要求
+系统应支持用户权限管理、操作日志和数据备份。
+第四章 评分标准
+类似项目业绩，每提供一个有效合同得 2 分，最高 10 分。
+'''
+    sections = normalize_bid_sections(consolidate_bid_sections(split_bid_markdown_sections(markdown)))
+    titles = [section.title for section in sections]
+    assert titles == ['前言', '第一章 投标人资格要求', '第二章 商务要求', '第三章 技术要求', '第四章 评分标准']
+    assert '独立法人资格' in sections[1].content
+    assert '30 个日历日' in sections[2].content
+    assert '操作日志' in sections[3].content
+    assert '最高 10 分' in sections[4].content
+
+
+def test_duplicate_empty_chapter_does_not_replace_prose_without_children():
+    markdown = '''第一章 投标人资格要求
+投标人必须提供有效营业执照。
+第二章 商务要求
+交付期为 30 日。
+第一章 投标人资格要求
+第二章 商务要求
+第三章 技术要求
+'''
+    sections = normalize_bid_sections(consolidate_bid_sections(split_bid_markdown_sections(markdown)))
+    titles = [section.title for section in sections]
+    assert titles.count('第一章 投标人资格要求') == 1
+    assert titles.count('第二章 商务要求') == 1
+    first = next(section for section in sections if section.title == '第一章 投标人资格要求')
+    second = next(section for section in sections if section.title == '第二章 商务要求')
+    assert '有效营业执照' in first.content
+    assert '30 日' in second.content

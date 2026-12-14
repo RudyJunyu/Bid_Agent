@@ -12,6 +12,8 @@ os.environ['CHROMA_PERSIST_DIR'] = str(Path(_storage.name) / 'chroma')
 os.environ['BID_VECTOR_STORE_ENABLED'] = 'false'
 os.environ['RERANKER_ENABLED'] = 'false'
 os.environ['BID_ALLOW_SERVER_PATHS'] = 'false'
+# API fixtures exercise local administrator behavior; never inherit a developer login gate.
+os.environ['BID_AUTH_ENABLED'] = 'false'
 os.environ['LLM_API_KEY'] = ''
 os.environ['MINERU_API_TOKEN'] = ''
 # Never inherit a developer's production DATABASE_URL from their shell/.env.

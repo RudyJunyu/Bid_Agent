@@ -37,6 +37,8 @@ class GenerateEvidenceBody(BaseModel):
 
 class ExportBody(BaseModel):
     bid_version_id: str
+    document_version_id: str | None = None
+    request_id: str | None = Field(default=None, max_length=128)
     force_skip_gate: bool = False
     notes: str = Field(default='', max_length=2000)
     bidder_name: str = Field(default='', max_length=200)
@@ -146,7 +148,8 @@ def upload_export_template(
     label: str = Form(default='', max_length=80),
     user: Principal = Depends(current_user),
 ):
-    del user
+    if not user.is_admin:
+        raise HTTPException(403, '仅管理员可上传全局导出模板')
     from bid_agent.infrastructure.object_store import FileTooLarge, object_store
     from bid_agent.repositories.platform import new_id
     from bid_agent.services.custom_templates import register
@@ -166,19 +169,11 @@ def upload_export_template(
     return {'template': template}
 
 
-@router.post('/projects/{project_id}/export-jobs', status_code=201)
+@router.post('/projects/{project_id}/export-jobs', status_code=202)
 def create_export(project_id: str, body: ExportBody, user: Principal = Depends(current_user)):
+    from bid_agent.services import export_jobs
     try:
-        return bid_export.export_docx(
-            project_id,
-            user,
-            bid_version_id=body.bid_version_id,
-            force_skip_gate=body.force_skip_gate,
-            notes=body.notes,
-            bidder_name=body.bidder_name,
-            template_id=body.template_id,
-            convert_pdf=body.convert_pdf,
-        )
+        return {'job': export_jobs.start(project_id, body, user)}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 

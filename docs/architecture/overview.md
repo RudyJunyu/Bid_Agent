@@ -24,7 +24,7 @@ flowchart LR
   DB --> Worker[worker：数据库轮询认领]
   Worker --> Originals
   Worker -->|结果 / 状态 / 事件| DB
-  Worker --> Parse[本地 PDF / DOCX / 可选 MinerU]
+  Worker --> Tasks[解析 / 要求精抽 / DOCX 与可选 PDF 导出]
   API --> Legacy[旧分析 / 知识库 / 检索 / 标书工具]
   Legacy --> DB
   Legacy --> Models[可选 LLM / Chroma / 本地模型]
@@ -32,7 +32,7 @@ flowchart LR
 
 只有 `web` 发布宿主机端口。浏览器默认请求当前站点 `/api`，部署到服务器后不会误连浏览器所在机器的 8000 端口。Nginx 禁用响应缓冲，并保留长请求读取超时，以支持原有 NDJSON 流。
 
-FastAPI 使用单进程，Worker 是独立进程且同一时间只跑一个解析进程。默认 SQLite，设置 DATABASE_URL 可切换 PostgreSQL。后者由 Alembic 显式升级，启动仅核验版本，写事务使用 advisory lock 保持串行语义；schema owner 与应用账号分离。完整版本地向量索引仍为 Chroma PersistentClient，原件仍为单机对象卷；不能据此宣称多主机扩容已验收。
+FastAPI 使用单进程，Worker 是独立进程且同一时间只跑一个后台任务进程。默认 SQLite，设置 DATABASE_URL 可切换 PostgreSQL。后者由 Alembic 显式升级，启动仅核验版本，写事务使用 advisory lock 保持串行语义；schema owner 与应用账号分离。完整版本地向量索引仍为 Chroma PersistentClient，项目证据检索另使用可重建的持久哈希向量；原件仍为单机对象卷，不能据此宣称多主机扩容已验收。
 
 ## 3. 各层职责与边界
 
@@ -40,7 +40,7 @@ FastAPI 使用单进程，Worker 是独立进程且同一时间只跑一个解�
 |---|---|---|
 | `api/routes` | 参数、HTTP 返回、文档上传、项目与知识库入口 | 新业务规则进入 service；路由不写新 SQL |
 | `schemas` | Pydantic 请求／响应 | 输入上限、业务枚举、版本兼容集中定义 |
-| `services` | 后台解析、统一结果、旧分析流程 | 将后续抽取／生成逐步迁入任务 |
+| `services` | 统一分析引擎、后台任务编排、证据检索与投标闭环 | HTTP 只负责协议适配；解析／精抽／导出共用数据库任务 |
 | `repositories` | 项目、知识库、权限、版本、任务和 outbox 数据访问 | 经 db_connection 统一选择 SQLite／PostgreSQL，禁止业务旁路直连 |
 | `parsing` | 文档格式识别、PDF／Word 解析、图像信息 | 产出统一 ParsedDocument，不直接调用页面逻辑 |
 | `analysis` | 规则候选、Prompt、JSON Schema、清洗、预筛 | 证据引用与业务字段分开，不将推测写成事实 |
@@ -50,10 +50,10 @@ FastAPI 使用单进程，Worker 是独立进程且同一时间只跑一个解�
 | `infrastructure` | 数据库连接／迁移／离线导入、对象存储、LLM／MinerU | SDK 和外部协议不外溢到领域模型 |
 | `core` | 项目路径、环境变量、模型名称映射 | 不保留请求级全局可变模型配置 |
 | `agents` | 顺序 Plan-and-Solve 示例 | 目前不负责主业务流程，不宣称已接入主链路 |
-| `frontend/web` | 新文档工作台 + 原分析界面；共享认证状态 | 后续按项目／知识库／生成／审查拆组件与状态 |
+| `frontend/web` | 阶段式文档工作台 + 原分析界面；共享认证状态 | 原生 JS 统一项目／请求代次状态，SSE 为主、活动任务轮询兜底 |
 | `frontend/desktop` | 可选网页窗口 | 无本地 Python 拉起、无 Node 渲染权限 |
 
-这是模块化单体的第一步，尚未形成严格的领域隔离。`database.py` 仍同时包含建表、数据访问和部分业务清洗；`analysis/service.py` 与 `services/analysis_workflow.py` 存在同步／流式流程重复；`documents.py` 的流式路由仍较大。后续按方案拆解，避免用“重命名目录”掩盖技术债。
+这是模块化单体的持续收敛，而非严格领域隔离。`services/analysis_engine.py` 已统一旧同步分析、上传流式分析与编辑后流式分析；`documents.py` 只保留 HTTP／上传／NDJSON 适配。`database.py` 仍同时包含旧业务建表、数据访问和清洗，解析器文件也仍承担多种格式，后续拆分须先固定回归契约，避免用目录搬迁代替职责解耦。
 
 ## 4. 实际数据链路
 
@@ -62,7 +62,7 @@ FastAPI 使用单进程，Worker 是独立进程且同一时间只跑一个解�
 1. 校验登录和项目权限，保存原件到对象目录；版本元数据进入选定数据库。
 2. 创建解析任务与 outbox 记录，HTTP 返回 202；Worker 按数据库状态认领。
 3. Worker 校验原件哈希，解析并规范化为 ParsedDocument；状态、结果与事件持久化。
-4. 页面轮询恢复任务进度，按版本下载原件、查看结果与 Markdown；成功结果可交接给管理员旧工具。
+4. 页面优先通过 SSE 接收任务事件，断流时仅对活动任务做低频轮询；任务进入终态后再刷新相关业务链。可按版本下载原件、查看结果与 Markdown，成功结果可交接给管理员旧工具。
 5. 失联租约与从未被认领的任务都由 Worker 的恢复扫描重新排队；新版本不会覆盖旧结果。
 6. B07 要求清单抽取／确认后，经 `project_stages` 闸门进入目录、章节、资产、检索、矩阵、审查审批及导出，详见 [bid-pipeline](../implementation/bid-pipeline.md)。B08 已具备双库运行、逐表校验迁移和独立恢复验证，正式生产切流与 B16 容量签字仍未执行。
 
@@ -73,7 +73,7 @@ FastAPI 使用单进程，Worker 是独立进程且同一时间只跑一个解�
 1. 旧上传接口仍使用临时原件，结束后删除。需要版本与原件下载时先从新文档工作台上传。
 2. 解析策略读取样本页判断原生、扫描或混合 PDF；按策略走 pdfplumber、MinerU 或可选解析器。
 3. 文本转 Markdown，重建标题与章节，补充表格、图像与层级信息。
-4. 规则先生成项目画像和章节树，再召回商业、技术、资格、评分相关候选。
+4. 同步分析、上传流式分析和编辑后流式分析统一进入 `services/analysis_engine.py`，依次执行项目画像、资格预筛、结构化／普通模块抽取、局部降级、清洗、图片分析、质量报告和落库。
 5. 轻量模型可预筛资格和废标片段；主模型执行专项抽取。Markdown 为默认，强结构化模式为选项。
 6. 清洗重复条目、金额日期信息和模块输出，形成选定数据库记录。
 7. 分片进入 SQLite FTS 或 PostgreSQL pg_trgm 派生表；启用向量时另写 Chroma，`chunk_embeddings` 也走选定数据库。向量失败可回退关键词检索。
@@ -107,6 +107,6 @@ FastAPI 使用单进程，Worker 是独立进程且同一时间只跑一个解�
 
 PostgreSQL 与 Alembic 已经接入统一基础设施入口（详见 [B08](../implementation/b08-postgres.md)）；后续继续拆分旧业务清洗与数据访问，再按容量结果优化锁粒度。解析器统一接口，Workflow 输出标准事件，由 HTTP 和任务 Worker 共用。
 
-前端以 Vue 3 + TypeScript + Vite 为推荐升级方案；当前界面无需等重写才能容器运行。优先抽 API 客户端、项目状态与生成编辑器，再替换大文件，保持路径和业务结果可回归。
+前端当前保留静态页面与原生 JS，不为重构名义引入新的打包框架。工作台按业务阶段展示单一面板，项目切换和异步请求使用代次保护，要求证据与编辑区按需展开；后续如继续拆分模块，应保持现有 API、权限和任务事件契约可回归。
 
 详细旧文件到新模块路径见 [module-mapping.json](module-mapping.json)。实施先后顺序和完成定义见 [完整实施方案](../project-completion-plan.md)。

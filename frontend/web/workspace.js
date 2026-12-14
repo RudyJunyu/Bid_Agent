@@ -8,6 +8,8 @@ const state = {
   stages: [], bidVersions: [], selectedBidId: "", selectedSections: [], selectedSectionId: "",
   matrixRows: [], matrixSummary: null, matrixMissing: [], findings: [], reviewReadiness: null,
   reviewRuns: [], auditLogs: [], findingFilter: "open", projectAssets: [], expiredAssets: [], exports: [],
+  activeView: "source", refreshSerial: 0, requirementsSerial: 0, pipelineSerial: 0, eventCursor: 0,
+  templatesLoaded: false, matrixError: "",
 };
 const assetCategoryLabels = {
   qualification: "资质", personnel: "人员", financial: "财务", performance: "业绩",
@@ -16,8 +18,9 @@ const assetCategoryLabels = {
 const assetStatusLabels = {
   draft: "草稿", pending_review: "待核实", active: "有效", expired: "过期", disabled: "停用",
 };
-const labels = { queued: "排队中", running: "解析中", retry_wait: "等待重试", succeeded: "已完成", failed: "失败", cancelling: "取消中", cancelled: "已取消" };
-const stages = { queued: "等待 Worker 领取", starting: "开始处理", verifying_source: "校验原件", parsing: "解析文档", normalizing: "统一结构", succeeded: "完成", failed: "失败", cancelled: "已取消", cancelling: "等待当前步骤结束", retry_wait: "等待自动重试" };
+const labels = { queued: "排队中", running: "执行中", retry_wait: "等待重试", succeeded: "已完成", failed: "失败", cancelling: "取消中", cancelled: "已取消" };
+const jobKindLabels = { parse: "文档解析", requirement_refine: "要求精抽", export: "文件导出" };
+const stages = { queued: "等待 Worker 领取", starting: "开始处理", verifying_source: "校验原件", parsing: "解析文档", normalizing: "统一结构", requirement_refine: "规则与模型精抽", export_docx: "生成 DOCX / PDF", succeeded: "完成", failed: "失败", cancelled: "已取消", cancelling: "等待当前步骤结束", retry_wait: "等待自动重试" };
 const categoryLabels = {
   overview: "概览", qualification: "资格", rejection: "废标",
   commercial: "商务", technical: "技术", scoring: "评分",
@@ -71,6 +74,56 @@ function selectedProject() { return state.projects.find((item) => item.id === st
 function canEdit() { return state.user?.is_admin || ["owner", "editor"].includes(selectedProject()?.access_role); }
 function formatTime(value) { return value ? new Date(value).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : ""; }
 function requestKey() { return globalThis.crypto?.randomUUID?.() || `request-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
+
+const viewPanels = {
+  source: ["sourcePanel", "documentsPanel", "jobsPanel", "eventsPanel"],
+  result: ["resultPanel"],
+  requirements: ["requirementsPanel"],
+  outline: ["pipelinePanel", "outlinePanel"],
+  sections: ["sectionsPanel", "matrixPanel"],
+  review: ["reviewPanel"],
+  export: ["exportPanel"],
+  assets: ["assetsPanel"],
+  settings: ["operatorPanel"],
+};
+let jobStream = null;
+let jobStreamId = "";
+
+function applyView() {
+  const allPanels = [...new Set(Object.values(viewPanels).flat())];
+  for (const id of allPanels) if ($(id)) $(id).hidden = true;
+  const view = state.activeView === "settings" && !state.user?.is_admin ? "source" : state.activeView;
+  state.activeView = view;
+  const empty = $("viewEmpty");
+  if (empty) empty.hidden = true;
+  if (view === "result" && !state.result) {
+    if (empty) {
+      empty.textContent = "请先在「原件与任务」中打开一个成功的解析结果。";
+      empty.hidden = false;
+    }
+  } else {
+    for (const id of viewPanels[view] || []) if ($(id)) $(id).hidden = false;
+    if (view === "source" && $("eventsPanel")) $("eventsPanel").hidden = !state.selectedJob;
+  }
+  document.querySelectorAll("#workflowNav [data-view]").forEach((button) => {
+    const active = button.dataset.view === view;
+    button.classList.toggle("active", active);
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+    if (button.hasAttribute("data-admin-only")) button.hidden = !state.user?.is_admin;
+  });
+}
+
+function showView(view) {
+  state.activeView = view;
+  applyView();
+  $("workflowNav")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+$("workflowNav")?.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-view]");
+  if (button) showView(button.dataset.view);
+});
 
 async function loadIdentity() {
   const status = await api.request("/auth/status");
@@ -132,6 +185,10 @@ async function selectProject(id) {
     state.projectAssets = [];
     state.expiredAssets = [];
     state.exports = [];
+    state.eventCursor = 0;
+    state.activeView = "source";
+    state.refreshSerial += 1;
+    closeJobStream();
     renderDocuments();
     renderJobs();
     renderRequirements();
@@ -142,16 +199,7 @@ async function selectProject(id) {
     renderMatrix();
     renderFindings();
     renderExports();
-    $("resultPanel").hidden = true;
-    $("requirementsPanel").hidden = true;
-    $("assetsPanel").hidden = true;
-    $("pipelinePanel").hidden = true;
-    $("outlinePanel").hidden = true;
-    $("sectionsPanel").hidden = true;
-    $("matrixPanel").hidden = true;
-    $("reviewPanel").hidden = true;
-    $("exportPanel").hidden = true;
-    $("eventsPanel").hidden = true;
+    applyView();
   }
   state.projectId = id;
   localStorage.setItem("bid.workspace.project", id);
@@ -161,17 +209,23 @@ async function selectProject(id) {
   $("accessHint").textContent = canEdit() ? "可管理原件、文档版本与解析任务" : "只读成员：可查看文档、原件与解析结果";
   $("membersPanel").hidden = !state.auth || !(state.user?.is_admin || selectedProject()?.access_role === "owner");
   $("uploadButton").disabled = !canEdit();
+  $("saveOperator").disabled = !state.user?.is_admin;
+  $("uploadTemplate").disabled = !state.user?.is_admin;
+  $("templateFile").disabled = !state.user?.is_admin;
   renderProjects();
-  await refreshProject();
+  applyView();
+  await refreshProject({ includePipeline: true });
 }
 
-async function refreshProject() {
+async function refreshProject({ includePipeline = false } = {}) {
   if (!state.projectId) return;
   const projectId = state.projectId;
+  const serial = ++state.refreshSerial;
+  const previousJobs = new Map(state.jobs.map((job) => [job.id, job]));
   const [documents, jobs] = await Promise.all([
     api.request(`/v1/projects/${projectId}/documents`), api.request(`/v1/projects/${projectId}/jobs`)
   ]);
-  if (projectId !== state.projectId) return; // Ignore a response from a previously selected project.
+  if (projectId !== state.projectId || serial !== state.refreshSerial) return;
   const documentsChanged = JSON.stringify(state.documents) !== JSON.stringify(documents.documents);
   const jobsChanged = JSON.stringify(state.jobs) !== JSON.stringify(jobs.jobs);
   state.documents = documents.documents;
@@ -181,7 +235,11 @@ async function refreshProject() {
   if (documentsChanged) { renderProjects(); renderDocuments(); }
   if (jobsChanged) renderJobs();
   if (state.selectedJob) await viewJob(state.selectedJob, true);
-  await loadPipeline(true);
+  const completed = state.jobs.filter((job) => {
+    const previous = previousJobs.get(job.id);
+    return previous && previous.status !== job.status && ["succeeded", "failed", "cancelled"].includes(job.status);
+  });
+  if (includePipeline || completed.length) await loadPipeline(true);
 }
 
 function renderDocuments() {
@@ -230,12 +288,16 @@ function renderJobs() {
     const row = element("article", "", "job");
     const main = element("div");
     const heading = element("div", "", "job-heading");
-    heading.append(element("span", labels[job.status] || job.status, `state state-${job.status}`), element("span", job.id, "job-id"));
+    heading.append(
+      element("span", labels[job.status] || job.status, `state state-${job.status}`),
+      element("span", jobKindLabels[job.kind] || job.kind || "文档解析", "badge"),
+      element("span", job.id, "job-id"),
+    );
     main.append(heading, element("p", `${stages[job.stage] || job.stage} · 已尝试 ${job.attempts} 次 · ${formatTime(job.created_at)}`, "muted"));
-    const progress = element("progress"); progress.max = 100; progress.value = job.progress; progress.setAttribute("aria-label", "解析进度"); main.append(progress);
+    const progress = element("progress"); progress.max = 100; progress.value = job.progress; progress.setAttribute("aria-label", `${jobKindLabels[job.kind] || "任务"}进度`); main.append(progress);
     if (job.error_message) main.append(element("p", job.error_message, "job-error"));
     const actions = element("div", "", "actions");
-    actions.append(action(job.status === "succeeded" ? "查看结果" : "查看事件", () => viewJob(job.id)));
+    actions.append(action(job.status === "succeeded" && job.kind === "parse" ? "查看结果" : "查看事件", () => viewJob(job.id)));
     if (["failed", "cancelled"].includes(job.status)) actions.append(action("重试", async () => { await api.request(`/v1/jobs/${job.id}/retry`, { method: "POST" }); await refreshProject(); }, !canEdit()));
     if (["queued", "running", "retry_wait"].includes(job.status)) actions.append(action("取消", async () => { await api.request(`/v1/jobs/${job.id}/cancel`, { method: "POST" }); await refreshProject(); }, !canEdit()));
     row.append(main, actions); container.append(row);
@@ -253,33 +315,90 @@ async function startParse(versionId) {
   await refreshProject();
 }
 
+function closeJobStream() {
+  if (jobStream) jobStream.close();
+  jobStream = null;
+  jobStreamId = "";
+}
+
+function renderEventHistory(events, append = false) {
+  const nodes = events.map((event) => element("li", `${formatTime(event.created_at)} · ${labels[event.payload.status] || event.event_type}${event.payload.stage ? " · " + (stages[event.payload.stage] || event.payload.stage) : ""}${event.payload.message ? " · " + event.payload.message : ""}`));
+  if (append) $("events").append(...nodes);
+  else $("events").replaceChildren(...nodes);
+}
+
+function watchJob(id) {
+  const job = state.jobs.find((item) => item.id === id);
+  if (!job || !["queued", "running", "retry_wait", "cancelling"].includes(job.status) || jobStreamId === id) return;
+  closeJobStream();
+  jobStreamId = id;
+  jobStream = new EventSource(`${api.base}/v1/jobs/${id}/stream?after=${state.eventCursor}`);
+  jobStream.addEventListener("job", (message) => {
+    if (state.selectedJob !== id) return;
+    const event = JSON.parse(message.data);
+    if (event.sequence <= state.eventCursor) return;
+    state.eventCursor = event.sequence;
+    renderEventHistory([event], true);
+    const current = state.jobs.find((item) => item.id === id);
+    if (current && event.payload.status) {
+      current.status = event.payload.status;
+      current.progress = event.payload.progress ?? current.progress;
+      current.stage = event.payload.stage || current.stage;
+      renderJobs();
+    }
+    if (["succeeded", "failed", "cancelled"].includes(event.payload.status)) {
+      closeJobStream();
+      refreshProject({ includePipeline: true }).catch(handleError);
+    }
+  });
+  jobStream.addEventListener("access_expired", () => {
+    closeJobStream();
+    notify("登录或项目访问已失效，请重新登录", true);
+  });
+  jobStream.onerror = () => closeJobStream();
+}
+
 async function viewJob(id, quiet = false) {
   const projectId = state.projectId;
+  const changed = state.selectedJob !== id;
   state.selectedJob = id;
+  if (changed) state.eventCursor = 0;
   const [job, history] = await Promise.all([api.request(`/v1/jobs/${id}`), api.request(`/v1/jobs/${id}/events`)]);
   if (projectId !== state.projectId || state.selectedJob !== id) return;
-  $("eventsPanel").hidden = false;
-  $("events").replaceChildren(...history.events.map((event) => element("li", `${formatTime(event.created_at)} · ${labels[event.payload.status] || event.event_type}${event.payload.stage ? " · " + (stages[event.payload.stage] || event.payload.stage) : ""}${event.payload.message ? " · " + event.payload.message : ""}`)));
-    if (job.status === "succeeded") {
+  state.eventCursor = Math.max(state.eventCursor, ...history.events.map((event) => event.sequence), 0);
+  renderEventHistory(history.events);
+  const localJob = state.jobs.find((item) => item.id === id);
+  if (localJob) Object.assign(localJob, job);
+  else state.jobs.unshift(job);
+  watchJob(id);
+
+  if (job.kind !== "parse") {
+    if (!quiet) showView("source");
+    if (job.status === "succeeded" && job.kind === "requirement_refine") {
+      await loadRequirements(job.document_version_id, true);
+    }
+    return;
+  }
+  if (job.status === "succeeded") {
     if (state.result?.jobId !== id) {
       const result = await api.request(`/v1/jobs/${id}/result`);
       if (projectId !== state.projectId || state.selectedJob !== id) return;
       state.result = { ...result, jobId: id };
       renderResult();
       await loadRequirements(result.document_version_id, true);
-    } else {
-      $("requirementsPanel").hidden = false;
     }
-    $("resultPanel").hidden = false;
-    if (!quiet) $("resultPanel").scrollIntoView({ behavior: "smooth", block: "start" });
-  } else if (job.status !== "succeeded") {
-    $("resultPanel").hidden = true;
-    $("requirementsPanel").hidden = true;
+    applyView();
+    if (!quiet) showView("result");
+  } else if (state.result?.jobId === id) {
+    state.result = null;
+    applyView();
+  } else if (!quiet) {
+    showView("source");
   }
 }
 
 function latestSucceededJobForVersion(versionId) {
-  return state.jobs.find((job) => job.document_version_id === versionId && job.status === "succeeded");
+  return state.jobs.find((job) => job.kind === "parse" && job.document_version_id === versionId && job.status === "succeeded");
 }
 
 async function openRequirements(versionId, jobId) {
@@ -289,19 +408,19 @@ async function openRequirements(versionId, jobId) {
     return;
   }
   await loadRequirements(versionId);
-  $("requirementsPanel").hidden = false;
-  $("requirementsPanel").scrollIntoView({ behavior: "smooth", block: "start" });
+  showView("requirements");
 }
 
 async function loadRequirements(versionId, quiet = false) {
   if (!versionId) return;
   const projectId = state.projectId;
-  const data = await api.request(`/v1/document-versions/${versionId}/requirements`);
-  if (projectId !== state.projectId) return;
+  const serial = ++state.requirementsSerial;
   state.requirementsVersionId = versionId;
+  const data = await api.request(`/v1/document-versions/${versionId}/requirements`);
+  if (projectId !== state.projectId || serial !== state.requirementsSerial || state.requirementsVersionId !== versionId) return;
   state.requirements = data.items || [];
   renderRequirements();
-  $("requirementsPanel").hidden = false;
+  applyView();
   if (!quiet && !state.requirements.length) {
     notify("尚无要求草稿。有编辑权限时可点「抽取／刷新」。");
   }
@@ -334,8 +453,7 @@ function renderRequirements() {
       renderRequirements();
     });
     button.className = state.requirementCategory === key ? "active" : "";
-    button.setAttribute("role", "tab");
-    button.setAttribute("aria-selected", state.requirementCategory === key ? "true" : "false");
+    button.setAttribute("aria-pressed", state.requirementCategory === key ? "true" : "false");
     filters.append(button);
   }
   const container = $("requirements");
@@ -362,41 +480,39 @@ function renderRequirementCard(item) {
   top.append(title, meta);
   card.append(top);
   const valueText = item.normalized_value || item.raw_text || "";
-  card.append(element("div", valueText.slice(0, 1200) + (valueText.length > 1200 ? "…" : ""), "requirement-value"));
-  const ref = (item.source_refs || [])[0];
-  if (ref) {
+  card.append(element("div", valueText.slice(0, 600) + (valueText.length > 600 ? "…" : ""), "requirement-value"));
+
+  const details = document.createElement("details");
+  details.className = "requirement-details";
+  details.append(element("summary", "查看证据与修正"));
+  for (const ref of item.source_refs || []) {
     const evidence = element("div", "", "requirement-evidence");
     const path = (ref.section_path || []).filter(Boolean).join(" / ");
     evidence.textContent = `证据${ref.page ? ` · 第 ${ref.page} 页` : ""}${path ? ` · ${path}` : ""}\n${ref.quote || ""}`;
-    card.append(evidence);
+    details.append(evidence);
   }
   const editor = document.createElement("textarea");
   editor.className = "requirement-edit";
   editor.value = item.normalized_value || item.raw_text || "";
-  editor.rows = 3;
+  editor.rows = 2;
   editor.disabled = !canEdit() || item.review_status === "confirmed";
   editor.setAttribute("aria-label", `修正 ${item.title}`);
-  card.append(editor);
+  details.append(editor);
   const actions = element("div", "", "actions");
-  if (ref) actions.append(action("跳到原文", () => jumpToEvidence(item)));
+  if ((item.source_refs || []).length) actions.append(action("跳到原文", () => jumpToEvidence(item)));
   if (canEdit()) {
     if (item.review_status !== "confirmed") {
-      actions.append(action("确认", async () => {
-        await reviewRequirement(item.id, "confirmed", editor.value.trim());
-      }));
+      actions.append(action("确认", async () => reviewRequirement(item.id, "confirmed", editor.value.trim())));
     }
     if (item.review_status !== "rejected") {
-      actions.append(action("驳回", async () => {
-        await reviewRequirement(item.id, "rejected", editor.value.trim());
-      }));
+      actions.append(action("驳回", async () => reviewRequirement(item.id, "rejected", editor.value.trim())));
     }
     if (item.review_status !== "draft") {
-      actions.append(action("恢复草稿", async () => {
-        await reviewRequirement(item.id, "draft", editor.value.trim());
-      }));
+      actions.append(action("恢复草稿", async () => reviewRequirement(item.id, "draft", editor.value.trim())));
     }
   }
-  card.append(actions);
+  details.append(actions);
+  card.append(details);
   return card;
 }
 
@@ -415,10 +531,11 @@ function jumpToEvidence(item) {
     notify("该条目没有可定位证据", true);
     return;
   }
-  if ($("resultPanel").hidden) {
-    notify("请先打开解析结果，再跳转原文", true);
+  if (!state.result || state.result.document_version_id !== state.requirementsVersionId) {
+    notify("请先在「原件与任务」中打开该版本的解析结果，再跳转原文", true);
     return;
   }
+  showView("result");
   const sections = [...$("sections").querySelectorAll("details")];
   let target = null;
   if (ref.section_index) {
@@ -442,7 +559,6 @@ function jumpToEvidence(item) {
   target.open = true;
   target.classList.add("evidence-flash");
   target.scrollIntoView({ behavior: "smooth", block: "center" });
-  $("resultPanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
 function renderResult() {
@@ -471,15 +587,11 @@ $("projectForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
     const created = await api.request("/v1/projects", { method: "POST", body: { title: $("projectTitle").value.trim() } });
-    state.projectId = ""; state.selectedJob = ""; state.result = null;
-    state.requirements = []; state.requirementsVersionId = "";
-    state.stages = []; state.bidVersions = []; state.selectedBidId = "";
-    state.findings = []; state.exports = [];
+    state.projectId = "";
     localStorage.setItem("bid.workspace.project", created.id);
-    $("resultPanel").hidden = true; $("requirementsPanel").hidden = true; $("eventsPanel").hidden = true;
-    $("pipelinePanel").hidden = true; $("outlinePanel").hidden = true;
-    $("reviewPanel").hidden = true; $("exportPanel").hidden = true;
-    $("projectTitle").value = ""; await loadProjects();
+    $("projectTitle").value = "";
+    await loadProjects();
+    showView("source");
   }
   catch (error) { handleError(error); }
 });
@@ -498,12 +610,11 @@ $("extractRequirements").addEventListener("click", async () => {
     const data = await api.request(`/v1/document-versions/${versionId}/requirements/extract`, {
       method: "POST", body,
     });
-    if (data.status === "running") {
-      notify("精抽已在后台运行，完成后列表会刷新");
-      const finished = await waitForRefine(versionId);
-      if (finished.status === "failed") throw new Error(finished.error || "精抽失败");
-      await loadRequirements(versionId);
-      notify(`精抽完成 ${finished.item_count || state.requirements.length} 条`);
+    if (["queued", "running", "retry_wait"].includes(data.status)) {
+      state.selectedJob = data.id;
+      notify("精抽任务已进入后台队列，可在任务中心查看进度，完成后要求清单会刷新。");
+      showView("source");
+      await refreshProject();
       return;
     }
     state.requirementsVersionId = versionId;
@@ -511,7 +622,7 @@ $("extractRequirements").addEventListener("click", async () => {
     renderRequirements();
     const mode = data.use_llm ? "规则+LLM" : "规则";
     notify(`已抽取 ${state.requirements.length} 条（${mode} · ${data.extractor_version || "rule"}）`);
-    $("requirementsPanel").scrollIntoView({ behavior: "smooth", block: "start" });
+    showView("requirements");
   } catch (error) { handleError(error); }
   finally { $("extractRequirements").disabled = !canEdit(); }
 });
@@ -552,13 +663,19 @@ $("exportMarkdown").addEventListener("click", () => {
 });
 $("reviewResult").addEventListener("click", () => {
   if (!state.result) return;
-  // Store only a durable job reference; large results stay on the server.
-  location.href = `./index.html?parseJob=${encodeURIComponent(state.result.jobId)}`;
+  // Carry durable identity so legacy analysis updates the same workspace project.
+  const query = new URLSearchParams({
+    parseJob: state.result.jobId,
+    projectId: state.projectId,
+    documentVersionId: state.result.document_version_id,
+  });
+  location.href = `./index.html?${query.toString()}`;
 });
 
 async function loadPipeline(quiet = false) {
   if (!state.projectId) return;
   const projectId = state.projectId;
+  const serial = ++state.pipelineSerial;
   const [stages, bids, findings, runs, projectAssets, exports] = await Promise.all([
     api.request(`/v1/projects/${projectId}/stages`),
     api.request(`/v1/projects/${projectId}/bid-versions`),
@@ -567,31 +684,30 @@ async function loadPipeline(quiet = false) {
     api.request(`/v1/projects/${projectId}/assets`),
     api.request(`/v1/projects/${projectId}/exports`),
   ]);
-  if (projectId !== state.projectId) return;
+  if (projectId !== state.projectId || serial !== state.pipelineSerial) return;
   state.stages = stages.stages || [];
   state.reviewReadiness = stages.review_readiness || findings.readiness || null;
   state.bidVersions = bids.bid_versions || [];
   if (!state.selectedBidId && state.bidVersions.length) state.selectedBidId = state.bidVersions[0].id;
+  if (state.selectedBidId && !state.bidVersions.some((item) => item.id === state.selectedBidId)) {
+    state.selectedBidId = state.bidVersions[0]?.id || "";
+  }
   state.findings = findings.findings || [];
   state.reviewRuns = runs.runs || [];
   state.projectAssets = projectAssets.assets || [];
   state.expiredAssets = projectAssets.expired || [];
   state.exports = exports.exports || [];
-  $("assetsPanel").hidden = false;
-  $("pipelinePanel").hidden = false;
-  $("outlinePanel").hidden = false;
-  $("sectionsPanel").hidden = false;
-  $("matrixPanel").hidden = false;
-  $("reviewPanel").hidden = false;
-  $("exportPanel").hidden = false;
   renderAssets();
   renderStages();
   renderBids();
-  await loadSelectedBidSections(quiet);
-  await loadMatrix(true);
+  await Promise.all([
+    loadSelectedBidSections(quiet, projectId, state.selectedBidId),
+    loadMatrix(true, projectId, state.selectedBidId),
+  ]);
   renderFindings();
   renderExports();
-  await loadExportTemplates();
+  if (!state.templatesLoaded || !quiet) await loadExportTemplates();
+  applyView();
   if (!quiet) notify("已刷新资产、阶段、目录、章节、矩阵、审查与导出");
 }
 
@@ -650,37 +766,39 @@ function renderAssets() {
   if (!state.projectAssets.length) list.append(element("p", "尚未关联企业资产。可在上方创建并关联。", "empty-list"));
 }
 
-async function loadMatrix(quiet = true) {
-  if (!state.selectedBidId) {
+async function loadMatrix(quiet = true, projectId = state.projectId, bidId = state.selectedBidId) {
+  if (!bidId) {
     state.matrixRows = [];
     state.matrixSummary = null;
     state.matrixMissing = [];
+    state.matrixError = "";
     renderMatrix();
     return;
   }
   try {
-    const data = await api.request(`/v1/bid-versions/${state.selectedBidId}/response-matrix`);
+    const data = await api.request(`/v1/bid-versions/${bidId}/response-matrix`);
+    if (projectId !== state.projectId || bidId !== state.selectedBidId) return;
     state.matrixRows = data.rows || [];
     state.matrixSummary = data.summary || null;
     state.matrixMissing = data.missing_materials || [];
+    state.matrixError = "";
   } catch (error) {
+    if (projectId !== state.projectId || bidId !== state.selectedBidId) return;
     if (!quiet) throw error;
-    state.matrixRows = [];
-    state.matrixSummary = null;
-    state.matrixMissing = [];
+    state.matrixError = "矩阵刷新失败，当前显示上次成功加载的结果。";
   }
   renderMatrix();
 }
 
-async function loadSelectedBidSections(quiet = true) {
-  if (!state.selectedBidId) {
+async function loadSelectedBidSections(quiet = true, projectId = state.projectId, bidId = state.selectedBidId) {
+  if (!bidId) {
     state.selectedSections = [];
     state.selectedSectionId = "";
     renderSectionEditor();
     return;
   }
-  const detail = await api.request(`/v1/bid-versions/${state.selectedBidId}`);
-  if (!quiet && detail.id !== state.selectedBidId) return;
+  const detail = await api.request(`/v1/bid-versions/${bidId}`);
+  if (projectId !== state.projectId || bidId !== state.selectedBidId) return;
   state.selectedSections = detail.sections || [];
   $("outlinePreview").textContent = detail.outline_markdown || "";
   const stats = detail.content_stats || {};
@@ -831,6 +949,7 @@ function renderMatrix() {
   } else {
     $("matrixInfo").textContent = "尚未构建矩阵。通过目录闸门后点击「重建矩阵」。";
   }
+  if (state.matrixError) $("matrixInfo").textContent = state.matrixError;
   if (state.matrixMissing.length) {
     missingBox.append(element("h3", "缺失材料／待办"));
     for (const item of state.matrixMissing.slice(0, 20)) {
@@ -1028,6 +1147,7 @@ async function loadExportTemplates() {
       select.append(option);
     }
     select.value = [...select.options].some((item) => item.value === current) ? current : "full";
+    state.templatesLoaded = true;
     $("exportInfo").textContent = data.pdf_converter_available
       ? `模板版本 ${data.template_version}；当前服务里可以转 PDF，不要求你的电脑另装 LibreOffice。`
       : `模板版本 ${data.template_version}；服务里还没有 LibreOffice，PDF 会跳过。`;
@@ -1247,12 +1367,16 @@ $("runReview").addEventListener("click", async () => {
 });
 $("exportDocx").addEventListener("click", async () => {
   if (!state.projectId || !state.selectedBidId) return notify("请先生成并选用目录版本", true);
+  const projectId = state.projectId;
+  const bidVersionId = state.selectedBidId;
   $("exportDocx").disabled = true;
   try {
-    const data = await api.request(`/v1/projects/${state.projectId}/export-jobs`, {
+    const data = await api.request(`/v1/projects/${projectId}/export-jobs`, {
       method: "POST",
       body: {
-        bid_version_id: state.selectedBidId,
+        bid_version_id: bidVersionId,
+        document_version_id: state.requirementsVersionId || state.result?.document_version_id || null,
+        request_id: requestKey(),
         force_skip_gate: Boolean($("forceExport").checked),
         notes: $("exportNotes").value.trim(),
         bidder_name: $("bidderName").value.trim(),
@@ -1260,29 +1384,22 @@ $("exportDocx").addEventListener("click", async () => {
         convert_pdf: Boolean($("convertPdf")?.checked),
       },
     });
-    const pdfNote = data.pdf_artifact
-      ? `；PDF ${data.pdf_artifact.file_name}`
-      : (data.pdf_status && !data.pdf_status.ok ? `；PDF 跳过：${data.pdf_status.reason || ""}` : "");
-    notify(`已导出 ${data.artifact?.file_name || "DOCX"}（模板 ${data.template?.id || "full"}）${pdfNote}`);
-    await loadPipeline(true);
+    if (!data.job) throw new Error("导出接口未返回任务，请刷新后检查任务中心");
+    state.selectedJob = data.job.id;
+    notify("导出任务已提交，可在任务中心查看进度；完成后下载记录会自动更新。");
+    showView("source");
+    await refreshProject();
   } catch (error) { handleError(error); }
   finally { $("exportDocx").disabled = !canEdit(); }
 });
 
 setInterval(async () => {
-  if (!state.user || !state.projectId || state.refreshing || document.hidden) return;
+  const hasActiveJob = state.jobs.some((job) => ["queued", "running", "retry_wait", "cancelling"].includes(job.status));
+  if (!state.user || !state.projectId || state.refreshing || document.hidden || !hasActiveJob || jobStream) return;
   state.refreshing = true;
   try { await refreshProject(); } catch (error) { handleError(error); }
   finally { state.refreshing = false; }
-}, 3000);
-async function waitForRefine(versionId) {
-  for (let attempt = 0; attempt < 180; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-    const status = await api.request(`/v1/document-versions/${versionId}/requirements/extract-status`);
-    if (status.status === "succeeded" || status.status === "failed") return status;
-  }
-  throw new Error("精抽仍在运行，请稍后刷新要求清单");
-}
+}, 5000);
 
 async function loadOperator() {
   if (!$("rpoHours")) return;

@@ -5,6 +5,7 @@ from docx import Document
 
 from bid_agent.core.identity import Principal
 from bid_agent.repositories import requirements as requirement_repo
+from bid_agent.services import evidence_search
 
 
 def _seed(client):
@@ -89,6 +90,44 @@ def test_search_requires_project_access_and_returns_hits(client):
     assert evaluated.status_code == 200, evaluated.text
     assert evaluated.json()['recall_at_k'] == 1.0
     assert bid['id']
+
+
+def test_retrieval_eval_builds_corpus_only_once(client, monkeypatch):
+    project_id, _version_id, _bid = _seed(client)
+    original = evidence_search._build_corpus
+    calls = []
+
+    def counted(project, user):
+        calls.append(project)
+        return original(project, user)
+
+    monkeypatch.setattr(evidence_search, '_build_corpus', counted)
+    evaluated = client.post(
+        f'/v1/projects/{project_id}/retrieval-eval',
+        json={'k': 5, 'cases': [
+            {'query': '质量管理体系认证', 'relevant_ids': []},
+            {'query': '技术方案完整性', 'relevant_ids': []},
+        ]},
+    )
+    assert evaluated.status_code == 200, evaluated.text
+    assert evaluated.json()['case_count'] == 2
+    assert calls == [project_id]
+
+
+def test_search_refreshes_index_version_when_corpus_changes(client):
+    project_id, version_id, _bid = _seed(client)
+    first = client.post(f'/v1/projects/{project_id}/search', json={'query': '质量管理体系认证'})
+    assert first.status_code == 200, first.text
+    old_index_id = first.json()['index_version_id']
+    item = requirement_repo.list_for_version(version_id, Principal('local', '__local__', True))[0]
+    requirement_repo.update_review(
+        item['id'], 'confirmed', '须具备最新的质量管理体系认证证书', Principal('local', '__local__', True),
+    )
+    second = client.post(f'/v1/projects/{project_id}/search', json={'query': '最新的质量管理体系认证'})
+    assert second.status_code == 200, second.text
+    assert second.json()['index_version_id'] != old_index_id
+    assert second.json()['hits']
+    assert '最新的质量管理体系认证' in second.json()['hits'][0]['text']
 
 
 def test_generate_section_from_evidence_marks_placeholders(client):

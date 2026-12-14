@@ -52,10 +52,11 @@ async def analyze_document_images(
     enable_table: bool = True,
     page_ranges: Optional[str] = None,
     max_concurrency: int = 4,
+    context: Optional[str] = None,
 ) -> List[BidImageAnalysisItem]:
     with TemporaryDirectory() as temp_dir:
         image_dir = Path(temp_dir) / "images"
-        image_paths = extract_document_images(document, str(image_dir))
+        image_paths = await asyncio.to_thread(extract_document_images, document, str(image_dir))
         if not image_paths:
             return []
 
@@ -68,26 +69,31 @@ async def analyze_document_images(
                 if resolved_parse_method == "docx2python_image_ocr"
                 else resolved_parse_method
             )
-        try:
-            context = parse_document_to_markdown(
-                document=document,
-                output_dir=None,
-                parse_method=context_parse_method,
-                model_version=model_version,
-                language=language,
-                is_ocr=is_ocr,
-                enable_formula=enable_formula,
-                enable_table=enable_table,
-                page_ranges=page_ranges,
-            )[:12000]
-        except Exception:
-            context = ""
+        if context is None:
+            try:
+                context = await asyncio.to_thread(
+                    lambda: parse_document_to_markdown(
+                        document=document,
+                        output_dir=None,
+                        parse_method=context_parse_method,
+                        model_version=model_version,
+                        language=language,
+                        is_ocr=is_ocr,
+                        enable_formula=enable_formula,
+                        enable_table=enable_table,
+                        page_ranges=page_ranges,
+                    )[:12000]
+                )
+            except Exception:
+                context = ""
+        else:
+            context = context[:12000]
 
         semaphore = asyncio.Semaphore(max_concurrency)
 
         async def run_one(index: int, image_path: Path) -> BidImageAnalysisItem:
             async with semaphore:
-                ocr_text = _ocr_image(image_path)
+                ocr_text = await asyncio.to_thread(_ocr_image, image_path)
                 ai_note = await _annotate_image(
                     llm=llm,
                     image_path=image_path,

@@ -1,6 +1,6 @@
 # B07 草稿：结构化要求与证据 ID
 
-版本：草稿；日期：2026-11-03。规则优先六类抽取、人工确认与工作台清单已具备；可选 **LLM 精抽**（硅基流动）用于补全／纠正低置信字段，仍强制证据可定位。
+版本：草稿；日期：2026-11-03，后台任务补充于 2026-12-14。规则优先六类抽取、人工确认与工作台清单已具备；可选 **LLM 精抽**（硅基流动）用于补全／纠正低置信字段，仍强制证据可定位。
 
 ## 1. 目标
 
@@ -19,6 +19,7 @@
 | Schema | `backend/bid_agent/schemas/requirements.py` |
 | 规则抽取 | `backend/bid_agent/services/requirement_extract.py`（`b07-rule-v2`） |
 | LLM 精抽 | `backend/bid_agent/services/requirement_llm_refine.py`（`b07-hybrid-v1`） |
+| 精抽任务 | `backend/bid_agent/services/refine_jobs.py`；统一 `jobs`／Worker |
 | 仓储 | `backend/bid_agent/repositories/requirements.py` |
 | 表结构 | `requirement_items`（platform migration v2） |
 | API | `backend/bid_agent/api/routes/requirements.py` |
@@ -37,7 +38,7 @@ Content-Type: application/json
 }
 ```
 
-`use_llm=false`（默认）只跑规则。精抽需 `.env` 中硅基流动的 `LLM_API_KEY`；模型默认硅基流动上的 DeepSeek V4.1 Flash（`deepseek-ai/DeepSeek-V4.1-Flash`），地址 `https://api.siliconflow.cn/v1`。
+`use_llm=false`（默认）只跑规则。精抽需 `.env` 中硅基流动的 `LLM_API_KEY`；模型默认硅基流动上的 DeepSeek V4.1 Flash（`deepseek-ai/DeepSeek-V4.1-Flash`），地址 `https://api.siliconflow.cn/v1`。2026-12-14 起，`use_llm=true` 返回数据库任务的 `queued/running` 状态和任务 ID，同一版本的活动精抽会复用；页面通过统一任务事件跟踪，完成后刷新要求清单。
 
 ```http
 GET /api/v1/document-versions/{version_id}/requirements?category=overview
@@ -75,17 +76,15 @@ Content-Type: application/json
 快照：[golden recall](../samples/golden/01-anyang-zhengwu-yunwei.recall.json)、[hybrid recall](../samples/golden/01-anyang-zhengwu-yunwei.hybrid.recall.json)。  
 评测：`python scripts/eval_requirement_recall.py --golden docs/samples/golden/01-anyang-zhengwu-yunwei.json --base-url http://127.0.0.1:8080 --version-id <dv_id>`。
 
-## 6. 工作台（2026-11-03）
+## 6. 工作台（2026-12-14）
 
-文档工作台 `workspace.html` 在解析结果下方增加「要求清单」：
+文档工作台将「要求清单」作为独立阶段；从文档版本或成功解析结果进入后加载最近抽取器草稿：
 
-- 文档版本行「要求清单」或查看成功任务后自动加载最近抽取器草稿
-- 「抽取／刷新」；可勾选「LLM 精抽（硅基流动）」
-- 分类页签；可改 `normalized_value` 后确认／驳回／恢复草稿
-- 「跳到原文」按 `section_index`／路径／摘录打开上方章节并高亮
+- 「抽取／刷新」；可勾选「LLM 精抽（硅基流动）」；异步精抽在任务中心显示进度
+- 分类筛选；证据与编辑区默认收起，展开后可改 `normalized_value` 并确认／驳回／恢复草稿
+- 「跳到原文」切换到解析结果阶段，按 `section_index`／路径／摘录定位章节并高亮
 
 ## 7. 下一步
 
-1. 再进入 B08 PostgreSQL 迁移。
-2. 技术类草稿降噪（可选）。
-3. 精抽改为后台任务，避免同步 HTTP 长时间占用。
+1. 技术类草稿降噪与复杂评分抽取评测。
+2. 真实 PostgreSQL、LLM 与更多业务样例的回归验收。

@@ -17,6 +17,16 @@ def _safe_print(*args, **kwargs) -> None:
         pass
 
 
+def _log_model_content(content: str, *, end: str | None = None, flush: bool = False) -> None:
+    """Model output may contain bid secrets; emit it only for explicit local debugging."""
+    if not settings.env_bool('LLM_LOG_CONTENT'):
+        return
+    kwargs = {'flush': flush}
+    if end is not None:
+        kwargs['end'] = end
+    _safe_print(content, **kwargs)
+
+
 def _fallback_models(primary: str | None) -> list[str]:
     raw = os.getenv('LLM_FALLBACK_MODELS', '').strip()
     models: list[str] = []
@@ -86,21 +96,21 @@ class LLM_Invoke:
         temperature: float = 0,
         stream: bool = True,
     ) -> str:
-        """Call the model synchronously and optionally stream chunks to stdout."""
+        """Call the model synchronously; stdout content logging is explicitly opt-in."""
         _safe_print(f"\n[model call] model={self.model}, stream={stream}")
         if not stream:
             response = self._create_with_fallback(messages, temperature, stream=False)
             content = response.choices[0].message.content or ""
-            _safe_print(content)
+            _log_model_content(content)
             return content
 
         response = self._create_with_fallback(messages, temperature, stream=True)
         chunks: List[str] = []
         for chunk in response:
             content = chunk.choices[0].delta.content or ""
-            _safe_print(content, end="", flush=True)
+            _log_model_content(content, end="", flush=True)
             chunks.append(content)
-        _safe_print()
+        _log_model_content("")
         return "".join(chunks)
 
     def collect_json(
@@ -148,7 +158,7 @@ class LLM_Invoke:
         temperature: float = 0,
         stream: bool = False,
     ) -> str:
-        """Call the model asynchronously and optionally stream chunks to stdout."""
+        """Call the model asynchronously; stdout content logging is explicitly opt-in."""
         _safe_print(f"\n[async model call] model={self.model}, stream={stream}")
 
         if stream:
@@ -160,9 +170,9 @@ class LLM_Invoke:
             chunks: List[str] = []
             async for chunk in response:
                 content = chunk.choices[0].delta.content or ""
-                _safe_print(content, end="", flush=True)
+                _log_model_content(content, end="", flush=True)
                 chunks.append(content)
-            _safe_print()
+            _log_model_content("")
             return "".join(chunks)
 
         response = await self.async_client.chat.completions.create(
@@ -197,9 +207,9 @@ class LLM_Invoke:
         async for chunk in response:
             content = chunk.choices[0].delta.content or ""
             if content:
-                _safe_print(content, end="", flush=True)
+                _log_model_content(content, end="", flush=True)
                 yield content
-        _safe_print()
+        _log_model_content("")
 
     async def think_many(
         self,

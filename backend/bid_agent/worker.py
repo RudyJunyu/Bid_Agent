@@ -105,7 +105,21 @@ def run_attempt(job_id, token):
 
     threading.Thread(target=watch, daemon=True).start()
     from bid_agent.services.parse_jobs import execute_parse_job
-    execute_parse_job(job_id, lease_token=token)
+
+    owned = jobs.owned_job(job_id, token)
+    if not owned:
+        return
+    kind = owned.get('kind', 'parse')
+    if kind == 'parse':
+        execute_parse_job(job_id, lease_token=token)
+    elif kind == 'requirement_refine':
+        from bid_agent.services.refine_jobs import execute_job
+        execute_job(job_id, lease_token=token)
+    elif kind == 'export':
+        from bid_agent.services.export_jobs import execute_job
+        execute_job(job_id, lease_token=token)
+    else:
+        raise ValueError(f'未知任务类型：{kind}')
 
 
 def main():

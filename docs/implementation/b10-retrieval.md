@@ -1,19 +1,28 @@
-# B10 草稿：项目内证据检索与索引版本
+# B10：项目内证据检索与索引版本
 
-版本：2026-11-05。在 SQLite 上先行项目内关键词语料重建与 Recall@K 评测；不宣称向量／混合检索生产就绪。
+更新：2026-12-14。项目内关键词与持久哈希向量融合检索支持 Recall@K 评测；不宣称外置向量数据库或生产级语义检索已经验收。
 
 ## 能力
 
 | 能力 | 落点 |
 |---|---|
-| 索引版本 | `index_versions`（`platform_migrations` v9） |
-| 语料 | 要求条目／章节正文／关联企业资产 |
+| 索引版本 | `index_versions`（`platform_migrations` v9），`corpus_stats` 含语料 SHA-256 |
+| 语料 | 每个文档版本的最新要求结果、最近五份标书的章节、关联企业资产 |
 | 检索 | `POST /v1/projects/{id}/search`；必须有项目 ACL |
 | 评测 | `POST /v1/projects/{id}/retrieval-eval`；样例见 `docs/samples/retrieval` |
-| 重建 | `POST /v1/projects/{id}/indexes/rebuild` |
+| 重建 | `POST /v1/projects/{id}/indexes/rebuild`；语料变化后的搜索也会自动创建新版本 |
+| 持久向量 | `services/vector_index.py`，按索引版本原子写入数据目录 |
+
+## 当前实现
+
+- 要求语料通过 `list_latest_for_project` 一次查询后按版本选择最新抽取器结果；标书章节通过 `list_recent_sections` 批量读取，避免逐版本详情查询。
+- 索引版本与规范化语料的 SHA-256 绑定。搜索发现内容摘要变化时重建关键词／向量索引，不再把新语料标成旧索引版本。
+- 单次搜索构建一次项目语料；一次 Recall@K 评测共享同一语料、索引版本和向量集合，不为每个案例重复查询数据库。
+- chunk id 约定为 `req:`／`sec:`／`asset:`；过期或不可用企业资产不参与命中。
 
 ## 限制
 
-- 语料在内存按项目现算，非持久向量库；`index_versions` 只记元数据与语料统计。
-- chunk id 约定：`req:`／`sec:`／`asset:`。
-- 跨项目命中必须为空或 403；评测集需人工填 `relevant_ids`。
+- 每次独立搜索仍会按项目现算语料，不是常驻搜索服务；批量查询消除了 N+1，但不等于已做大规模容量验收。
+- 向量是本地持久化的哈希向量，主要用于与关键词结果融合，不是外置语义向量库。
+- 章节语料只覆盖最近五份标书；需要历史版本时必须调整明确的产品策略，不能默认全库无界加载。
+- 跨项目命中必须为空或 403；评测集需人工填写 `relevant_ids`。

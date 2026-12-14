@@ -50,6 +50,9 @@ class AnalyzeContentRequest(BaseModel):
     llm_model: Optional[str] = Field(default=None)
     stream_output: bool = Field(default=True)
     enable_deep_thinking: bool = Field(default=False)
+    project_id: Optional[str] = Field(default=None, max_length=128)
+    document_version_id: Optional[str] = Field(default=None, max_length=128)
+    source_job_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class ContentReviewRequest(BaseModel):

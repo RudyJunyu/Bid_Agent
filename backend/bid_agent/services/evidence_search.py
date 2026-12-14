@@ -1,6 +1,8 @@
 """Project-scoped keyword evidence search with index versioning (B10 draft)."""
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Any
 
@@ -13,21 +15,7 @@ from bid_agent.services import vector_index
 
 def rebuild_index(project_id: str, user: Principal, *, notes: str = '') -> dict:
     corpus = _build_corpus(project_id, user)
-    version = indexes.create_version(
-        project_id,
-        user,
-        kind='keyword',
-        corpus_stats={
-            'document_count': corpus['document_count'],
-            'requirement_count': corpus['requirement_count'],
-            'section_count': corpus['section_count'],
-            'asset_count': corpus['asset_count'],
-            'chunk_count': len(corpus['chunks']),
-        },
-        notes=notes or '工作台重建关键词与持久向量索引',
-        status='ready',
-    )
-    vector_index.save(version['id'], corpus['chunks'])
+    version = _record_index(project_id, user, corpus, notes or '工作台重建关键词与持久向量索引')
     return {'index_version': version, 'chunk_count': len(corpus['chunks']), 'vector_count': len(corpus['chunks'])}
 
 
@@ -46,37 +34,9 @@ def search(
     with transaction() as conn:
         check_access(conn, project_id, user)
     corpus = _build_corpus(project_id, user)
-    index = indexes.latest_ready(project_id, user) or rebuild_index(project_id, user)['index_version']
-    vectors = {item['id']: item.get('vector') or [] for item in vector_index.load(index['id'])}
-    if not vectors and corpus['chunks']:
-        vector_index.save(index['id'], corpus['chunks'])
-        vectors = {item['id']: item.get('vector') or [] for item in vector_index.load(index['id'])}
-    query_vector = vector_index.embed(query)
-    tokens = _tokens(query)
-    scored: list[dict[str, Any]] = []
-    for chunk in corpus['chunks']:
-        if chunk.get('source_type') == 'enterprise_asset' and not chunk.get('usable'):
-            continue
-        keyword_score = _score(tokens, chunk['text'], chunk.get('title') or '')
-        vector_score = vector_index.cosine(query_vector, vectors.get(chunk['id']) or [])
-        if keyword_score <= 0 and vector_score < 0.2:
-            continue
-        score = keyword_score + (0.35 * vector_score)
-        scored.append({
-            **chunk,
-            'score': round(score, 4),
-            'vector_score': round(vector_score, 4),
-            'project_id': project_id,
-        })
-    scored.sort(key=lambda item: (-item['score'], item.get('title') or ''))
-    hits = scored[:limit]
-    return {
-        'project_id': project_id,
-        'query': query,
-        'index_version_id': index['id'],
-        'total_candidates': len(scored),
-        'hits': hits,
-    }
+    index = _ensure_current_index(project_id, user, corpus)
+    vectors = _index_vectors(index['id'], corpus['chunks'])
+    return _search_context(project_id, query=query, limit=limit, corpus=corpus, index=index, vectors=vectors)
 
 
 def evaluate_recall(
@@ -89,12 +49,15 @@ def evaluate_recall(
     """Evaluate Recall@K against a list of {query, relevant_ids} cases."""
     if not cases:
         raise ValueError('评测集为空')
+    corpus = _build_corpus(project_id, user)
+    index = _ensure_current_index(project_id, user, corpus)
+    vectors = _index_vectors(index['id'], corpus['chunks'])
     results = []
     hit_count = 0
     for case in cases:
         query = case.get('query') or ''
         relevant = {str(item) for item in (case.get('relevant_ids') or [])}
-        payload = search(project_id, user, query=query, limit=k)
+        payload = _search_context(project_id, query=query, limit=k, corpus=corpus, index=index, vectors=vectors)
         retrieved_ids = [str(item.get('id')) for item in payload['hits']]
         found = bool(relevant & set(retrieved_ids))
         hit_count += 1 if found else 0
@@ -115,18 +78,97 @@ def evaluate_recall(
     }
 
 
+def _corpus_digest(chunks: list[dict]) -> str:
+    canonical = json.dumps(chunks, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def _record_index(project_id: str, user: Principal, corpus: dict, notes: str) -> dict:
+    digest = _corpus_digest(corpus['chunks'])
+    version = indexes.create_version(
+        project_id,
+        user,
+        kind='keyword',
+        corpus_stats={
+            'document_count': corpus['document_count'],
+            'requirement_count': corpus['requirement_count'],
+            'section_count': corpus['section_count'],
+            'asset_count': corpus['asset_count'],
+            'chunk_count': len(corpus['chunks']),
+            'content_sha256': digest,
+        },
+        notes=notes,
+        status='ready',
+    )
+    vector_index.save(version['id'], corpus['chunks'])
+    return version
+
+
+def _ensure_current_index(project_id: str, user: Principal, corpus: dict) -> dict:
+    index = indexes.latest_ready(project_id, user)
+    digest = _corpus_digest(corpus['chunks'])
+    if not index or index.get('corpus_stats', {}).get('content_sha256') != digest:
+        return _record_index(project_id, user, corpus, '语料内容变化，自动更新关键词与持久向量索引')
+    return index
+
+
+def _index_vectors(index_id: str, chunks: list[dict]) -> dict[str, list[float]]:
+    records = vector_index.load(index_id)
+    if not records and chunks:
+        vector_index.save(index_id, chunks)
+        records = vector_index.load(index_id)
+    return {item['id']: item.get('vector') or [] for item in records}
+
+
+def _search_context(
+    project_id: str,
+    *,
+    query: str,
+    limit: int,
+    corpus: dict,
+    index: dict,
+    vectors: dict[str, list[float]],
+) -> dict:
+    query = (query or '').strip()
+    if not query:
+        raise ValueError('检索词不能为空')
+    query_vector = vector_index.embed(query)
+    tokens = _tokens(query)
+    scored: list[dict[str, Any]] = []
+    for chunk in corpus['chunks']:
+        if chunk.get('source_type') == 'enterprise_asset' and not chunk.get('usable'):
+            continue
+        keyword_score = _score(tokens, chunk['text'], chunk.get('title') or '')
+        vector_score = vector_index.cosine(query_vector, vectors.get(chunk['id']) or [])
+        if keyword_score <= 0 and vector_score < 0.2:
+            continue
+        score = keyword_score + (0.35 * vector_score)
+        scored.append({
+            **chunk,
+            'score': round(score, 4),
+            'vector_score': round(vector_score, 4),
+            'project_id': project_id,
+        })
+    scored.sort(key=lambda item: (-item['score'], item.get('title') or ''))
+    return {
+        'project_id': project_id,
+        'query': query,
+        'index_version_id': index['id'],
+        'total_candidates': len(scored),
+        'hits': scored[:limit],
+    }
+
+
 def _build_corpus(project_id: str, user: Principal) -> dict:
     documents = workspace.list_documents(project_id, user)
     chunks: list[dict] = []
     requirement_count = 0
     section_count = 0
+    items_by_version = requirement_repo.list_latest_for_project(project_id, user)
     for document in documents:
         for version in document.get('versions') or []:
             version_id = version['id']
-            extractor = requirement_repo.latest_extractor_version(version_id, user)
-            items = requirement_repo.list_for_version(
-                version_id, user, extractor_version=extractor,
-            ) if extractor else []
+            items = items_by_version.get(version_id, [])
             requirement_count += len(items)
             for item in items:
                 text = ' '.join(
@@ -152,21 +194,18 @@ def _build_corpus(project_id: str, user: Principal) -> dict:
                     'document_version_id': version_id,
                 })
 
-    bid_versions = bids.list_bid_versions(project_id, user)
-    for summary in bid_versions[:5]:
-        detail = bids.get_bid_version(summary['id'], user)
-        for section in detail.get('sections') or []:
-            section_count += 1
-            body = str(section.get('body_markdown') or '')
-            title = section.get('title') or '章节'
-            chunks.append({
-                'id': f"sec:{section['id']}",
-                'source_type': 'bid_section',
-                'source_id': section['id'],
-                'title': title,
-                'text': f'{title}\n{body}',
-                'bid_version_id': summary['id'],
-            })
+    for section in bids.list_recent_sections(project_id, user, version_limit=5):
+        section_count += 1
+        body = str(section.get('body_markdown') or '')
+        title = section.get('title') or '章节'
+        chunks.append({
+            'id': f"sec:{section['id']}",
+            'source_type': 'bid_section',
+            'source_id': section['id'],
+            'title': title,
+            'text': f'{title}\n{body}',
+            'bid_version_id': section['bid_version_id'],
+        })
 
     linked_assets = assets.list_for_project(project_id, user, usable_only=False)
     for asset in linked_assets:

@@ -39,6 +39,18 @@ def test_vector_index_persists_and_matches(tmp_path, monkeypatch):
     assert scores[0][0] == 'req:1'
 
 
+def test_model_content_logging_is_opt_in(monkeypatch):
+    from bid_agent.infrastructure import llm_client
+    printed = []
+    monkeypatch.setattr(llm_client, '_safe_print', lambda *args, **kwargs: printed.append(args))
+    monkeypatch.delenv('LLM_LOG_CONTENT', raising=False)
+    llm_client._log_model_content('敏感招标正文')
+    assert printed == []
+    monkeypatch.setenv('LLM_LOG_CONTENT', 'true')
+    llm_client._log_model_content('调试输出')
+    assert printed == [('调试输出',)]
+
+
 def test_custom_template_roundtrip(tmp_path, monkeypatch):
     monkeypatch.setattr('bid_agent.services.custom_templates._OVERRIDE', tmp_path / 'custom_templates.json')
     saved = register(template_id='tpl_demo', label='单位封面', object_key='ab/cd.docx', file_name='cover.docx')
@@ -104,30 +116,39 @@ def test_mineru_override_is_shared_and_auth_failure_is_not_ok(tmp_path, monkeypa
     assert mineru_config.test_connection()['ok'] is False
 
 
-def test_refine_running_job_is_not_started_twice(tmp_path, monkeypatch):
-    import os
-    import time
+def test_viewer_cannot_upload_global_export_template():
+    from fastapi import HTTPException
+    from bid_agent.api.routes.bids import upload_export_template
     from bid_agent.core.identity import Principal
-    from bid_agent.services import refine_jobs
-    monkeypatch.setattr(refine_jobs, '_OVERRIDE', tmp_path)
-    version = 'dv_refine'
-    refine_jobs._write(version, {
-        'status': 'running', 'pid': os.getpid(), 'started_at': time.time(),
-        'document_version_id': version, 'error': '',
-    })
-    called = {}
-    monkeypatch.setattr(refine_jobs, '_run', lambda **_kwargs: called.setdefault('ran', True))
-    result = refine_jobs.start(
-        version, 'prj', 'job', {}, Principal('local', '__local__', True),
-        llm_vendor=None, llm_model=None,
+
+    with pytest.raises(HTTPException) as error:
+        upload_export_template(file=None, label='viewer', user=Principal('viewer', 'viewer', False))
+    assert error.value.status_code == 403
+
+
+def test_image_analysis_reuses_parsed_context_without_reparsing(monkeypatch):
+    import asyncio
+    from bid_agent.parsing import image_analysis
+
+    monkeypatch.setattr(image_analysis, 'extract_document_images', lambda *_args: [Path('image.png')])
+    monkeypatch.setattr(image_analysis, '_ocr_image', lambda *_args: '证书编号 123')
+    monkeypatch.setattr(image_analysis, '_image_to_data_url', lambda *_args: '')
+    monkeypatch.setattr(image_analysis, '_image_to_thumbnail_data_url', lambda *_args: '')
+
+    async def annotate(**kwargs):
+        assert '已有章节上下文' in kwargs['context']
+        return '证书图片'
+
+    monkeypatch.setattr(image_analysis, '_annotate_image', annotate)
+    monkeypatch.setattr(
+        image_analysis,
+        'parse_document_to_markdown',
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError('不应重复解析原件')),
     )
-    assert result['status'] == 'running'
-    assert 'ran' not in called
-    refine_jobs._write(version, {
-        'status': 'running', 'pid': -1, 'started_at': time.time(),
-        'document_version_id': version, 'error': '',
-    })
-    assert refine_jobs.read(version)['status'] == 'failed'
+    items = asyncio.run(image_analysis.analyze_document_images(
+        document='tender.docx', llm=object(), context='已有章节上下文',
+    ))
+    assert items[0].ai_note == '证书图片'
 
 
 def test_oidc_disabled_by_default(client):

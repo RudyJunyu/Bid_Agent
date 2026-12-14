@@ -1,3 +1,21 @@
+const workspaceSource = (() => {
+  const query = new URLSearchParams(location.search);
+  return {
+    project_id: query.get("projectId") || "",
+    document_version_id: query.get("documentVersionId") || "",
+    source_job_id: query.get("parseJob") || "",
+  };
+})();
+
+function withWorkspaceSource(payload) {
+  for (const [key, value] of Object.entries(workspaceSource)) {
+    if (!value) continue;
+    if (payload instanceof FormData) payload.set(key, value);
+    else payload[key] = value;
+  }
+  return payload;
+}
+
 const form = document.querySelector("#uploadForm");
 const fileInput = document.querySelector("#documentFile");
 const chooseFileBtn = document.querySelector("#chooseFileBtn");
@@ -446,13 +464,13 @@ reanalyzeEditedBtn?.addEventListener("click", async () => {
     await ensureBackendReady(apiBase);
 
     statusText.textContent = "正在使用修改后的解析内容重新分析...";
-    const payload = {
+    const payload = withWorkspaceSource({
       file_content: fileContent,
       llm_vendor: document.querySelector("#llmVendor").value,
       llm_model: llmModel.value,
       stream_output: document.querySelector("#streamOutput").value === "true",
       enable_deep_thinking: isDeepThinkingEnabled()
-    };
+    });
 
     if (payload.stream_output) {
       await runStreamingEditedAnalyze(apiBase, payload);
@@ -630,6 +648,7 @@ form.addEventListener("submit", async (event) => {
   if (pageRanges) {
     formData.append("page_ranges", pageRanges);
   }
+  withWorkspaceSource(formData);
 
   setLoading(true);
   startParseTimer();

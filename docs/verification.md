@@ -1,5 +1,14 @@
 # 0.3.0 验证记录
 
+## 2026-12-14 20:12：统一分析／后台任务、检索与工作台重构
+
+- 全量 `python -m pytest -q`：**104 passed、4 skipped**；跳过项仍为真实 PostgreSQL 集成测试。新增回归覆盖工作台项目身份与重复分析、统一同步／流式分析编排、结构化单模块降级、图片任务取消、精抽数据库生命周期、导出双重闸门、旧解析幂等摘要兼容、批量检索与索引内容摘要、模型正文日志开关，以及短 DOCX 连续章节保留。
+- `ruff check backend tests scripts`、全部 Web／Electron JavaScript `node --check`、`docker compose config --quiet` 均通过。
+- 浏览器使用隔离 SQLite 数据目录、独立 API／Worker 和合成 DOCX 实际操作：创建项目、上传、`docx2python` 解析、SSE 事件、查看 5 个规范化章节、规则抽取 6 条要求、逐条确认、证据跳回原文、通过要求闸门、生成 20 章节／100% 评分覆盖目录、运行并批准本地审查、通过后续闸门、提交 202 导出任务并看到成功事件和导出记录。470×678 视口无页面横向溢出，要求证据／编辑区默认收起，浏览器无 JavaScript 运行错误；测试未通过闸门时出现的 400 是预期业务响应。
+- 浏览器验收曾复现短 DOCX 只保留前言的问题，定位为连续有正文章节被误判为目录空壳；修复后 `tests/test_section_split.py` **15 passed**，同一文件重新解析恢复资格、商务、技术和评分四章正文，规则抽取由 0 条恢复为 6 条。
+- 隔离预览进程、端口、合成文档与数据目录在验收后已清理，未使用或删除既有业务项目数据。
+- **未覆盖**：真实 MinerU／LLM／OCR 调用、PostgreSQL 下本轮新增用例、真实 LibreOffice PDF 转换、Docker 镜像重建与容器级 Worker 强杀恢复、生产容量／RTO 和业务签字。本轮浏览器验证不是这些外部能力的上线许可。
+
 ## 2026-12-09 17:20：队列改造——移除 Redis／Celery，改数据库轮询 Worker
 
 - `python -m pytest -q`（`BID_AUTH_ENABLED=false`、不指向 PostgreSQL）：**92 passed、4 skipped**；新增 `tests/test_worker_lifecycle.py` 7 项覆盖认领、续租、硬超时、取消、子进程异常退出、失去租约与停机释放。

@@ -30,8 +30,18 @@ def public_job(row) -> dict:
     return result
 
 
-def create_job(version_id: str, options: dict, idempotency_key: str, user) -> tuple[dict, bool]:
-    canonical = json.dumps({'version_id': version_id, 'options': options}, sort_keys=True, separators=(',', ':'))
+def create_job(
+    version_id: str,
+    options: dict,
+    idempotency_key: str,
+    user,
+    *,
+    kind: str = 'parse',
+) -> tuple[dict, bool]:
+    request_content = {'version_id': version_id, 'options': options}
+    if kind != 'parse':
+        request_content['kind'] = kind
+    canonical = json.dumps(request_content, sort_keys=True, separators=(',', ':'))
     digest = hashlib.sha256(canonical.encode()).hexdigest()
     with transaction(immediate=True) as conn:
         version = conn.execute('''SELECT d.project_id FROM document_versions v JOIN documents d ON d.id=v.document_id
@@ -44,12 +54,12 @@ def create_job(version_id: str, options: dict, idempotency_key: str, user) -> tu
                                 (project_id, idempotency_key)).fetchone()
         if existing:
             if existing['request_hash'] != digest:
-                raise ConflictError('幂等键已用于不同的解析参数或文档版本')
+                raise ConflictError('幂等键已用于不同的任务参数或文档版本')
             return public_job(existing), False
         job_id, timestamp = new_id('job'), now()
-        conn.execute('''INSERT INTO jobs(id,project_id,document_version_id,status,options_json,idempotency_key,
-            request_hash,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)''',
-            (job_id, project_id, version_id, 'queued', json.dumps(options), idempotency_key, digest, user.id, timestamp, timestamp))
+        conn.execute('''INSERT INTO jobs(id,project_id,document_version_id,kind,status,options_json,idempotency_key,
+            request_hash,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
+            (job_id, project_id, version_id, kind, 'queued', json.dumps(options), idempotency_key, digest, user.id, timestamp, timestamp))
         _event(conn, job_id, 'queued', status='queued', progress=0)
         # A database rollback also removes the message. Publish only after this transaction commits.
         _enqueue(conn, job_id)
@@ -72,6 +82,20 @@ def list_jobs(project_id: str, user, limit: int = 100) -> list[dict]:
                                                        (project_id, limit))]
 
 
+def latest_version_job(version_id: str, user, *, kind: str) -> dict | None:
+    with transaction() as conn:
+        row = conn.execute(
+            '''SELECT j.* FROM jobs j JOIN document_versions v ON v.id=j.document_version_id
+               JOIN documents d ON d.id=v.document_id
+               WHERE j.document_version_id=? AND j.kind=? ORDER BY j.created_at DESC,j.id DESC LIMIT 1''',
+            (version_id, kind),
+        ).fetchone()
+        if not row:
+            return None
+        check_access(conn, row['project_id'], user)
+        return public_job(row)
+
+
 def events(job_id: str, user, after: int, limit: int = 200) -> list[dict]:
     get_job(job_id, user)
     with transaction() as conn:
@@ -84,6 +108,14 @@ def get_result(job_id: str, user) -> dict:
     job = get_job(job_id, user)
     if job['status'] != 'succeeded':
         raise ConflictError('任务尚未成功完成')
+    if job.get('kind') != 'parse':
+        with transaction() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM job_events WHERE job_id=? AND event_type='succeeded' ORDER BY sequence DESC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+        payload = json.loads(row['payload_json']) if row else {}
+        return payload.get('result') or {'job_id': job_id, 'status': 'succeeded'}
     with transaction() as conn:
         row = conn.execute('SELECT id,result_json,created_at FROM parsed_documents WHERE job_id=?', (job_id,)).fetchone()
         if not row:
@@ -191,13 +223,17 @@ def complete(job_id: str, token: str, result: dict) -> bool:
     with transaction(immediate=True) as conn:
         if _cancel_if_requested(conn, job_id, token):
             return False
-        row = conn.execute('SELECT document_version_id FROM jobs WHERE id=?', (job_id,)).fetchone()
-        conn.execute('INSERT INTO parsed_documents VALUES(?,?,?,?,?,?)',
-                     (new_id('parsed'), job_id, row['document_version_id'], result['parser_version'],
-                      json.dumps(result, ensure_ascii=False), now()))
+        row = conn.execute('SELECT document_version_id,kind FROM jobs WHERE id=?', (job_id,)).fetchone()
+        if row['kind'] == 'parse':
+            conn.execute('INSERT INTO parsed_documents VALUES(?,?,?,?,?,?)',
+                         (new_id('parsed'), job_id, row['document_version_id'], result['parser_version'],
+                          json.dumps(result, ensure_ascii=False), now()))
         conn.execute('''UPDATE jobs SET status='succeeded',stage='succeeded',progress=100,lease_token=NULL,
             lease_expires_at=NULL,error_code=NULL,error_message=NULL,retryable=0,updated_at=? WHERE id=?''', (now(), job_id))
-        _event(conn, job_id, 'succeeded', status='succeeded', progress=100)
+        payload = {'status': 'succeeded', 'progress': 100}
+        if row['kind'] != 'parse':
+            payload['result'] = result
+        _event(conn, job_id, 'succeeded', **payload)
         return True
 
 

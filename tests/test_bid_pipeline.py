@@ -78,6 +78,18 @@ def _seed_project_with_version(client):
     return project['id'], version['id']
 
 
+def _execute_export(response):
+    assert response.status_code == 202, response.text
+    from bid_agent.repositories import jobs
+    from bid_agent.services.export_jobs import execute_job
+
+    job = response.json()['job']
+    claimed = jobs.claim_job(job['id'])
+    assert claimed is not None
+    assert execute_job(job['id'], claimed['lease_token'])
+    return jobs.get_result(job['id'], Principal('local', '__local__', True))
+
+
 def test_export_requires_approval_for_the_bid_version(client):
     project_id, version_id = _seed_project_with_version(client)
     client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
@@ -317,8 +329,8 @@ def test_full_pipeline_outline_review_export(client):
         f'/v1/projects/{project_id}/export-jobs',
         json={'bid_version_id': bid_id, 'bidder_name': '测试公司'},
     )
-    assert exported.status_code == 201, exported.text
-    artifact = exported.json()['artifact']
+    assert exported.status_code == 202, exported.text
+    artifact = _execute_export(exported)['artifact']
     path = object_store.path(artifact['object_key'])
     assert path.exists()
     assert path.read_bytes()[:2] == b'PK'
@@ -510,8 +522,9 @@ def test_section_edit_revokes_approval_and_blocks_export(client):
         f'/v1/projects/{project_id}/export-jobs',
         json={'bid_version_id': bid_id},
     )
-    assert exported.status_code == 201, exported.text
-    path = object_store.path(exported.json()['artifact']['object_key'])
+    assert exported.status_code == 202, exported.text
+    artifact = _execute_export(exported)['artifact']
+    path = object_store.path(artifact['object_key'])
     exported_doc = Document(str(path))
     text = '\n'.join(paragraph.text for paragraph in exported_doc.paragraphs)
     assert '批准绑定-改后' in text

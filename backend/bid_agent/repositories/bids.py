@@ -75,9 +75,12 @@ def list_bid_versions(project_id: str, user: Principal) -> list[dict]:
     with transaction() as conn:
         check_access(conn, project_id, user)
         rows = conn.execute(
-            '''SELECT id,project_id,document_version_id,title,created_by,created_at,
-                      score_coverage_json
-               FROM bid_versions WHERE project_id=? ORDER BY created_at DESC''',
+            '''SELECT bv.id,bv.project_id,bv.document_version_id,bv.title,bv.created_by,bv.created_at,
+                      bv.score_coverage_json,COUNT(bs.id) AS total,
+                      SUM(CASE WHEN TRIM(COALESCE(bs.body_markdown,''))!='' THEN 1 ELSE 0 END) AS filled
+               FROM bid_versions bv
+               LEFT JOIN bid_sections bs ON bs.bid_version_id=bv.id
+               WHERE bv.project_id=? GROUP BY bv.id ORDER BY bv.created_at DESC''',
             (project_id,),
         ).fetchall()
         result = []
@@ -89,14 +92,8 @@ def list_bid_versions(project_id: str, user: Principal) -> list[dict]:
                 'covered': coverage.get('covered'),
                 'total': coverage.get('total'),
             }
-            stats = conn.execute(
-                '''SELECT COUNT(*) AS total,
-                          SUM(CASE WHEN TRIM(COALESCE(body_markdown,''))!='' THEN 1 ELSE 0 END) AS filled
-                   FROM bid_sections WHERE bid_version_id=?''',
-                (item['id'],),
-            ).fetchone()
-            total = int(stats['total'] or 0)
-            filled = int(stats['filled'] or 0)
+            total = int(item.pop('total') or 0)
+            filled = int(item.pop('filled') or 0)
             item['content_stats'] = {
                 'total': total,
                 'filled': filled,
@@ -104,6 +101,27 @@ def list_bid_versions(project_id: str, user: Principal) -> list[dict]:
             }
             result.append(item)
         return result
+
+
+def list_recent_sections(project_id: str, user: Principal, *, version_limit: int = 5) -> list[dict]:
+    """Load sections for recent bid versions with two queries instead of per-version reads."""
+    with transaction() as conn:
+        check_access(conn, project_id, user)
+        versions = conn.execute(
+            'SELECT id FROM bid_versions WHERE project_id=? ORDER BY created_at DESC LIMIT ?',
+            (project_id, version_limit),
+        ).fetchall()
+        if not versions:
+            return []
+        ids = [row['id'] for row in versions]
+        marks = ','.join('?' for _ in ids)
+        rows = conn.execute(
+            f'''SELECT id,bid_version_id,section_key,title,level,sort_order,body_markdown,
+                       updated_at,updated_by FROM bid_sections
+                WHERE bid_version_id IN ({marks}) ORDER BY bid_version_id,sort_order,title''',
+            ids,
+        ).fetchall()
+        return [dict(row) for row in rows]
 
 
 def get_bid_version(bid_version_id: str, user: Principal) -> dict:

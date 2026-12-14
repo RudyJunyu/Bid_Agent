@@ -38,20 +38,15 @@ def extract_requirements(
     project_id = version['project_id']
     payload = body or ExtractBody()
     job_id = payload.job_id or _latest_succeeded_job(project_id, version_id, user)
-    parsed = jobs.get_result(job_id, user)
-    if payload.background and payload.use_llm:
+    parsed = None if payload.use_llm else jobs.get_result(job_id, user)
+    if payload.use_llm:
         from bid_agent.services import refine_jobs
-        refine_jobs.start(
-            version_id, project_id, job_id, parsed, user,
+        record = refine_jobs.start(
+            version_id, project_id, job_id, {}, user,
             llm_vendor=payload.llm_vendor, llm_model=payload.llm_model,
         )
         response.status_code = 202
-        return {
-            'status': 'running',
-            'document_version_id': version_id,
-            'job_id': job_id,
-            'use_llm': True,
-        }
+        return {**record, 'use_llm': True}
     try:
         items, extractor_version = extract_and_store(
             project_id,
@@ -86,7 +81,7 @@ def extract_requirements(
 def extract_status(version_id: str, user: Principal = Depends(current_user)):
     get_version(version_id, user)
     from bid_agent.services import refine_jobs
-    record = refine_jobs.read(version_id)
+    record = refine_jobs.read(version_id, user)
     if not record:
         raise HTTPException(404, '没有进行中的精抽任务')
     return record
@@ -128,6 +123,6 @@ def review_requirement(item_id: str, body: RequirementReviewBody, user: Principa
 
 def _latest_succeeded_job(project_id: str, version_id: str, user) -> str:
     for job in jobs.list_jobs(project_id, user, limit=200):
-        if job['document_version_id'] == version_id and job['status'] == 'succeeded':
+        if job['document_version_id'] == version_id and job.get('kind') == 'parse' and job['status'] == 'succeeded':
             return job['id']
     raise NotFoundError('该版本尚没有成功的解析任务，请先完成解析')

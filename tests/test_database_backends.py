@@ -1,6 +1,8 @@
 """Run the same transaction, queue and access contracts on SQLite and PostgreSQL."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import io
+import json
 import sqlite3
 from uuid import uuid4
 
@@ -76,6 +78,23 @@ def test_queue_idempotency_atomic_outbox_and_concurrent_claim(client, monkeypatc
         assert conn.execute('SELECT COUNT(*) FROM job_events WHERE job_id=?', (job_id,)).fetchone()[0] == 4
 
 
+def test_parse_idempotency_accepts_pre_kind_request_hash(client):
+    _project, version = _version()
+    key = uuid4().hex
+    job, created = jobs.create_job(version['id'], {}, key, USER)
+    assert created
+    legacy_digest = hashlib.sha256(json.dumps(
+        {'version_id': version['id'], 'options': {}}, sort_keys=True, separators=(',', ':'),
+    ).encode()).hexdigest()
+    with transaction(immediate=True) as conn:
+        conn.execute('UPDATE jobs SET request_hash=? WHERE id=?', (legacy_digest, job['id']))
+    reused, created_again = jobs.create_job(version['id'], {}, key, USER)
+    assert not created_again
+    assert reused['id'] == job['id']
+    with transaction() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM outbox_events WHERE job_id=?', (job['id'],)).fetchone()[0] == 1
+
+
 def test_parse_result_and_access_boundaries(client):
     from bid_agent.services.parse_jobs import execute_parse_job
     project, version = _version()
@@ -131,3 +150,74 @@ def test_search_keeps_case_insensitive_contract(client):
         assert entry['id'] in {row['id'] for row in knowledge.list_knowledge_entries(query=query)}
         assert project['id'] in {row['id'] for row in projects.list_projects(query=query)}
         assert asset['id'] in {row['id'] for row in assets.list_assets(USER, query=query)}
+
+
+def test_workspace_analysis_reuses_identity_and_replaces_legacy_read_model(client):
+    from bid_agent.infrastructure.database import save_analysis_result
+
+    project, version = _version()
+    job, _ = jobs.create_job(version['id'], {}, uuid4().hex, USER)
+    sections = [{'title': '商务要求', 'content': '合同签订后 30 日内完成交付。', 'level': 1}]
+    analysis = {
+        'project_overview': '项目名称：身份回归项目',
+        'business_content': (
+            '| 项目 | 要求 |\n| --- | --- |\n'
+            '| 交付时间 | 合同签订后 30 日内完成交付。 |'
+        ),
+    }
+    kwargs = {
+        'file_name': 'identity.docx',
+        'project_id': project['id'],
+        'document_version_id': version['id'],
+        'source_job_id': job['id'],
+    }
+    first = save_analysis_result(sections, analysis, **kwargs)
+    second = save_analysis_result(sections, analysis, **kwargs)
+    assert first['project_id'] == project['id'] == second['project_id']
+    assert first['document_id'] == version['id'] == second['document_id']
+    with transaction() as conn:
+        assert conn.execute(
+            'SELECT COUNT(*) FROM projects WHERE id=?', (project['id'],),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            'SELECT COUNT(*) FROM business_requirements WHERE project_id=?', (project['id'],),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            'SELECT COUNT(*) FROM source_documents WHERE id=?', (version['id'],),
+        ).fetchone()[0] == 1
+
+    other_project, other_version = _version()
+    with pytest.raises(ValueError, match='不匹配'):
+        save_analysis_result(
+            sections,
+            analysis,
+            project_id=other_project['id'],
+            document_version_id=other_version['id'],
+            source_job_id=job['id'],
+        )
+
+
+def test_requirement_refine_uses_database_job_lifecycle(client, monkeypatch):
+    from bid_agent.services import refine_jobs
+    from bid_agent.services.parse_jobs import execute_parse_job
+
+    project, version = _version()
+    parse_job, _ = jobs.create_job(version['id'], {'parse_method': 'docx2python'}, uuid4().hex, USER)
+    assert execute_parse_job(parse_job['id'])
+    first = refine_jobs.start(
+        version['id'], project['id'], parse_job['id'], {}, USER,
+        llm_vendor=None, llm_model=None,
+    )
+    second = refine_jobs.start(
+        version['id'], project['id'], parse_job['id'], {}, USER,
+        llm_vendor=None, llm_model=None,
+    )
+    assert first['job_id'] == second['job_id']
+    assert first['status'] == 'queued'
+    claimed = jobs.claim_job(first['job_id'])
+    monkeypatch.setattr(refine_jobs, 'extract_and_store', lambda *_args, **_kwargs: ([], 'hybrid-test'))
+    assert refine_jobs.execute_job(first['job_id'], claimed['lease_token'])
+    completed = refine_jobs.read(version['id'], USER)
+    assert completed['status'] == 'succeeded'
+    assert completed['extractor_version'] == 'hybrid-test'
+    assert jobs.get_result(first['job_id'], USER)['item_count'] == 0

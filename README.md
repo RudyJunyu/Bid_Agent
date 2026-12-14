@@ -22,7 +22,7 @@ Bid_Agent/
 │   └── desktop/                # 可选 Electron 外壳
 ├── backend/bid_agent/
 │   ├── main.py                 # FastAPI 入口与数据库初始化
-│   ├── worker.py               # 数据库轮询 Worker 与解析进程守护
+│   ├── worker.py               # 数据库轮询 Worker 与后台任务进程守护
 │   ├── api/routes/             # auth／workspace／requirements／stages／bids／reviews…
 │   ├── repositories/           # 项目、知识、权限、版本、任务、闸门、标书与合规
 │   ├── schemas/                # 输入模型与 ParsedDocument
@@ -76,11 +76,11 @@ Bid_Agent/
 | 证据检索       | 关键词检索，可选 Chroma 向量检索与重排         | 原检索工具；向量能力需额外配置 |
 | 要求清单（B07） | 六类要求、证据定位、人工确认；可选 LLM 精抽     | 文档工作台                     |
 | 阶段闸门／目录 | 要求→目录→审查→导出；评分对齐目录与覆盖率       | 文档工作台                     |
-| 合规审查／DOCX | 规则优先检查包；同步导出 Word（需过闸门）       | 文档工作台                     |
+| 合规审查／DOCX | 规则优先检查包；通过闸门后提交后台 Word 导出任务 | 文档工作台                     |
 | 目录与章节草稿 | 生成目录及章节初稿，辅助后续编辑               | 原标书工具                     |
 | 内容辅助审查   | 规则检查、原文对照和模型辅助分析               | 原审查工具                     |
 
-管理员可以从工作台的成功解析结果进入原工具核对正文。后续分析仍沿用原有入库流程，尚未与新文档版本形成字段级证据关联；生成内容需要人工核对。
+管理员可以从工作台的成功解析结果进入原工具核对正文。交接会保留工作台项目、文档版本和解析任务身份；旧业务表作为最新分析的兼容展示模型，不替代工作台的版本化要求与证据数据。生成内容仍需要人工核对。
 
 ### PostgreSQL 部署与迁库
 
@@ -387,7 +387,7 @@ python -m pytest -q
 ruff check backend tests scripts
 ```
 
-推荐先使用 Compose 调试完整链路。宿主机分别运行 API 和 Worker 时，须配置一致的数据库与原件目录，并先完成 API 初始化；仅启动 uvicorn 不会执行后台解析任务。具体启动方式见[本地调试说明](docs/deployment/docker.md#9-本地调试后台任务)。
+推荐先使用 Compose 调试完整链路。宿主机分别运行 API 和 Worker 时，须配置一致的数据库与原件目录，并先完成 API 初始化；仅启动 uvicorn 不会执行解析、精抽或导出等后台任务。具体启动方式见[本地调试说明](docs/deployment/docker.md#9-本地调试后台任务)。
 
 需要桌面窗口时，在服务已启动的前提下执行：
 
@@ -411,7 +411,7 @@ Electron 默认连接 `http://127.0.0.1:8080`，使用其他端口时通过 `BID
 | 闭环骨架  | 闸门、目录、章节、矩阵、资产、检索、审查、DOCX   | 骨架已落地 |
 | B14–B16   | 正式排版与 PDF、生产恢复和容量验收                | 未签字 |
 
-当前验证记录中，SQLite 全量 pytest 为 92 passed、4 skipped（2026-12-09 队列改造后）；PostgreSQL 全量最近一次为 69 passed，仍是改造前的口径。另有浏览器操作、容器重建和历史 Redis／Celery 队列记录；数据库轮询 Worker 尚未做容器级端到端验收。范围和尚未覆盖项见[验证记录](docs/verification.md)。
+当前验证记录中，SQLite 全量 pytest 为 **104 passed、4 skipped**（2026-12-14 重构后）；跳过项为 PostgreSQL 集成测试，PostgreSQL 全量最近一次仍为改造前的 69 passed。已完成隔离浏览器上传解析、要求审核、目录、审查审批和异步导出任务验收；真实 MinerU／LLM、真实 PDF 转换、Docker 重建与容器级 Worker 强杀恢复仍待验证。范围见[验证记录](docs/verification.md)。
 
 当前解析结构以章节为主要粒度；未提供真实页码或坐标的解析器会保留空值并提示。扫描件、复杂表格和真实 LLM／MinerU 的质量仍需业务样本评测；full 镜像的完整推理能力尚未实测验收。
 

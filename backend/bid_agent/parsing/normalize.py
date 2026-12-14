@@ -367,13 +367,19 @@ def _drop_duplicate_chapters(sections: list[BidDocumentSection]) -> list[BidDocu
         replace = False
         if children > cur_children:
             replace = True
-        elif children == cur_children == 0:
-            # Bare shells: keep the later one (end-matter over mid-doc TOC reprint).
-            replace = index > cur_index
-        elif children == cur_children and weight > cur_weight:
-            replace = True
-        elif children == cur_children and weight == cur_weight and index < cur_index:
-            replace = True
+        elif children == cur_children:
+            current_bare = _is_toc_reprint_chapter(sections, cur_index)
+            candidate_bare = _is_toc_reprint_chapter(sections, index)
+            if current_bare != candidate_bare:
+                # A later TOC shell must never replace an earlier chapter with prose.
+                replace = current_bare
+            elif current_bare:
+                # Bare shells: keep the later one (end-matter over mid-doc TOC reprint).
+                replace = index > cur_index
+            elif weight > cur_weight:
+                replace = True
+            elif weight == cur_weight and index < cur_index:
+                replace = True
         if replace:
             best[key] = (index, children, weight)
 
@@ -389,8 +395,14 @@ def _drop_duplicate_chapters(sections: list[BidDocumentSection]) -> list[BidDocu
 
 
 def _is_toc_reprint_chapter(sections: list[BidDocumentSection], index: int) -> bool:
-    """True for bare 第X章 shells with no subsections (typical mid-doc TOC reprint)."""
-    return _chapter_child_count(sections, index) == 0
+    """True only for chapter shells without subsections or meaningful prose."""
+    if _chapter_child_count(sections, index) != 0:
+        return False
+    content = PAGE_COMMENT_RE.sub("", sections[index].content or "")
+    # Page numbers and dotted leaders are TOC residue, not body prose. Any other
+    # text is real content and must survive even when several short chapters align.
+    meaningful = re.sub(r"[\s\d.．…·_—–-]+", "", content)
+    return not meaningful
 
 
 def _drop_empty_chapter_runs(sections: list[BidDocumentSection]) -> list[BidDocumentSection]:
@@ -532,7 +544,7 @@ def _drop_misplaced_early_chapters(sections: list[BidDocumentSection]) -> list[B
             index < first_body_index
             and section.level == 1
             and CHAPTER_TITLE_RE.match(title)
-            and len((section.content or "").strip()) < 40
+            and _is_toc_reprint_chapter(sections, index)
         ):
             # Skip empty TOC remnant chapters ahead of real body.
             continue

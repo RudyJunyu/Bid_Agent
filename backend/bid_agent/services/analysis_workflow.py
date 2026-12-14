@@ -5,14 +5,11 @@ import traceback
 from typing import List, Optional
 from fastapi import HTTPException
 from bid_agent.analysis.prompts import build_business_content_messages_from_sections, build_business_scoring_messages_from_sections, build_global_context_messages_from_sections, build_project_overview_text_from_global_context, build_project_overview_messages_from_sections, build_qualification_compliance_messages_from_sections, build_technical_scoring_messages_from_sections
-from bid_agent.analysis.service import BidAnalysisResult
 from bid_agent.parsing.document_parser import BidDocumentSection
-from bid_agent.analysis.qualification_prefilter import merge_qualification_prefilter_sections, prefilter_qualification_sections, prefilter_qualification_sections_sync, qualification_prefilter_enabled
+from bid_agent.analysis.qualification_prefilter import merge_qualification_prefilter_sections, prefilter_qualification_sections, qualification_prefilter_enabled
 from bid_agent.rag.section_retriever import retrieve_sections_for_analysis
 from bid_agent.analysis.rule_extractor import build_rule_global_context, needs_llm_global_completion, rule_project_overview_markdown
 from bid_agent.analysis.structured_extraction import build_structured_messages, parse_structured_json, schema_for_field, structured_output_enabled, structured_to_markdown
-from bid_agent.infrastructure.database import save_analysis_result
-from bid_agent.analysis.cleaner import clean_repeated_extraction_text
 from bid_agent.infrastructure.llm_client import LLM_Invoke
 from bid_agent.core.model_config import resolve_llm_selection, resolve_llm_base_url
 
@@ -308,24 +305,6 @@ def _build_structured_analysis_jobs(
     ]
 
 
-def _run_structured_job_sync(
-    llm: LLM_Invoke,
-    field: str,
-    messages: list,
-    schema: dict,
-) -> tuple[str, dict]:
-    try:
-        raw = llm.think_json(messages, schema=schema)
-    except Exception:
-        strict_messages = _messages_with_json_only_instruction(messages)
-        raw = llm.think(strict_messages, stream=False)
-    data = parse_structured_json(raw)
-    markdown = structured_to_markdown(field, data)
-    if not markdown:
-        raise ValueError(f"{field} structured JSON parse failed")
-    return markdown, data
-
-
 async def _run_structured_job_async(
     llm: LLM_Invoke,
     field: str,
@@ -405,39 +384,6 @@ def _messages_with_json_only_instruction(messages: list) -> list:
     return output
 
 
-def _build_global_context_sync(
-    llm: LLM_Invoke,
-    sections: List[BidDocumentSection],
-    stream_output: bool,
-) -> tuple[str, str]:
-    """Run the first-pass project profile + section tree extraction."""
-    rule_context = build_rule_global_context(sections)
-    try:
-        payload = json.loads(rule_context)
-        if not needs_llm_global_completion(
-            payload.get("project_profile") or {},
-            payload.get("section_tree") or [],
-        ):
-            return rule_context, rule_project_overview_markdown(rule_context)
-    except Exception:
-        pass
-    try:
-        global_context = llm.think(
-            build_global_context_messages_from_sections(
-                retrieve_sections_for_analysis(sections)["project_overview"]
-            ),
-            stream=False,
-        ) or ""
-        project_overview = build_project_overview_text_from_global_context(global_context)
-        return global_context, project_overview
-    except Exception:
-        messages = build_project_overview_messages_from_sections(
-            retrieve_sections_for_analysis(sections)["project_overview"]
-        )
-        project_overview = llm.think(messages, stream=stream_output) or ""
-        return "", project_overview
-
-
 async def _build_global_context_async(
     llm: LLM_Invoke,
     sections: List[BidDocumentSection],
@@ -463,11 +409,7 @@ async def _build_global_context_async(
         project_overview = build_project_overview_text_from_global_context(global_context)
         return global_context, project_overview
     except Exception:
-        messages = build_project_overview_messages_from_sections(
-            retrieve_sections_for_analysis(sections)["project_overview"]
-        )
-        project_overview = await llm.athink(messages, stream=False) or ""
-        return "", project_overview
+        return rule_context, rule_project_overview_markdown(rule_context)
 
 
 def _build_lightweight_prefilter_llm(llm_vendor: str) -> LLM_Invoke:
@@ -476,20 +418,6 @@ def _build_lightweight_prefilter_llm(llm_vendor: str) -> LLM_Invoke:
     timeout = int(os.getenv("BID_QUAL_PREFILTER_TIMEOUT", os.getenv("LLM_TIMEOUT", "120")))
     return LLM_Invoke(model=model, base_url=base_url, timeout=timeout)
 
-
-def _run_qualification_prefilter_sync(
-    sections: List[BidDocumentSection],
-    llm_vendor: str,
-) -> list[BidDocumentSection]:
-    if not qualification_prefilter_enabled():
-        return []
-    try:
-        return prefilter_qualification_sections_sync(
-            sections,
-            _build_lightweight_prefilter_llm(llm_vendor),
-        )
-    except Exception:
-        return []
 
 
 async def _run_qualification_prefilter_async(
@@ -572,107 +500,4 @@ def _sections_to_markdown_for_review(sections: List[BidDocumentSection]) -> str:
         for section in sections
         if section.markdown or section.content
     )
-
-
-def _analyze_sections(
-    sections: List[BidDocumentSection],
-    llm_vendor: str,
-    llm_model: Optional[str],
-    stream_output: bool,
-    enable_deep_thinking: bool = False,
-) -> BidAnalysisResult:
-    llm = _build_llm(
-        llm_vendor=llm_vendor,
-        llm_model=llm_model,
-        enable_deep_thinking=enable_deep_thinking,
-    )
-    global_context, project_overview = _build_global_context_sync(
-        llm=llm,
-        sections=sections,
-        stream_output=stream_output,
-    )
-    qualification_prefilter_hits = _run_qualification_prefilter_sync(
-        sections=sections,
-        llm_vendor=llm_vendor,
-    )
-    structured_outputs: dict[str, dict] = {}
-    if structured_output_enabled():
-        try:
-            structured_jobs = _build_structured_analysis_jobs(
-                sections,
-                global_context=global_context,
-                qualification_prefilter_sections=qualification_prefilter_hits,
-            )
-            structured_results = {}
-            for field, _, messages, schema in structured_jobs:
-                markdown, data = _run_structured_job_sync(llm, field, messages, schema)
-                structured_results[field] = markdown
-                structured_outputs[field] = data
-            business_content = structured_results["business_content"]
-            technical_scoring_requirements = structured_results["technical_scoring_requirements"]
-            qualification_compliance_requirements = structured_results[
-                "qualification_compliance_requirements"
-            ]
-            price_scoring_requirements = structured_results["price_scoring_requirements"]
-        except Exception:
-            structured_outputs = {}
-            jobs = _build_analysis_jobs(
-                sections,
-                global_context=global_context,
-                qualification_prefilter_sections=qualification_prefilter_hits,
-            )
-            messages_batch = [messages for _, _, messages in jobs]
-            (
-                business_content,
-                technical_scoring_requirements,
-                qualification_compliance_requirements,
-                price_scoring_requirements,
-            ) = llm.think_many_sync(messages_batch, stream=stream_output)
-    else:
-        jobs = _build_analysis_jobs(
-            sections,
-            global_context=global_context,
-            qualification_prefilter_sections=qualification_prefilter_hits,
-        )
-        messages_batch = [messages for _, _, messages in jobs]
-        try:
-            (
-                business_content,
-                technical_scoring_requirements,
-                qualification_compliance_requirements,
-                price_scoring_requirements,
-            ) = llm.think_many_sync(messages_batch, stream=stream_output)
-        except Exception:
-            business_content = llm.think(messages_batch[0], stream=stream_output)
-            technical_scoring_requirements = llm.think(messages_batch[1], stream=stream_output)
-            qualification_compliance_requirements = llm.think(
-                messages_batch[2],
-                stream=stream_output,
-            )
-            price_scoring_requirements = llm.think(messages_batch[3], stream=stream_output)
-
-    result = BidAnalysisResult(
-        sections=sections,
-        project_overview=clean_repeated_extraction_text(project_overview),
-        business_content=clean_repeated_extraction_text(business_content),
-        technical_scoring_requirements=clean_repeated_extraction_text(technical_scoring_requirements),
-        qualification_compliance_requirements=clean_repeated_extraction_text(qualification_compliance_requirements),
-        price_scoring_requirements=clean_repeated_extraction_text(price_scoring_requirements),
-        global_context_markdown=global_context,
-        qualification_prefilter_count=len(qualification_prefilter_hits),
-        structured_extraction=structured_outputs,
-        content_review_markdown="内容审查尚未执行，请在前端点击“执行审查”。",
-        content_review_report={},
-    )
-    try:
-        save_analysis_result(
-            sections=[section.model_dump() for section in sections],
-            analysis=result.model_dump(),
-            file_name="analyzed_content.md",
-            document_type="招标文件",
-            parse_method="structured_analysis",
-        )
-    except Exception:
-        pass
-    return result
 

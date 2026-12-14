@@ -30,7 +30,19 @@
       <div id="projectContent" hidden>
         <div class="project-heading"><div><p class="eyebrow">DOCUMENT WORKSPACE</p><h1 id="activeTitle"></h1><p id="accessHint" class="muted"></p></div><button id="refresh">刷新</button></div>
         <details id="membersPanel" class="card compact"><summary>项目成员</summary><form id="memberForm" class="inline-form"><input id="memberName" placeholder="已有用户名" required maxlength="64" aria-label="成员用户名" /><select id="memberRole" aria-label="成员权限"><option value="viewer">只读查看</option><option value="editor">编辑与解析</option></select><button type="submit">添加／更新成员</button></form></details>
-        <section class="card upload-card">
+        <nav id="workflowNav" class="workflow-nav" aria-label="投标阶段">
+          <button type="button" data-view="source" class="active">原件与任务</button>
+          <button type="button" data-view="result">解析结果</button>
+          <button type="button" data-view="requirements">要求清单</button>
+          <button type="button" data-view="outline">闸门与目录</button>
+          <button type="button" data-view="sections">正文与矩阵</button>
+          <button type="button" data-view="review">合规审查</button>
+          <button type="button" data-view="export">导出</button>
+          <button type="button" data-view="assets">企业资产</button>
+          <button type="button" data-view="settings" data-admin-only>运行设置</button>
+        </nav>
+        <p id="viewEmpty" class="empty-list" hidden></p>
+        <section id="sourcePanel" class="card upload-card">
           <div><h2>保存原件</h2><p class="muted">版本不可覆盖，可随时下载并核对原文件。支持 PDF、DOCX、图片与 HTML，单文件最多 50 MiB。</p></div>
           <form id="uploadForm">
             <div class="form-grid"><label>文件<input id="documentFile" type="file" accept=".pdf,.docx,.png,.jpg,.jpeg,.webp,.html" required /></label>
@@ -42,8 +54,8 @@
             </div><div class="form-actions"><span id="uploadHint" class="muted">自动解析可能需要 MinerU 配置；本地 PDF／DOCX 无需模型密钥。</span><button id="uploadButton" class="primary" type="submit">保存原件并解析</button></div>
           </form>
         </section>
-        <section class="card"><div class="section-heading"><h2>文档与历史版本</h2><span id="documentCount" class="badge">0</span></div><div id="documents" class="documents"></div></section>
-        <section class="card"><div class="section-heading"><div><h2>解析任务</h2><p class="muted">任务进度每 3 秒更新；取消正在处理的任务需等待当前解析步骤结束。</p></div><span id="queueState" class="badge"></span></div><div id="jobs" class="jobs"></div></section>
+        <section id="documentsPanel" class="card"><div class="section-heading"><h2>文档与历史版本</h2><span id="documentCount" class="badge">0</span></div><div id="documents" class="documents"></div></section>
+        <section id="jobsPanel" class="card"><div class="section-heading"><div><h2>任务中心</h2><p class="muted">活动任务自动更新；取消正在处理的任务需等待当前步骤结束。</p></div><span id="queueState" class="badge"></span></div><div id="jobs" class="jobs"></div></section>
         <section id="resultPanel" class="card" hidden><div class="section-heading"><div><h2>解析结果</h2><p id="resultInfo" class="muted"></p></div><div class="actions"><button id="exportMarkdown">下载 Markdown</button><button id="reviewResult" class="primary" hidden>进入原工具核对 ↗</button></div></div>
           <div id="resultWarnings" class="warning" hidden></div><div id="sections" class="sections"></div>
           <details class="raw-result"><summary>查看统一结构、质量报告与来源标识</summary><pre id="structuredResult"></pre></details>
@@ -61,7 +73,7 @@
             </div>
           </div>
           <p id="llmHint" class="muted">默认规则抽取。勾选精抽需在 `.env` 配置硅基流动的 `LLM_API_KEY`；模型为硅基流动上的 DeepSeek V4.1 Flash。</p>
-          <div id="requirementFilters" class="requirement-filters" role="tablist" aria-label="要求类别"></div>
+          <div id="requirementFilters" class="requirement-filters" role="group" aria-label="要求类别"></div>
           <div id="requirements" class="requirements"></div>
         </section>
         <section id="assetsPanel" class="card" hidden>

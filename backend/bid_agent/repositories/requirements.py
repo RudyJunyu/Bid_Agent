@@ -149,6 +149,28 @@ def list_for_version(
         return [public_item(row) for row in rows]
 
 
+def list_latest_for_project(project_id: str, user) -> dict[str, list[dict]]:
+    """Return the latest extractor's items for every version without N+1 queries."""
+    with transaction() as conn:
+        check_access(conn, project_id, user)
+        rows = conn.execute(
+            '''SELECT * FROM requirement_items WHERE project_id=?
+               ORDER BY document_version_id,updated_at DESC,created_at DESC''',
+            (project_id,),
+        ).fetchall()
+    latest: dict[str, str] = {}
+    for row in rows:
+        latest.setdefault(row['document_version_id'], row['extractor_version'])
+    grouped: dict[str, list[dict]] = {version_id: [] for version_id in latest}
+    for row in rows:
+        version_id = row['document_version_id']
+        if row['extractor_version'] == latest[version_id]:
+            grouped[version_id].append(public_item(row))
+    for items in grouped.values():
+        items.sort(key=lambda item: (item.get('category') or '', item.get('created_at') or ''))
+    return grouped
+
+
 def update_review(item_id: str, review_status: str, normalized_value: str | None, user) -> dict:
     with transaction(immediate=True) as conn:
         row = conn.execute('SELECT * FROM requirement_items WHERE id=?', (item_id,)).fetchone()

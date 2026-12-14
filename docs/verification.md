@@ -1,5 +1,12 @@
 # 0.3.0 验证记录
 
+## 2026-12-14 23:39：CI web 容器健康检查修复
+
+- 运行 `49321545141`：`postgres` **success**，确认 `ON CONFLICT (id) DO NOTHING` 修复了 PostgreSQL 语法失败；`test` 的 pytest、Ruff、JS 语法、Compose config 均通过，仅 `docker compose up --wait` 失败。
+- 失败日志显示 api 与 worker 已 healthy，`container bid-agent-web-1 is unhealthy`。根因是 CI 用的 `nginx:1.31.3`（Debian 变体）缺少 `wget`，而 `compose.yaml` 默认摘要对应 `1.31.3-alpine`。
+- 已把 CI 的 `NGINX_IMAGE` 改为 `docker.io/library/nginx:1.31.3-alpine`，并给前端健康检查加上 `curl` 回退。带该环境变量的 `docker compose config --quiet` 与 `git diff --check` 通过。
+- 未在本机构建容器（虚拟化未开启），容器级复验依赖后续 GitHub Actions。
+
 ## 2026-12-14 23:24：GitHub Actions 数据库语法与镜像来源修复
 
 - 远端运行 `49318468307` 中，PostgreSQL 日志为 **1 failed、107 passed**：`test_workspace_analysis_reuses_identity_and_replaces_legacy_read_model` 在 `source_documents` 插入处报 `INSERT OR IGNORE` 语法错误。已改为双方兼容的 `ON CONFLICT (id) DO NOTHING`。

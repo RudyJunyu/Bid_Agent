@@ -692,10 +692,11 @@ def save_analysis_result(
             ):
                 conn.execute(f"DELETE FROM {table} WHERE project_id=?", (project_id,))
             conn.execute(
-                """INSERT OR IGNORE INTO source_documents
+                """INSERT INTO source_documents
                    (id, project_id, document_type, file_name, file_ext, file_path,
                     parse_method, parse_status, page_count, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (id) DO NOTHING""",
                 (
                     document_id, project_id, document_type, file_name,
                     Path(file_name).suffix.lstrip(".").lower(), file_name,

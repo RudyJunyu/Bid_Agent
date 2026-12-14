@@ -1,5 +1,12 @@
 # 0.3.0 验证记录
 
+## 2026-12-14 23:24：GitHub Actions 数据库语法与镜像来源修复
+
+- 远端运行 `49318468307` 中，PostgreSQL 日志为 **1 failed、107 passed**：`test_workspace_analysis_reuses_identity_and_replaces_legacy_read_model` 在 `source_documents` 插入处报 `INSERT OR IGNORE` 语法错误。已改为双方兼容的 `ON CONFLICT (id) DO NOTHING`。
+- 同一运行的 Docker 步骤已在 pytest、Ruff、JS 语法和 Compose config 通过后，因 `m.daocloud.io` 拉取 Python 基础镜像 TLS 握手超时失败；不是应用健康检查失败。CI 现在显式使用 Docker Hub 官方 Python／Nginx 镜像，部署默认镜像源不变。
+- 修复后本地全量 SQLite 为 **104 passed、4 skipped**；Ruff、Web JavaScript `node --check`、带 CI 镜像环境变量的 `docker compose config --quiet`、`git diff --check` 通过。
+- 本机 Docker Linux 引擎不可用，未在本地重建镜像或运行 PostgreSQL；两项远端检查需由后续推送实际复验。
+
 ## 2026-12-14 20:12：统一分析／后台任务、检索与工作台重构
 
 - 全量 `python -m pytest -q`：**104 passed、4 skipped**；跳过项仍为真实 PostgreSQL 集成测试。新增回归覆盖工作台项目身份与重复分析、统一同步／流式分析编排、结构化单模块降级、图片任务取消、精抽数据库生命周期、导出双重闸门、旧解析幂等摘要兼容、批量检索与索引内容摘要、模型正文日志开关，以及短 DOCX 连续章节保留。

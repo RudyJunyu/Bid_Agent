@@ -1,5 +1,12 @@
 # 0.3.0 验证记录
 
+## 2026-12-14 23:55：本机 Docker + PostgreSQL 全栈实测
+
+- 开启虚拟化后在本机以 `docker compose -p bid-agent-localverify -f compose.yaml -f compose.postgres.yaml` 启动隔离栈（端口 `18089`，独立数据卷），未触碰既有项目与数据卷。
+- 结果：`postgres`、`api`、`worker`、`web` 全部 **healthy**，一次性 `migrate` 容器 **Exited 0**；`/api/ready` 返回 `{"status":"ready","database":"postgresql"}`，`/api/health` 返回 ok，`GET /` 200 并加载 `workspace.js`。
+- 期间发现：仅用 `compose.yaml`（不带 PostgreSQL overlay）启动时 api 会因 `.env` 里的 `DATABASE_URL` 指向 `postgres` 主机而反复重启。这是本机环境与部署方式不一致，不是代码缺陷；按 README/部署手册同时带上 overlay 即正常。
+- 未覆盖：本地未跑 PostgreSQL 回归测试（测试依赖宿主可达的测试库与 CREATEDB 角色，本轮由 CI 的 `postgres` job 承担）；未做浏览器点击、未调用真实 LLM／MinerU。
+
 ## 2026-12-14 23:39：CI web 容器健康检查修复
 
 - 运行 `49321545141`：`postgres` **success**，确认 `ON CONFLICT (id) DO NOTHING` 修复了 PostgreSQL 语法失败；`test` 的 pytest、Ruff、JS 语法、Compose config 均通过，仅 `docker compose up --wait` 失败。

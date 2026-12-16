@@ -8,6 +8,15 @@ from bid_agent.repositories import reviews
 from bid_agent.repositories.platform import NotFoundError, new_id, now, transaction
 from bid_agent.repositories.workspace import check_access
 
+CHANGE_SOURCES = (
+    'manual',
+    'rule_generate',
+    'llm_generate',
+    'restore',
+    'seed_placeholder',
+    'migration_backfill',
+)
+
 
 def create_bid_version(
     project_id: str,
@@ -160,9 +169,19 @@ def update_section(
     *,
     body_markdown: str,
     title: str | None = None,
+    change_source: str = 'manual',
+    job_id: str | None = None,
+    restored_from_version_id: str | None = None,
 ) -> tuple[dict, dict]:
+    if change_source not in CHANGE_SOURCES:
+        raise ValueError(f'非法章节变更来源：{change_source}')
     timestamp = now()
-    binding = {'approvals_revoked': 0, 'check_reopened': False}
+    binding = {
+        'approvals_revoked': 0,
+        'check_reopened': False,
+        'section_version_id': None,
+        'version': None,
+    }
     with transaction(immediate=True) as conn:
         section = _load_section(conn, section_id, user, write=True)
         new_title = title if title is not None else section['title']
@@ -179,6 +198,32 @@ def update_section(
             (new_body, new_title, timestamp, user.id, section_id),
         )
         if body_changed or title_changed:
+            version = int(conn.execute(
+                'SELECT COALESCE(MAX(version),0)+1 FROM bid_section_versions WHERE section_id=?',
+                (section_id,),
+            ).fetchone()[0])
+            version_id = new_id('ssv')
+            conn.execute(
+                '''INSERT INTO bid_section_versions(
+                    id,section_id,bid_version_id,version,title,body_markdown,change_source,
+                    job_id,restored_from_version_id,created_by,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
+                (
+                    version_id,
+                    section_id,
+                    section['bid_version_id'],
+                    version,
+                    new_title,
+                    new_body,
+                    change_source,
+                    job_id,
+                    restored_from_version_id,
+                    user.id,
+                    timestamp,
+                ),
+            )
+            binding['section_version_id'] = version_id
+            binding['version'] = version
             reason = reviews.BODY_CHANGE_NOTE if body_changed else reviews.TITLE_CHANGE_NOTE
             revoked = reviews.revoke_approved_runs_for_bid(
                 conn,
@@ -197,6 +242,67 @@ def update_section(
                     notes=reason,
                 )
     return get_section(section_id, user), binding
+
+
+def list_section_versions(section_id: str, user: Principal) -> list[dict]:
+    with transaction() as conn:
+        _load_section(conn, section_id, user, write=False)
+        rows = conn.execute(
+            '''SELECT v.id,v.section_id,v.bid_version_id,v.version,v.title,
+                      SUBSTR(v.body_markdown,1,240) AS preview,
+                      LENGTH(v.body_markdown) AS body_chars,
+                      v.change_source,v.job_id,v.restored_from_version_id,
+                      v.created_by,v.created_at,
+                      CASE WHEN v.title=s.title AND v.body_markdown=s.body_markdown
+                           THEN 1 ELSE 0 END AS is_current
+               FROM bid_section_versions v
+               JOIN bid_sections s ON s.id=v.section_id
+               WHERE v.section_id=? ORDER BY v.version DESC''',
+            (section_id,),
+        ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item['is_current'] = bool(item['is_current'])
+            item['preview'] = ' '.join(str(item.get('preview') or '').split())[:160]
+            result.append(item)
+        return result
+
+
+def get_section_version(version_id: str, user: Principal) -> dict:
+    with transaction() as conn:
+        row = conn.execute(
+            '''SELECT v.id,v.section_id,v.bid_version_id,v.version,v.title,v.body_markdown,
+                      v.change_source,v.job_id,v.restored_from_version_id,
+                      v.created_by,v.created_at,
+                      b.project_id,s.title AS current_title,
+                      s.body_markdown AS current_body_markdown
+               FROM bid_section_versions v
+               JOIN bid_sections s ON s.id=v.section_id
+               JOIN bid_versions b ON b.id=s.bid_version_id
+               WHERE v.id=?''',
+            (version_id,),
+        ).fetchone()
+        if not row:
+            raise NotFoundError('章节版本不存在')
+        check_access(conn, row['project_id'], user)
+        item = dict(row)
+        item['is_current'] = (
+            item.pop('current_title') == item['title']
+            and item.pop('current_body_markdown') == item['body_markdown']
+        )
+        item.pop('project_id', None)
+        return item
+
+
+def latest_section_version_number(section_id: str, user: Principal) -> int:
+    with transaction() as conn:
+        _load_section(conn, section_id, user, write=False)
+        row = conn.execute(
+            'SELECT COALESCE(MAX(version),0) FROM bid_section_versions WHERE section_id=?',
+            (section_id,),
+        ).fetchone()
+        return int(row[0])
 
 
 def _load_section(

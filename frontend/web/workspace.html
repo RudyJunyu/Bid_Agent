@@ -152,12 +152,16 @@
           <div class="section-heading">
             <div>
               <h2>章节正文</h2>
-              <p id="sectionsInfo" class="muted">选用目录版本后编辑正文；保存写入服务端，刷新可恢复。导出 DOCX 使用已保存正文。</p>
+              <p id="sectionsInfo" class="muted">选用目录版本后编辑正文；保存写入服务端，刷新可恢复。每次保存都会保留历史版本，导出 DOCX 使用当前已保存正文。</p>
             </div>
             <div class="actions">
+              <label class="check"><input id="batchUseLlm" type="checkbox" /> 批量用模型改写</label>
+              <label class="check"><input id="batchOverwrite" type="checkbox" /> 覆盖已有正文</label>
+              <button id="generateEmptySections" type="button">批量生成空章节</button>
               <button id="reloadSections" type="button">刷新章节</button>
             </div>
           </div>
+          <p id="sectionBatchStatus" class="muted"></p>
           <div id="sectionList" class="section-edit-list"></div>
           <div id="sectionEditor" class="section-editor" hidden>
             <div class="section-heading">
@@ -167,6 +171,7 @@
               </div>
               <div class="actions">
                 <label class="check"><input id="markGenerateGate" type="checkbox" checked /> 保存时通过「章节生成」闸门</label>
+                <button id="sectionHistory" type="button">历史版本</button>
                 <button id="seedSection" type="button">填入待补草稿</button>
                 <label class="check"><input id="useLlmSection" type="checkbox" /> 用模型改写（仍禁止编造编号和姓名）</label>
                 <button id="generateEvidenceSection" type="button">证据约束生成</button>
@@ -174,6 +179,19 @@
               </div>
             </div>
             <label>正文（Markdown）<textarea id="sectionBody" class="section-body" rows="12" placeholder="写入本章响应正文；缺少事实处用【待补充】"></textarea></label>
+            <div id="sectionHistoryPanel" class="section-history" hidden>
+              <div class="section-heading">
+                <div>
+                  <h3>章节历史版本</h3>
+                  <p id="sectionHistoryInfo" class="muted"></p>
+                </div>
+                <div class="actions">
+                  <button id="closeSectionHistory" type="button">收起</button>
+                </div>
+              </div>
+              <div id="sectionHistoryList" class="section-history-list"></div>
+              <div id="sectionDiff" class="section-diff" hidden></div>
+            </div>
           </div>
         </section>
         <section id="matrixPanel" class="card" hidden>

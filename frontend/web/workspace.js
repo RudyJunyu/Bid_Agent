@@ -10,6 +10,11 @@ const state = {
   reviewRuns: [], auditLogs: [], findingFilter: "open", projectAssets: [], expiredAssets: [], exports: [],
   activeView: "source", refreshSerial: 0, requirementsSerial: 0, pipelineSerial: 0, eventCursor: 0,
   templatesLoaded: false, matrixError: "",
+  sectionVersions: [], sectionHistoryFor: "", sectionJobResults: {},
+};
+const changeSourceLabels = {
+  manual: "人工编辑", rule_generate: "证据生成", llm_generate: "模型成章",
+  restore: "版本恢复", seed_placeholder: "待补草稿", migration_backfill: "历史迁移",
 };
 const assetCategoryLabels = {
   qualification: "资质", personnel: "人员", financial: "财务", performance: "业绩",
@@ -19,8 +24,8 @@ const assetStatusLabels = {
   draft: "草稿", pending_review: "待核实", active: "有效", expired: "过期", disabled: "停用",
 };
 const labels = { queued: "排队中", running: "执行中", retry_wait: "等待重试", succeeded: "已完成", failed: "失败", cancelling: "取消中", cancelled: "已取消" };
-const jobKindLabels = { parse: "文档解析", requirement_refine: "要求精抽", export: "文件导出" };
-const stages = { queued: "等待 Worker 领取", starting: "开始处理", verifying_source: "校验原件", parsing: "解析文档", normalizing: "统一结构", requirement_refine: "规则与模型精抽", export_docx: "生成 DOCX / PDF", succeeded: "完成", failed: "失败", cancelled: "已取消", cancelling: "等待当前步骤结束", retry_wait: "等待自动重试" };
+const jobKindLabels = { parse: "文档解析", requirement_refine: "要求精抽", export: "文件导出", section_generation: "章节生成" };
+const stages = { queued: "等待 Worker 领取", starting: "开始处理", verifying_source: "校验原件", parsing: "解析文档", normalizing: "统一结构", requirement_refine: "规则与模型精抽", export_docx: "生成 DOCX / PDF", section_generating: "逐章生成正文", succeeded: "完成", failed: "失败", cancelled: "已取消", cancelling: "等待当前步骤结束", retry_wait: "等待自动重试" };
 const categoryLabels = {
   overview: "概览", qualification: "资格", rejection: "废标",
   commercial: "商务", technical: "技术", scoring: "评分",
@@ -175,6 +180,9 @@ async function selectProject(id) {
     state.selectedBidId = "";
     state.selectedSections = [];
     state.selectedSectionId = "";
+    state.sectionVersions = [];
+    state.sectionHistoryFor = "";
+    state.sectionJobResults = {};
     state.matrixRows = [];
     state.matrixSummary = null;
     state.matrixMissing = [];
@@ -233,7 +241,7 @@ async function refreshProject({ includePipeline = false } = {}) {
   const selected = selectedProject();
   if (selected) selected.document_count = state.documents.length;
   if (documentsChanged) { renderProjects(); renderDocuments(); }
-  if (jobsChanged) renderJobs();
+  if (jobsChanged) { renderJobs(); renderSectionBatchStatus(); }
   if (state.selectedJob) await viewJob(state.selectedJob, true);
   const completed = state.jobs.filter((job) => {
     const previous = previousJobs.get(job.id);
@@ -294,6 +302,17 @@ function renderJobs() {
       element("span", job.id, "job-id"),
     );
     main.append(heading, element("p", `${stages[job.stage] || job.stage} · 已尝试 ${job.attempts} 次 · ${formatTime(job.created_at)}`, "muted"));
+    const sectionResult = job.kind === "section_generation" ? state.sectionJobResults[job.id] : null;
+    if (sectionResult && !sectionResult.loading && !sectionResult.error && sectionResult.summary) {
+      const summary = sectionResult.summary;
+      let summaryText = `成功 ${summary.generated} 章，跳过 ${summary.skipped} 章，失败 ${summary.failed} 章`;
+      if (sectionResult.failed && sectionResult.failed.length) {
+        summaryText += `（${sectionResult.failed.slice(0, 3).map((item) => `${item.title || item.section_id}：${item.error || "生成失败"}`).join("；")}）`;
+      }
+      main.append(element("p", summaryText, summary.failed ? "job-error" : "muted"));
+    } else if (job.kind === "section_generation" && job.status === "succeeded" && !sectionResult) {
+      ensureSectionJobResult(job.id).catch(() => {});
+    }
     const progress = element("progress"); progress.max = 100; progress.value = job.progress; progress.setAttribute("aria-label", `${jobKindLabels[job.kind] || "任务"}进度`); main.append(progress);
     if (job.error_message) main.append(element("p", job.error_message, "job-error"));
     const actions = element("div", "", "actions");
@@ -345,6 +364,7 @@ function watchJob(id) {
       current.progress = event.payload.progress ?? current.progress;
       current.stage = event.payload.stage || current.stage;
       renderJobs();
+      renderSectionBatchStatus();
     }
     if (["succeeded", "failed", "cancelled"].includes(event.payload.status)) {
       closeJobStream();
@@ -376,6 +396,10 @@ async function viewJob(id, quiet = false) {
     if (!quiet) showView("source");
     if (job.status === "succeeded" && job.kind === "requirement_refine") {
       await loadRequirements(job.document_version_id, true);
+    }
+    if (job.kind === "section_generation" && job.status === "succeeded") {
+      await ensureSectionJobResult(job.id);
+      renderSectionBatchStatus();
     }
     return;
   }
@@ -807,6 +831,14 @@ async function loadSelectedBidSections(quiet = true, projectId = state.projectId
     state.selectedSectionId = "";
   }
   renderSectionEditor();
+  if (
+    state.sectionHistoryFor &&
+    state.sectionHistoryFor === state.selectedSectionId &&
+    $("sectionHistoryPanel") &&
+    !$("sectionHistoryPanel").hidden
+  ) {
+    await loadSectionVersions(true).catch(() => {});
+  }
 }
 
 function renderStages() {
@@ -890,14 +922,20 @@ function renderSectionEditor() {
   $("saveSection").disabled = !canEdit();
   $("seedSection").disabled = !canEdit();
   if ($("generateEvidenceSection")) $("generateEvidenceSection").disabled = !canEdit();
+  if ($("generateEmptySections")) $("generateEmptySections").disabled = !canEdit() || !state.selectedBidId;
+  if ($("batchUseLlm")) $("batchUseLlm").disabled = !canEdit();
+  if ($("batchOverwrite")) $("batchOverwrite").disabled = !canEdit();
+  if ($("sectionHistory")) $("sectionHistory").disabled = !state.selectedSectionId;
+  renderSectionBatchStatus();
   if (!state.selectedBidId) {
     $("sectionsInfo").textContent = "请先生成并选用目录版本。";
     editor.hidden = true;
+    resetSectionHistory();
     list.append(element("p", "尚无目录版本。", "empty-list"));
     return;
   }
   const filled = state.selectedSections.filter((item) => (item.body_markdown || "").trim()).length;
-  $("sectionsInfo").textContent = `当前版本 ${state.selectedBidId} · 已填 ${filled}/${state.selectedSections.length} 章；保存后刷新可恢复。`;
+  $("sectionsInfo").textContent = `当前版本 ${state.selectedBidId} · 已填 ${filled}/${state.selectedSections.length} 章；保存后刷新可恢复，每次保存都会保留历史版本，导出使用当前已保存正文。`;
   for (const item of state.selectedSections) {
     const row = element("article", "", `section-edit-item${item.id === state.selectedSectionId ? " active" : ""}`);
     const hasBody = Boolean((item.body_markdown || "").trim());
@@ -914,20 +952,253 @@ function renderSectionEditor() {
   }
   if (!state.selectedSections.length) {
     editor.hidden = true;
+    resetSectionHistory();
     list.append(element("p", "该目录版本没有章节。", "empty-list"));
     return;
   }
   const current = state.selectedSections.find((item) => item.id === state.selectedSectionId);
   if (!current) {
     editor.hidden = true;
+    resetSectionHistory();
     return;
+  }
+  if (state.sectionHistoryFor && state.sectionHistoryFor !== state.selectedSectionId) {
+    resetSectionHistory();
   }
   editor.hidden = false;
   $("sectionEditorTitle").textContent = current.title || "章节";
-  $("sectionEditorMeta").textContent = `${current.section_key} · ${current.id}${current.updated_at ? ` · 更新于 ${formatTime(current.updated_at)}` : ""}`;
+  $("sectionEditorMeta").textContent = `${current.section_key} · ${current.id}${current.updated_at ? ` · 更新于 ${formatTime(current.updated_at)}` : ""}${state.sectionVersions.length && state.sectionHistoryFor === current.id ? ` · 历史版本 ${state.sectionVersions.length} 个` : ""}`;
   const nextBody = unsavedSections.has(current.id) ? unsavedSections.get(current.id) : (current.body_markdown || "");
   if ($("sectionBody").value !== nextBody) $("sectionBody").value = nextBody;
   $("sectionBody").disabled = !canEdit();
+  if ($("sectionHistory")) $("sectionHistory").disabled = false;
+}
+
+function resetSectionHistory() {
+  state.sectionVersions = [];
+  state.sectionHistoryFor = "";
+  const panel = $("sectionHistoryPanel");
+  if (panel) panel.hidden = true;
+  const info = $("sectionHistoryInfo");
+  if (info) info.textContent = "";
+  const list = $("sectionHistoryList");
+  if (list) list.replaceChildren();
+  const diff = $("sectionDiff");
+  if (diff) {
+    diff.hidden = true;
+    diff.replaceChildren();
+  }
+}
+
+function changeSourceLabel(source) {
+  return changeSourceLabels[source] || source || "未知来源";
+}
+
+async function loadSectionVersions(quiet = false) {
+  const sectionId = state.selectedSectionId;
+  if (!sectionId) return;
+  const projectId = state.projectId;
+  const data = await api.request(`/v1/bid-sections/${sectionId}/versions`);
+  if (projectId !== state.projectId || sectionId !== state.selectedSectionId) return;
+  state.sectionVersions = data.versions || [];
+  state.sectionHistoryFor = sectionId;
+  const panel = $("sectionHistoryPanel");
+  if (panel) panel.hidden = false;
+  renderSectionHistory();
+  if (!quiet && panel && panel.scrollIntoView) {
+    panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+  renderSectionEditor();
+}
+
+function renderSectionHistory() {
+  const list = $("sectionHistoryList");
+  const info = $("sectionHistoryInfo");
+  const panel = $("sectionHistoryPanel");
+  if (!list || !info) return;
+  if (panel) panel.hidden = false;
+  list.replaceChildren();
+  const versions = state.sectionVersions || [];
+  info.textContent = versions.length
+    ? `共 ${versions.length} 个版本 · 最新版本即当前正文；恢复历史版本会生成新版本，并撤回已有审查批准。`
+    : "尚无历史版本；保存、生成或恢复正文后会自动留档。";
+  if (!versions.length) {
+    list.append(element("p", "没有可显示的历史版本。", "empty-list"));
+    return;
+  }
+  for (const version of versions) {
+    const card = element("article", "", `section-history-item${version.is_current ? " current" : ""}`);
+    const meta = element("div", "", "section-history-meta");
+    meta.append(
+      element("strong", `v${version.version}`),
+      element("span", changeSourceLabel(version.change_source)),
+      element("span", formatTime(version.created_at)),
+      element("span", `${version.body_chars ?? 0} 字符`),
+    );
+    if (version.is_current) meta.append(element("span", "当前正文", "state state-confirmed"));
+    if (version.job_id) meta.append(element("span", `任务 ${version.job_id.slice(0, 12)}`));
+    card.append(meta);
+    card.append(element("div", version.preview || "（空正文）", "section-history-preview"));
+    const actions = element("div", "", "actions");
+    actions.append(action("对比当前正文", () => showSectionVersionDiff(version)));
+    if (canEdit() && !version.is_current) {
+      actions.append(action("恢复此版本", async () => {
+        const ok = window.confirm(`恢复到 v${version.version}？会生成新版本；若有已批准的审查，批准将失效并需重新批准。`);
+        if (!ok) return;
+        const sectionId = state.selectedSectionId;
+        try {
+          const data = await api.request(`/v1/bid-sections/${sectionId}/restore-version/${version.id}`, { method: "POST" });
+          unsavedSections.delete(sectionId);
+          const revoked = data.approvals_revoked ? `；已撤回 ${data.approvals_revoked} 个审查批准，请重新审查批准` : "";
+          notify(data.restored ? `已恢复到 v${version.version}，生成新版本 v${data.version}${revoked}` : "当前正文已与该历史版本一致，无需恢复");
+          await loadPipeline(true);
+          if (state.selectedSectionId === sectionId) await loadSectionVersions(true).catch(() => {});
+        } catch (error) {
+          handleError(error);
+        }
+      }));
+    }
+    card.append(actions);
+    list.append(card);
+  }
+}
+
+async function showSectionVersionDiff(version) {
+  const sectionId = state.selectedSectionId;
+  if (!sectionId) return;
+  try {
+    const detail = await api.request(`/v1/bid-section-versions/${version.id}`);
+    if (sectionId !== state.selectedSectionId) return;
+    const currentSection = state.selectedSections.find((item) => item.id === sectionId);
+    const savedBody = currentSection ? (currentSection.body_markdown || "") : "";
+    const hasUnsaved = unsavedSections.has(sectionId);
+    const currentBody = hasUnsaved ? (unsavedSections.get(sectionId) || "") : savedBody;
+    renderSectionDiff(version, detail.body_markdown || "", currentBody, hasUnsaved);
+  } catch (error) {
+    handleError(error);
+  }
+}
+
+function diffLines(oldText, newText) {
+  const a = String(oldText || "").split(/\r?\n/);
+  const b = String(newText || "").split(/\r?\n/);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
+  let endA = a.length - 1;
+  let endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) {
+    endA -= 1;
+    endB -= 1;
+  }
+  const result = [];
+  for (let i = 0; i < start; i += 1) result.push({ type: "same", text: a[i] });
+  const midA = a.slice(start, endA + 1);
+  const midB = b.slice(start, endB + 1);
+  if (midA.length * midB.length > 250000) {
+    for (const line of midA) result.push({ type: "del", text: line });
+    for (const line of midB) result.push({ type: "add", text: line });
+  } else if (midA.length || midB.length) {
+    const n = midA.length;
+    const m = midB.length;
+    const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i -= 1) {
+      for (let j = m - 1; j >= 0; j -= 1) {
+        dp[i][j] = midA[i] === midB[j]
+          ? dp[i + 1][j + 1] + 1
+          : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (midA[i] === midB[j]) {
+        result.push({ type: "same", text: midA[i] });
+        i += 1;
+        j += 1;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        result.push({ type: "del", text: midA[i] });
+        i += 1;
+      } else {
+        result.push({ type: "add", text: midB[j] });
+        j += 1;
+      }
+    }
+    while (i < n) { result.push({ type: "del", text: midA[i] }); i += 1; }
+    while (j < m) { result.push({ type: "add", text: midB[j] }); j += 1; }
+  }
+  for (let k = endA + 1; k < a.length; k += 1) result.push({ type: "same", text: a[k] });
+  return result;
+}
+
+function renderSectionDiff(version, oldBody, newBody, hasUnsaved) {
+  const box = $("sectionDiff");
+  if (!box) return;
+  box.hidden = false;
+  box.replaceChildren();
+  const lines = diffLines(oldBody, newBody);
+  const added = lines.filter((item) => item.type === "add").length;
+  const removed = lines.filter((item) => item.type === "del").length;
+  const head = element("div", "", "section-diff-head");
+  head.append(
+    element("span", `v${version.version}（历史） → 当前正文${hasUnsaved ? "（含未保存编辑）" : ""} · 删除 ${removed} 行 · 新增 ${added} 行`),
+  );
+  const close = action("关闭对比", () => {
+    box.hidden = true;
+    box.replaceChildren();
+  });
+  head.append(close);
+  box.append(head);
+  const body = element("div", "", "section-diff-body");
+  const prefix = { same: "  ", add: "+ ", del: "- " };
+  for (const line of lines) {
+    body.append(element("div", prefix[line.type] + line.text, `diff-line diff-${line.type}`));
+  }
+  box.append(body);
+}
+
+function latestSectionJob() {
+  if (!state.selectedBidId) return null;
+  return state.jobs.find((job) => job.kind === "section_generation" && (job.options?.bid_version_id === state.selectedBidId || !job.options?.bid_version_id)) || null;
+}
+
+async function ensureSectionJobResult(jobId) {
+  if (state.sectionJobResults[jobId]) return state.sectionJobResults[jobId];
+  state.sectionJobResults[jobId] = { loading: true };
+  try {
+    const result = await api.request(`/v1/jobs/${jobId}/result`);
+    state.sectionJobResults[jobId] = result;
+  } catch (error) {
+    state.sectionJobResults[jobId] = { error: error.message || "结果读取失败" };
+  }
+  renderJobs();
+  renderSectionBatchStatus();
+  return state.sectionJobResults[jobId];
+}
+
+function renderSectionBatchStatus() {
+  const box = $("sectionBatchStatus");
+  if (!box) return;
+  const job = latestSectionJob();
+  if (!job) {
+    box.textContent = "尚未提交批量章节生成任务。默认只生成空章节或仅占位章节，跳过已有实质正文和人工已响应／豁免章节。";
+    return;
+  }
+  const percent = typeof job.progress === "number" ? ` · ${job.progress}%` : "";
+  const stage = job.stage ? ` · ${stages[job.stage] || job.stage}` : "";
+  let text = `最近批量任务：${stages[job.status] || job.status}${stage}${percent} · ${formatTime(job.created_at)}`;
+  const result = state.sectionJobResults[job.id];
+  if (result && !result.loading && !result.error && result.summary) {
+    text += ` · 成功 ${result.summary.generated} 章，跳过 ${result.summary.skipped} 章，失败 ${result.summary.failed} 章`;
+    if (result.failed && result.failed.length) {
+      text += `（${result.failed.slice(0, 3).map((item) => `${item.title || item.section_id}：${item.error || "生成失败"}`).join("；")}）`;
+    }
+  } else if (result && result.error) {
+    text += ` · 结果读取失败：${result.error}`;
+  }
+  box.textContent = text;
+  if (job.status === "succeeded" && !state.sectionJobResults[job.id]) {
+    ensureSectionJobResult(job.id).catch(() => {});
+  }
 }
 
 function renderMatrix() {
@@ -1213,6 +1484,45 @@ $("reloadBids").addEventListener("click", () => loadPipeline(true).catch(handleE
 $("reloadSections").addEventListener("click", () => {
   if (state.selectedSectionId) unsavedSections.delete(state.selectedSectionId);
   loadSelectedBidSections(false).catch(handleError);
+});
+$("sectionHistory")?.addEventListener("click", () => {
+  if (!state.selectedSectionId) return notify("请先选择章节", true);
+  loadSectionVersions(false).catch(handleError);
+});
+$("closeSectionHistory")?.addEventListener("click", () => {
+  const panel = $("sectionHistoryPanel");
+  if (panel) panel.hidden = true;
+  const diff = $("sectionDiff");
+  if (diff) {
+    diff.hidden = true;
+    diff.replaceChildren();
+  }
+});
+$("generateEmptySections")?.addEventListener("click", async () => {
+  if (!state.selectedBidId) return notify("请先生成并选用目录版本", true);
+  const overwrite = Boolean($("batchOverwrite")?.checked);
+  const useLlm = Boolean($("batchUseLlm")?.checked);
+  if (overwrite && !window.confirm("将使用证据重新生成并覆盖已有实质正文的章节，也可能覆盖人工已响应／豁免章节的正文。确认继续？")) return;
+  $("generateEmptySections").disabled = true;
+  try {
+    const data = await api.request(`/v1/bid-versions/${state.selectedBidId}/section-generation-jobs`, {
+      method: "POST",
+      headers: { "Idempotency-Key": requestKey() },
+      body: {
+        scope: overwrite ? "all" : "empty_or_mapped",
+        overwrite,
+        use_llm: useLlm,
+        mark_generate_gate: true,
+      },
+    });
+    state.selectedJob = data.job.id;
+    delete state.sectionJobResults[data.job.id];
+    const skipped = (data.job.options?.skipped || []).length;
+    notify(`批量章节生成任务已提交（计划 ${data.job.options?.planned_count ?? 0} 章，预跳过 ${skipped} 章）。可在任务中心查看逐章进度，章节写完会自动刷新。`);
+    await refreshProject();
+    await loadSelectedBidSections(true);
+  } catch (error) { handleError(error); }
+  finally { $("generateEmptySections").disabled = !canEdit() || !state.selectedBidId; }
 });
 $("reloadMatrix").addEventListener("click", () => { matrixDirty = false; loadMatrix(false).catch(handleError); });
 $("rebuildMatrix").addEventListener("click", async () => {

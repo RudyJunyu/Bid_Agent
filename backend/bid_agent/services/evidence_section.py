@@ -6,6 +6,7 @@ import re
 from bid_agent.core.identity import Principal
 from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses
 from bid_agent.services import bid_sections, enterprise_assets, evidence_search
+from bid_agent.services.response_matrix import _substantive_body
 
 
 FORBIDDEN_FABRICATION = re.compile(
@@ -73,38 +74,26 @@ def generate_from_evidence(
     overwrite: bool = False,
     mark_generate_gate: bool = True,
     use_llm: bool = False,
+    job_id: str | None = None,
 ) -> dict:
     current = bids.get_section(section_id, user)
     existing = str(current.get('body_markdown') or '').strip()
-    if existing and not overwrite:
+    if existing and _substantive_body(existing) and not overwrite:
         raise ValueError('章节已有正文；如需覆盖请传 overwrite=true')
 
     bid = bids.get_bid_version(current['bid_version_id'], user)
     project_id = bid['project_id']
     title = current.get('title') or '本章'
-    evidence = _collect_evidence(project_id, user, bid=bid, section=current)
-    if use_llm:
-        from bid_agent.services.requirement_llm_refine import build_requirement_llm, llm_configured
-        if not llm_configured():
-            raise ValueError('未配置 LLM_API_KEY，无法用模型成章')
-        try:
-            llm = build_requirement_llm(vendor='siliconflow', model_name='DeepSeek V4.1 Flash')
-            body = draft_section_with_llm(title, evidence, llm)
-        except ValueError:
-            raise
-        except Exception as exc:
-            raise ValueError(f'模型成章失败：{exc}') from exc
-    else:
-        body = _compose_markdown(title=title, evidence=evidence)
-    if FORBIDDEN_FABRICATION.search(body):
-        # Defensive: strip fabricated-looking assignments to placeholders.
-        body = FORBIDDEN_FABRICATION.sub(r'\1：【待补充】', body)
+    evidence = collect_evidence(project_id, user, bid=bid, section=current)
+    body = compose_section_body(title, evidence, use_llm=use_llm)
 
     saved = bid_sections.save_section(
         section_id,
         user,
         body_markdown=body,
         mark_generate_gate=mark_generate_gate and bool(evidence['items'] or evidence['assets']),
+        change_source='llm_generate' if use_llm else 'rule_generate',
+        job_id=job_id,
     )
     return {
         **saved,
@@ -118,7 +107,7 @@ def generate_from_evidence(
     }
 
 
-def _collect_evidence(project_id: str, user: Principal, *, bid: dict, section: dict) -> dict:
+def collect_evidence(project_id: str, user: Principal, *, bid: dict, section: dict) -> dict:
     section_id = section['id']
     section_key = section.get('section_key')
     title = section.get('title') or ''
@@ -198,6 +187,27 @@ def _collect_evidence(project_id: str, user: Principal, *, bid: dict, section: d
             'quotes': quotes,
         })
     return {'items': items_out, 'assets': assets_out}
+
+
+def compose_section_body(title: str, evidence: dict, *, use_llm: bool = False) -> str:
+    """Turn collected evidence into Markdown body; no persistence happens here."""
+    if use_llm:
+        from bid_agent.services.requirement_llm_refine import build_requirement_llm, llm_configured
+        if not llm_configured():
+            raise ValueError('未配置 LLM_API_KEY，无法用模型成章')
+        try:
+            llm = build_requirement_llm(vendor='siliconflow', model_name='DeepSeek V4.1 Flash')
+            body = draft_section_with_llm(title, evidence, llm)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f'模型成章失败：{exc}') from exc
+    else:
+        body = _compose_markdown(title=title, evidence=evidence)
+    if FORBIDDEN_FABRICATION.search(body):
+        # Defensive: strip fabricated-looking assignments to placeholders.
+        body = FORBIDDEN_FABRICATION.sub(r'\1：【待补充】', body)
+    return body
 
 
 def _compose_markdown(*, title: str, evidence: dict) -> str:

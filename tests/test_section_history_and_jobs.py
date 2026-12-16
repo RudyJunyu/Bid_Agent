@@ -1,0 +1,637 @@
+"""Section version history and background batch section generation."""
+import io
+from uuid import uuid4
+
+import pytest
+from docx import Document
+
+from bid_agent.core.identity import Principal
+from bid_agent.infrastructure.object_store import object_store
+from bid_agent.repositories import bids, jobs, requirements as requirement_repo
+from bid_agent.repositories.platform import ForbiddenError, NotFoundError, now, transaction
+from bid_agent.services import bid_sections, evidence_section, section_jobs
+
+USER = Principal('local', '__local__', True)
+
+
+def _seed(client):
+    project = client.post('/v1/projects', json={'title': '章节版本与批量生成样例'}).json()
+    document = Document()
+    document.add_heading('资格要求', 1)
+    document.add_paragraph('投标人须具备有效的质量管理体系认证证书。')
+    document.add_paragraph('技术方案完整性 20分。')
+    document.add_paragraph('★故障响应时间不超过2小时。')
+    stream = io.BytesIO()
+    document.save(stream)
+    uploaded = client.post(
+        f'/v1/projects/{project["id"]}/documents',
+        files={
+            'file': (
+                'tender.docx',
+                stream.getvalue(),
+                'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            ),
+        },
+        data={'kind': 'tender'},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    version = uploaded.json()['version']
+    requirement_repo.replace_drafts(
+        project_id=project['id'],
+        document_version_id=version['id'],
+        job_id=None,
+        extractor_version='test-v1',
+        user=USER,
+        items=[
+            {
+                'category': 'qualification',
+                'title': '质量管理体系认证',
+                'raw_text': '投标人须具备有效的质量管理体系认证证书。',
+                'normalized_value': '须具备有效的质量管理体系认证证书',
+                'confidence': 0.9,
+                'review_status': 'confirmed',
+                'source_refs': [{'quote': '投标人须具备有效的质量管理体系认证证书。', 'page': 1}],
+            },
+            {
+                'category': 'scoring',
+                'title': '技术方案完整性',
+                'raw_text': '技术方案完整性 20分',
+                'normalized_value': '20分',
+                'confidence': 0.9,
+                'review_status': 'confirmed',
+                'source_refs': [{'quote': '技术方案完整性 20分', 'page': 1}],
+            },
+            {
+                'category': 'technical',
+                'title': '故障响应时间',
+                'raw_text': '★故障响应时间不超过2小时',
+                'normalized_value': '★故障响应时间不超过2小时',
+                'confidence': 0.9,
+                'review_status': 'confirmed',
+                'source_refs': [{'quote': '★故障响应时间不超过2小时', 'page': 1}],
+            },
+        ],
+    )
+    client.post(f'/v1/projects/{project["id"]}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project["id"]}/outline/from-requirements',
+        json={'document_version_id': version['id']},
+    )
+    assert outline.status_code == 200, outline.text
+    bid = outline.json()['bid_version']
+    return project['id'], version['id'], bid
+
+
+def _section(bid, key):
+    return next(item for item in bid['sections'] if item['section_key'] == key)
+
+
+def _close_open_high_findings(client, findings):
+    for finding in findings:
+        if finding['decision_status'] != 'open':
+            continue
+        if finding['severity'] not in {'high', 'critical'}:
+            continue
+        decided = client.post(
+            f'/v1/review-findings/{finding["id"]}/decide',
+            json={'decision_status': 'accepted', 'notes': f'已核对：{finding["title"]}'},
+        )
+        assert decided.status_code == 200, decided.text
+
+
+def _approve_review_and_pass_check(client, project_id, bid_version_id, version_id):
+    rebuild = client.post(f'/v1/bid-versions/{bid_version_id}/response-matrix/rebuild')
+    assert rebuild.status_code == 200, rebuild.text
+    review = client.post(
+        f'/v1/projects/{project_id}/review-runs',
+        json={'bid_version_id': bid_version_id, 'document_version_id': version_id, 'use_llm': False},
+    )
+    assert review.status_code == 201, review.text
+    run_id = review.json()['id']
+    _close_open_high_findings(client, review.json()['findings'])
+    approved = client.post(
+        f'/v1/review-runs/{run_id}/approve',
+        json={'approval_status': 'approved', 'notes': '正文已核对'},
+    )
+    assert approved.status_code == 200, approved.text
+    passed = client.post(
+        f'/v1/projects/{project_id}/stages/check',
+        json={'status': 'passed', 'notes': '审查已批准'},
+    )
+    assert passed.status_code == 200, passed.text
+    return run_id
+
+
+def _start_batch(client, bid_id, *, key=None, body=None):
+    return client.post(
+        f'/v1/bid-versions/{bid_id}/section-generation-jobs',
+        headers={'Idempotency-Key': key or uuid4().hex},
+        json=body or {},
+    )
+
+
+def _run_job(job_id):
+    from bid_agent.services.section_jobs import execute_job
+
+    claimed = jobs.claim_job(job_id)
+    assert claimed is not None
+    assert execute_job(job_id, claimed['lease_token'])
+    return jobs.get_result(job_id, USER)
+
+
+def test_section_save_creates_versions_and_skips_unchanged(client):
+    _project_id, _version_id, bid = _seed(client)
+    section = _section(bid, 'technical')
+    assert client.get(f'/v1/bid-sections/{section["id"]}/versions').json()['versions'] == []
+
+    saved = client.patch(
+        f'/v1/bid-sections/{section["id"]}',
+        json={'body_markdown': '第一版正文：提供 7×24 运维响应。'},
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()['version'] == 1
+    assert saved.json()['section_version_id']
+
+    versions = client.get(f'/v1/bid-sections/{section["id"]}/versions').json()['versions']
+    assert len(versions) == 1
+    assert versions[0]['version'] == 1
+    assert versions[0]['change_source'] == 'manual'
+    assert versions[0]['is_current'] is True
+    assert '第一版正文' in versions[0]['preview']
+
+    unchanged = client.patch(
+        f'/v1/bid-sections/{section["id"]}',
+        json={'body_markdown': '第一版正文：提供 7×24 运维响应。'},
+    )
+    assert unchanged.status_code == 200, unchanged.text
+    assert unchanged.json()['section_version_id'] is None
+    assert len(client.get(f'/v1/bid-sections/{section["id"]}/versions').json()['versions']) == 1
+
+    second = client.patch(
+        f'/v1/bid-sections/{section["id"]}',
+        json={'body_markdown': '第二版正文：补充应急联系人。'},
+    )
+    assert second.json()['version'] == 2
+    versions = client.get(f'/v1/bid-sections/{section["id"]}/versions').json()['versions']
+    assert [item['version'] for item in versions] == [2, 1]
+    assert versions[0]['is_current'] is True
+    assert versions[1]['is_current'] is False
+
+    detail = client.get(f'/v1/bid-section-versions/{versions[1]["id"]}')
+    assert detail.status_code == 200, detail.text
+    assert detail.json()['body_markdown'] == '第一版正文：提供 7×24 运维响应。'
+    assert detail.json()['is_current'] is False
+
+    retitled = client.patch(
+        f'/v1/bid-sections/{section["id"]}',
+        json={'body_markdown': '第二版正文：补充应急联系人。', 'title': '技术响应（修订）'},
+    )
+    assert retitled.status_code == 200, retitled.text
+    assert retitled.json()['version'] == 3
+    newest = client.get(f'/v1/bid-sections/{section["id"]}/versions').json()['versions'][0]
+    assert newest['title'] == '技术响应（修订）'
+    assert newest['is_current'] is True
+
+
+def test_restore_version_creates_new_version_and_revokes_approval(client):
+    project_id, version_id, bid = _seed(client)
+    section = _section(bid, 'technical')
+    first = client.patch(
+        f'/v1/bid-sections/{section["id"]}',
+        json={'body_markdown': '旧稿：技术方案完整性响应。【历史原文】'},
+    ).json()
+    second = client.patch(
+        f'/v1/bid-sections/{section["id"]}',
+        json={'body_markdown': '新稿：技术方案完整性响应，增加值班安排。【当前原文】'},
+    ).json()
+    assert second['version'] == 2
+
+    run_id = _approve_review_and_pass_check(client, project_id, bid['id'], version_id)
+
+    restored = client.post(
+        f'/v1/bid-sections/{section["id"]}/restore-version/{first["section_version_id"]}',
+    )
+    assert restored.status_code == 200, restored.text
+    payload = restored.json()
+    assert payload['restored'] is True
+    assert payload['version'] == 3
+    assert payload['restored_from_version_id'] == first['section_version_id']
+    assert payload['section']['body_markdown'] == '旧稿：技术方案完整性响应。【历史原文】'
+    assert payload['approvals_revoked'] == 1
+    assert payload['check_reopened'] is True
+
+    assert client.get(f'/v1/review-runs/{run_id}').json()['approval_status'] == 'pending'
+    check_stage = next(
+        item for item in client.get(f'/v1/projects/{project_id}/stages').json()['stages']
+        if item['stage'] == 'check'
+    )
+    assert check_stage['passed'] is False
+
+    versions = client.get(f'/v1/bid-sections/{section["id"]}/versions').json()['versions']
+    assert [item['version'] for item in versions] == [3, 2, 1]
+    assert versions[0]['change_source'] == 'restore'
+    assert versions[0]['restored_from_version_id'] == first['section_version_id']
+    assert versions[0]['is_current'] is True
+
+    # Restoring content that already equals the current body is a no-op.
+    repeat = client.post(
+        f'/v1/bid-sections/{section["id"]}/restore-version/{first["section_version_id"]}',
+    )
+    assert repeat.status_code == 200, repeat.text
+    assert repeat.json()['restored'] is False
+    assert repeat.json()['approvals_revoked'] == 0
+    assert len(client.get(f'/v1/bid-sections/{section["id"]}/versions').json()['versions']) == 3
+
+    logs = client.get(
+        f'/v1/projects/{project_id}/audit-logs',
+        params={'object_type': 'bid_section', 'object_id': section['id']},
+    ).json()['logs']
+    assert any(item['action'] == 'section.version_restored' for item in logs)
+
+
+def test_section_version_permissions_and_cross_project(client):
+    _project_id, _version_id, bid = _seed(client)
+    section = _section(bid, 'technical')
+    other_section = _section(bid, 'qualification')
+    saved = client.patch(
+        f'/v1/bid-sections/{section["id"]}',
+        json={'body_markdown': '权限测试正文'},
+    ).json()
+    version_id = saved['section_version_id']
+
+    viewer_id = 'viewer_' + uuid4().hex
+    with transaction(immediate=True) as conn:
+        conn.execute('INSERT INTO users VALUES(?,?,?,?,?)', (viewer_id, viewer_id, 'disabled', 0, now()))
+        conn.execute('INSERT INTO project_members VALUES(?,?,?)', (bid['project_id'], viewer_id, 'viewer'))
+    viewer = Principal(viewer_id, viewer_id, False)
+    stranger = Principal('stranger_' + uuid4().hex, 'stranger', False)
+
+    assert bids.list_section_versions(section['id'], viewer)[0]['id'] == version_id
+    assert bids.get_section_version(version_id, viewer)['body_markdown'] == '权限测试正文'
+    with pytest.raises(ForbiddenError):
+        bid_sections.restore_version(section['id'], version_id, viewer)
+    with pytest.raises(NotFoundError):
+        bids.list_section_versions(section['id'], stranger)
+    with pytest.raises(NotFoundError):
+        bids.get_section_version(version_id, stranger)
+    with pytest.raises(NotFoundError):
+        bid_sections.restore_version(other_section['id'], version_id, USER)
+    assert client.get('/v1/bid-section-versions/ssv_missing').status_code == 404
+
+
+def test_batch_section_generation_skips_body_and_human_finalized(client):
+    _project_id, version_id, bid = _seed(client)
+    technical = _section(bid, 'technical')
+    qualification = _section(bid, 'qualification')
+    commercial = _section(bid, 'commercial')
+    cover = _section(bid, 'cover')
+
+    manual = client.patch(
+        f'/v1/bid-sections/{technical["id"]}',
+        json={'body_markdown': '人工编写的技术方案正文，不得被默认覆盖。'},
+    )
+    assert manual.status_code == 200, manual.text
+    seeded = client.post(f'/v1/bid-sections/{qualification["id"]}/seed-placeholder', json={})
+    assert seeded.status_code == 200, seeded.text
+
+    rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuild.status_code == 200, rebuild.text
+    rows = rebuild.json()['rows']
+    row = rows[0]
+    responded = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={
+            'response_status': 'responded',
+            'section_id': commercial['id'],
+            'response_summary': '人工已响应，保留人工稿',
+        },
+    )
+    assert responded.status_code == 200, responded.text
+
+    key = uuid4().hex
+    created = _start_batch(client, bid['id'], key=key)
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+    assert job['kind'] == 'section_generation'
+    assert job['status'] == 'queued'
+    assert job['document_version_id'] == version_id
+    target_ids = [item['section_id'] for item in job['options']['targets']]
+    skipped_reasons = {item['section_id']: item['reason'] for item in job['options']['skipped']}
+    assert technical['id'] not in target_ids
+    assert skipped_reasons[technical['id']] == 'has_body'
+    assert commercial['id'] not in target_ids
+    assert skipped_reasons[commercial['id']] == 'human_finalized'
+    assert qualification['id'] in target_ids
+    assert cover['id'] in target_ids
+
+    replay = _start_batch(client, bid['id'], key=key)
+    assert replay.status_code == 202, replay.text
+    assert replay.json()['job']['id'] == job['id']
+
+    conflict = _start_batch(client, bid['id'], key=uuid4().hex)
+    assert conflict.status_code == 409
+    assert '进行中' in conflict.json()['detail']
+
+    result = _run_job(job['id'])
+    assert result['summary']['generated'] == len(target_ids), result['failed']
+    assert result['summary']['failed'] == 0
+    assert result['summary']['skipped'] == 2
+    assert result['use_llm'] is False
+
+    refreshed = client.get(f'/v1/bid-versions/{bid["id"]}').json()
+    refreshed_technical = next(item for item in refreshed['sections'] if item['id'] == technical['id'])
+    assert refreshed_technical['body_markdown'] == '人工编写的技术方案正文，不得被默认覆盖。'
+    refreshed_commercial = next(item for item in refreshed['sections'] if item['id'] == commercial['id'])
+    assert refreshed_commercial['body_markdown'] == ''
+    refreshed_cover = next(item for item in refreshed['sections'] if item['id'] == cover['id'])
+    assert '【待补充】' in refreshed_cover['body_markdown']
+
+    generated_history = client.get(
+        f'/v1/bid-sections/{cover["id"]}/versions',
+    ).json()['versions']
+    assert len(generated_history) == 1
+    assert generated_history[0]['change_source'] == 'rule_generate'
+    assert generated_history[0]['job_id'] == job['id']
+    assert generated_history[0]['is_current'] is True
+
+    progress_messages = [
+        event['payload'].get('message')
+        for event in jobs.events(job['id'], USER, after=0)
+        if event['event_type'] == 'progress' and event['payload'].get('message')
+    ]
+    assert any('正在生成' in (message or '') for message in progress_messages)
+
+    stage = next(
+        item for item in client.get(f'/v1/projects/{bid["project_id"]}/stages').json()['stages']
+        if item['stage'] == 'generate'
+    )
+    assert stage['passed'] is True
+
+
+def test_batch_generation_isolates_chapter_failure(client, monkeypatch):
+    _project_id, _version_id, bid = _seed(client)
+    qualification = _section(bid, 'qualification')
+    cover = _section(bid, 'cover')
+
+    created = _start_batch(
+        client,
+        bid['id'],
+        body={'section_ids': [cover['id'], qualification['id']]},
+    )
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+    assert [item['section_id'] for item in job['options']['targets']] == [cover['id'], qualification['id']]
+
+    original = evidence_section.generate_from_evidence
+
+    def flaky(section_id, user, **kwargs):
+        if section_id == cover['id']:
+            raise ValueError('模型成章失败：模拟单章异常')
+        return original(section_id, user, **kwargs)
+
+    monkeypatch.setattr(evidence_section, 'generate_from_evidence', flaky)
+    result = _run_job(job['id'])
+    assert result['summary'] == {
+        'planned': 2, 'total': 2, 'generated': 1, 'skipped': 0, 'failed': 1,
+    }
+    assert result['failed'][0]['section_id'] == cover['id']
+    assert '模拟单章异常' in result['failed'][0]['error']
+    assert result['generated'][0]['section_id'] == qualification['id']
+
+    refreshed = client.get(f'/v1/bid-versions/{bid["id"]}').json()
+    cover_section = next(item for item in refreshed['sections'] if item['id'] == cover['id'])
+    qualification_section = next(
+        item for item in refreshed['sections'] if item['id'] == qualification['id']
+    )
+    assert cover_section['body_markdown'] == ''
+    assert '【待补充】' in qualification_section['body_markdown']
+
+    # A follow-up batch naturally picks up only the still-empty failed chapter.
+    follow = _start_batch(client, bid['id'], key=uuid4().hex)
+    assert follow.status_code == 202, follow.text
+    follow_targets = [
+        item['section_id'] for item in follow.json()['job']['options']['targets']
+    ]
+    assert cover['id'] in follow_targets
+    assert qualification['id'] not in follow_targets
+
+
+def test_batch_generation_overwrite_and_llm_validation(client, monkeypatch):
+    _project_id, _version_id, bid = _seed(client)
+    for item in bid['sections']:
+        saved = client.patch(
+            f'/v1/bid-sections/{item["id"]}',
+            json={'body_markdown': f'人工正文：{item["title"]}'},
+        )
+        assert saved.status_code == 200, saved.text
+
+    blocked = _start_batch(client, bid['id'])
+    assert blocked.status_code == 400
+    assert '没有可生成' in blocked.json()['detail']
+
+    no_key = _start_batch(
+        client,
+        bid['id'],
+        body={'scope': 'all', 'overwrite': True, 'use_llm': True},
+    )
+    assert no_key.status_code == 400
+    assert 'LLM_API_KEY' in no_key.json()['detail']
+
+    bad_section = _start_batch(
+        client,
+        bid['id'],
+        body={'scope': 'all', 'overwrite': True, 'section_ids': ['sec_missing']},
+    )
+    assert bad_section.status_code == 400
+    assert '不属于当前标书版本' in bad_section.json()['detail']
+
+    monkeypatch.setenv('LLM_API_KEY', 'test-key-only')
+    monkeypatch.setattr(
+        evidence_section,
+        'draft_section_with_llm',
+        lambda title, evidence, llm: f'## {title}\n\n模型改写正文。【待补充】',
+    )
+    monkeypatch.setattr(
+        evidence_section,
+        'compose_section_body',
+        lambda title, evidence, use_llm=False: (
+            f'## {title}\n\n模型改写正文：use_llm={use_llm}。【待补充】'
+        ),
+    )
+    chosen = _section(bid, 'technical')
+    created = _start_batch(
+        client,
+        bid['id'],
+        body={
+            'scope': 'all', 'overwrite': True, 'use_llm': True,
+            'section_ids': [chosen['id']],
+        },
+    )
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+    assert job['options']['targets'][0]['overwrite'] is True
+    result = _run_job(job['id'])
+    assert result['summary']['generated'] == 1
+    assert result['use_llm'] is True
+
+    refreshed = client.get(f'/v1/bid-versions/{bid["id"]}').json()
+    section = next(item for item in refreshed['sections'] if item['id'] == chosen['id'])
+    assert '模型改写正文：use_llm=True' in section['body_markdown']
+    versions = client.get(f'/v1/bid-sections/{chosen["id"]}/versions').json()['versions']
+    assert versions[0]['change_source'] == 'llm_generate'
+    assert versions[1]['change_source'] == 'manual'
+    assert versions[0]['job_id'] == job['id']
+
+
+def test_batch_generation_cancel_between_chapters(client, monkeypatch):
+    _project_id, _version_id, bid = _seed(client)
+    qualification = _section(bid, 'qualification')
+    cover = _section(bid, 'cover')
+    created = _start_batch(
+        client,
+        bid['id'],
+        body={'section_ids': [cover['id'], qualification['id']]},
+    )
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+    original = evidence_section.generate_from_evidence
+    calls = []
+
+    def cancel_after_first(section_id, user, **kwargs):
+        calls.append(section_id)
+        result = original(section_id, user, **kwargs)
+        jobs.cancel_job(job['id'], USER)
+        return result
+
+    monkeypatch.setattr(evidence_section, 'generate_from_evidence', cancel_after_first)
+    claimed = jobs.claim_job(job['id'])
+    assert claimed is not None
+    assert section_jobs.execute_job(job['id'], claimed['lease_token']) is False
+    assert calls == [cover['id']]
+    assert jobs.get_job(job['id'], USER)['status'] == 'cancelling'
+
+    # The worker supervisor reaps an exited attempt through the same fail path.
+    jobs.fail(job['id'], claimed['lease_token'], 'cancelled', '章节生成已取消', True)
+    assert jobs.get_job(job['id'], USER)['status'] == 'cancelled'
+    refreshed = client.get(f'/v1/bid-versions/{bid["id"]}').json()
+    qualification_section = next(
+        item for item in refreshed['sections'] if item['id'] == qualification['id']
+    )
+    assert qualification_section['body_markdown'] == ''
+
+
+def test_worker_run_attempt_dispatches_section_generation(monkeypatch):
+    from bid_agent import worker
+
+    calls = []
+
+    class NoopThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(worker.threading, 'Thread', NoopThread)
+    monkeypatch.setattr(
+        worker.jobs,
+        'owned_job',
+        lambda job_id, token: {'id': job_id, 'kind': 'section_generation', 'status': 'running'},
+    )
+    monkeypatch.setattr(
+        section_jobs,
+        'execute_job',
+        lambda job_id, lease_token: calls.append((job_id, lease_token)) or True,
+    )
+    worker.run_attempt('job_section', 'lease_section')
+    assert calls == [('job_section', 'lease_section')]
+
+
+def test_sqlite_v10_migration_is_idempotent_and_backfills_history(tmp_path):
+    import sqlite3
+
+    from bid_agent.infrastructure.database import init_database
+    from bid_agent.repositories.platform import init_platform_schema
+
+    path = tmp_path / 'v10.db'
+    init_database(path)
+    init_platform_schema(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 10
+        conn.execute("INSERT INTO users VALUES('local','__local__','disabled',1,'2026-12-16')")
+        conn.execute(
+            "INSERT INTO projects(id,project_name,created_at,updated_at) VALUES('prj','旧项目','2026-12-16','2026-12-16')"
+        )
+        conn.execute(
+            "INSERT INTO bid_versions(id,project_id,title,outline_markdown,outline_json,score_coverage_json,created_by,created_at)"
+            " VALUES('bid','prj','目录','','{}','{}','local','2026-12-16')"
+        )
+        conn.execute(
+            "INSERT INTO bid_sections(id,bid_version_id,section_key,title,level,sort_order,body_markdown,updated_at,updated_by)"
+            " VALUES('sec','bid','technical','技术响应',1,0,'旧库已有正文', '2026-12-16','local')"
+        )
+    init_platform_schema(path)
+    init_platform_schema(path)
+    with sqlite3.connect(path) as conn:
+        versions = conn.execute(
+            'SELECT version,change_source,body_markdown,created_by FROM bid_section_versions WHERE section_id=?',
+            ('sec',),
+        ).fetchall()
+        assert versions == [(1, 'migration_backfill', '旧库已有正文', 'local')]
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO bid_section_versions(id,section_id,bid_version_id,version,title,body_markdown,change_source,created_at)"
+                " VALUES('ssv_bad','sec','bid',2,'标题','正文','unknown','2026-12-16')"
+            )
+
+
+def test_postgres_alembic_heads_match_schema_revision():
+    import importlib.util
+    from pathlib import Path
+
+    from bid_agent.infrastructure import db_connection
+
+    versions_dir = Path(__file__).resolve().parents[1] / 'deploy' / 'postgres' / 'versions'
+    revisions = {}
+    for path in sorted(versions_dir.glob('b08_*.py')):
+        spec = importlib.util.spec_from_file_location(path.stem, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        revisions[module.revision] = module.down_revision
+    heads = set(revisions) - set(revisions.values())
+    assert heads == {db_connection.SCHEMA_REVISION}
+    assert revisions['b08_0002'] == 'b08_0001'
+
+
+def test_export_uses_current_section_body_not_history(client):
+    project_id, version_id, bid = _seed(client)
+    technical = _section(bid, 'technical')
+    first = client.patch(
+        f'/v1/bid-sections/{technical["id"]}',
+        json={'body_markdown': '历史快照正文：【旧稿不应导出】', 'mark_generate_gate': True},
+    ).json()
+    second = client.patch(
+        f'/v1/bid-sections/{technical["id"]}',
+        json={'body_markdown': '当前正文：【最新稿应导出】', 'mark_generate_gate': True},
+    ).json()
+    assert first['version'] == 1 and second['version'] == 2
+
+    _approve_review_and_pass_check(client, project_id, bid['id'], version_id)
+    exported = client.post(
+        f'/v1/projects/{project_id}/export-jobs',
+        json={'bid_version_id': bid['id']},
+    )
+    assert exported.status_code == 202, exported.text
+    from bid_agent.services.export_jobs import execute_job
+
+    job = exported.json()['job']
+    claimed = jobs.claim_job(job['id'])
+    assert claimed is not None
+    assert execute_job(job['id'], claimed['lease_token'])
+    result = jobs.get_result(job['id'], USER)
+    artifact = result['artifact']
+    path = object_store.path(artifact['object_key'])
+    exported_doc = Document(str(path))
+    text = '\n'.join(paragraph.text for paragraph in exported_doc.paragraphs)
+    assert '最新稿应导出' in text
+    assert '旧稿不应导出' not in text

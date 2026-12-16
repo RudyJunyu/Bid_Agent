@@ -1,7 +1,8 @@
 """Bid outline versions, section edits, and DOCX export."""
 from pathlib import Path
+from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -9,7 +10,8 @@ from bid_agent.core.identity import Principal
 from bid_agent.core.security import current_user
 from bid_agent.infrastructure.object_store import object_store
 from bid_agent.repositories import bids, exports
-from bid_agent.services import bid_export, bid_outline, bid_sections, evidence_section
+from bid_agent.repositories.platform import ConflictError, ForbiddenError, NotFoundError
+from bid_agent.services import bid_export, bid_outline, bid_sections, evidence_section, section_jobs
 
 router = APIRouter(prefix='/v1', tags=['bids'])
 
@@ -33,6 +35,14 @@ class GenerateEvidenceBody(BaseModel):
     overwrite: bool = False
     mark_generate_gate: bool = True
     use_llm: bool = False
+
+
+class SectionGenerationBody(BaseModel):
+    section_ids: list[str] = Field(default_factory=list, max_length=200)
+    scope: Literal['empty_or_mapped', 'all'] = 'empty_or_mapped'
+    overwrite: bool = False
+    use_llm: bool = False
+    mark_generate_gate: bool = True
 
 
 class ExportBody(BaseModel):
@@ -133,6 +143,56 @@ def generate_section_from_evidence(
             mark_generate_gate=payload.mark_generate_gate,
             use_llm=payload.use_llm,
         )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get('/bid-sections/{section_id}/versions')
+def list_section_versions(section_id: str, user: Principal = Depends(current_user)):
+    return {'section_id': section_id, 'versions': bids.list_section_versions(section_id, user)}
+
+
+@router.get('/bid-section-versions/{version_id}')
+def get_section_version(version_id: str, user: Principal = Depends(current_user)):
+    return bids.get_section_version(version_id, user)
+
+
+@router.post('/bid-sections/{section_id}/restore-version/{version_id}')
+def restore_section_version(
+    section_id: str,
+    version_id: str,
+    user: Principal = Depends(current_user),
+):
+    try:
+        return bid_sections.restore_version(section_id, version_id, user)
+    except (NotFoundError, ConflictError, ForbiddenError):
+        raise
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post('/bid-versions/{bid_version_id}/section-generation-jobs', status_code=202)
+def create_section_generation_job(
+    bid_version_id: str,
+    body: SectionGenerationBody | None = None,
+    idempotency_key: str = Header(min_length=1, max_length=128, alias='Idempotency-Key'),
+    user: Principal = Depends(current_user),
+):
+    payload = body or SectionGenerationBody()
+    try:
+        job = section_jobs.start(
+            bid_version_id,
+            user,
+            section_ids=payload.section_ids,
+            scope=payload.scope,
+            overwrite=payload.overwrite,
+            use_llm=payload.use_llm,
+            mark_generate_gate=payload.mark_generate_gate,
+            idempotency_key=idempotency_key,
+        )
+        return {'job': job}
+    except (NotFoundError, ConflictError, ForbiddenError):
+        raise
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 

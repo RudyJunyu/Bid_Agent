@@ -60,8 +60,8 @@ def transfer(source_path: Path, objects_root: Path, *, apply=False, writers_stop
             raise ValueError('SQLite integrity_check failed')
         if source.execute('PRAGMA foreign_key_check').fetchone():
             raise ValueError('SQLite foreign_key_check failed')
-        if source.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] != 9:
-            raise ValueError('Source must be upgraded to SQLite platform v9 before transfer')
+        if source.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] != 10:
+            raise ValueError('Source must be upgraded to SQLite platform v10 before transfer')
         if source.execute("SELECT 1 FROM jobs WHERE status IN ('running','cancelling') LIMIT 1").fetchone():
             raise ValueError('Source still has running/cancelling jobs; drain or recover them before taking the final backup')
         tables = [row[0] for row in source.execute(

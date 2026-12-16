@@ -1,6 +1,6 @@
 # 投标闭环骨架：闸门／目录／章节／矩阵／资产／检索／成章／审查／导出
 
-版本：2026-11-18，审查闸门补充于 2026-11-30，导出与占位正文补充于 2026-12-01，统一后台任务补充于 2026-12-14，LLM 用量统计与 MinerU 下载重试补充于 2026-12-16。在 0.3.0（B01–B07 草案）之上，工作台具备「要求确认 → 企业资产 → 目录 → 章节／证据成章 → 响应矩阵 → 审查审批 → 模板化 DOCX／可选 PDF」闭环骨架。支持 SQLite platform v9 与 PostgreSQL Alembic `b08_0001`；生产切流按 [B08](b08-postgres.md) 执行。2026-11-30 起，章节正文实际变化会使该标书版本的审查批准失效，并重新打开 check。没有审查批准的标书版本不能导出。只含【待补充】的占位正文不算已起草，强制项不会因此被审查跳过。2026-12-14 起，LLM 精抽与导出统一进入数据库任务，由同一 Worker 执行。2026-12-16 起，`LLM_Invoke` 的同步／异步与 JSON 调用均累加 token 用量（含流式 usage 块）；MinerU 结果包下载对连接错误、SSL EOF 与 429／5xx 最多重试 3 次，4xx 客户端错误不重试。
+版本：2026-11-18，审查闸门补充于 2026-11-30，导出与占位正文补充于 2026-12-01，统一后台任务补充于 2026-12-14，LLM 用量统计与 MinerU 下载重试补充于 2026-12-16，章节版本与批量生成补充于 2026-12-16。在 0.3.0（B01–B07 草案）之上，工作台具备「要求确认 → 企业资产 → 目录 → 章节／证据成章 → 响应矩阵 → 审查审批 → 模板化 DOCX／可选 PDF」闭环骨架。支持 SQLite platform v10 与 PostgreSQL Alembic `b08_0002`；生产切流按 [B08](b08-postgres.md) 执行。2026-11-30 起，章节正文实际变化会使该标书版本的审查批准失效，并重新打开 check。没有审查批准的标书版本不能导出。只含【待补充】的占位正文不算已起草，强制项不会因此被审查跳过。2026-12-14 起，LLM 精抽与导出统一进入数据库任务，由同一 Worker 执行。2026-12-16 起，`LLM_Invoke` 的同步／异步与 JSON 调用均累加 token 用量（含流式 usage 块）；MinerU 结果包下载对连接错误、SSL EOF 与 429／5xx 最多重试 3 次，4xx 客户端错误不重试。同日章节每次实际变化写入不可变 `bid_section_versions` 快照，支持历史查看、对比与新版本恢复；批量章节生成作为 `section_generation` 数据库任务由同一 Worker 逐章执行，默认跳过已有实质正文和人工 responded／waived 章节。
 
 ## 1. 能力与落点
 
@@ -11,10 +11,12 @@
 | 响应矩阵（B13） | `response_matrix`／`requirement_responses` | 可提示可用／过期企业资产 |
 | 企业资产（B09） | `enterprise_assets` 等 | 过期不可用于生成 |
 | 证据检索（B10） | `evidence_search`／`index_versions` | 项目内关键词；Recall@K |
-| 证据成章（B12） | `evidence_section` | 规则拼装；无依据标【待补充】；暂关 LLM |
+| 证据成章（B12） | `evidence_section` | `collect_evidence`／`compose_section_body`／`generate_from_evidence` 分层；规则拼装或可选模型改写；无依据标【待补充】 |
+| 章节版本（B11） | `bid_section_versions`／`repositories/bids.py`／`services/bid_sections.py` | 每次标题或正文实际变化写入不可变快照；列表／详情／恢复；恢复生成新版本并沿用批准失效逻辑 |
+| 章节批量生成 | `services/section_jobs.py` | `kind=section_generation`；排队时确定 targets／skipped；逐章进度、单章失败隔离、结果汇总 |
 | 审查审批（B15） | `compliance_*`／`audit_logs` | 高风险必填备注；任务批准。标题或正文变化、发现状态变更后，该标书版本的批准失效，check 需重新通过 |
-| 导出模板（B14） | `export_templates`／`docx_export`／`pdf_convert` | full／technical／commercial／dark_technical；页码／目录／附录；可选 LibreOffice PDF |
-| 统一后台任务 | `repositories/jobs.py`／`refine_jobs.py`／`export_jobs.py` | `kind=parse/requirement_refine/export`；精抽和导出返回 202；非解析结果存成功任务事件；导出排队前与执行前均校验闸门 |
+| 导出模板（B14） | `export_templates`／`docx_export`／`pdf_convert` | full／technical／commercial／dark_technical；页码／目录／附录；可选 LibreOffice PDF；始终导出当前已保存正文 |
+| 统一后台任务 | `repositories/jobs.py`／`refine_jobs.py`／`export_jobs.py`／`section_jobs.py` | `kind=parse/requirement_refine/export/section_generation`；精抽、导出和章节批量生成返回 202；非解析结果存成功任务事件；导出排队前与执行前均校验闸门 |
 | 运维演练（B16） | `scripts/drill_*`、`docs/operations/drills.md` | 备份哈希／健康延迟探测，非生产 RTO 签字 |
 | MinerU 状态 | `/v1/integrations/mineru` | 只读／探活 |
 
@@ -42,15 +44,24 @@ POST /api/v1/projects/{id}/retrieval-eval
 {"k":10,"cases":[{"query":"...","relevant_ids":["req:..."]}]}
 POST /api/v1/bid-sections/{id}/generate-from-evidence
 {"overwrite":true,"mark_generate_gate":true,"use_llm":false}
+GET  /api/v1/bid-sections/{id}/versions
+GET  /api/v1/bid-section-versions/{version_id}
+POST /api/v1/bid-sections/{id}/restore-version/{version_id}
+POST /api/v1/bid-versions/{id}/section-generation-jobs
+Idempotency-Key: <request key>
+{"section_ids":[],"scope":"empty_or_mapped","overwrite":false,"use_llm":false,"mark_generate_gate":true}
 ```
 
-## 5. 精抽与导出任务协议
+## 5. 精抽、导出与章节生成任务协议
 
 - `POST /v1/document-versions/{id}/requirements/extract` 在 `use_llm=true` 时返回数据库任务的 `queued/running` 状态；同一文档版本的活动精抽会复用，不再创建私有线程或本机 JSON 状态文件。
 - `POST /v1/projects/{id}/export-jobs` 成功排队返回 202 与 `{job}`。请求可携带 `document_version_id` 和 `request_id`，服务会校验标书、文档版本与项目归属。
 - 导出在排队前同步校验闸门，失败仍直接返回 400；Worker 执行前再次校验，防止排队期间正文或审批变化绕过检查。
-- `GET /v1/jobs/{id}/result` 对解析任务读取 `parsed_documents`，对精抽／导出任务读取成功事件中的小型结果；下载仍走原有鉴权导出记录接口。
+- `POST /v1/bid-versions/{id}/section-generation-jobs` 返回 202 与 `{job}`，必须携带 `Idempotency-Key`。排队时把 `targets` 与 `skipped` 固化进任务选项：默认 `scope=empty_or_mapped` 只生成空章节或仅占位章节，跳过已有实质正文（`has_body`）与人工 `responded/waived` 关联章节（`human_finalized`）；只有显式 `overwrite=true`（通常配合 `scope=all`）才允许覆盖。`use_llm=true` 在排队前检查 `LLM_API_KEY`。同一标书版本存在其他活动生成任务时返回 409；相同幂等键重放返回同一任务。
+- 章节生成由 Worker 逐章执行，进度阶段为 `section_generating`（事件带逐章 message），每章仍走现有租约／心跳／硬超时／协作取消状态机。单章异常被隔离并记入结果 `failed`；结果包含 `generated`、`skipped`、`failed` 与 `summary`。部分失败的任务仍可为 `succeeded`，后续批次会自动只挑仍未写的空章节；`overwrite=true` 的批次重跑会重新覆盖目标章节。
+- `GET /v1/jobs/{id}/result` 对解析任务读取 `parsed_documents`，对精抽／导出／章节生成任务读取成功事件中的小型结果；下载仍走原有鉴权导出记录接口。
+- 章节版本：`update_section` 在标题或正文实际变化时于同一事务追加 `bid_section_versions`（`change_source=manual/rule_generate/llm_generate/restore/seed_placeholder/migration_backfill`），相同内容重复保存不产生版本。恢复历史版本通过现有保存链写入新版本，不物理回滚；同样会撤回该标书版本的审查批准并重新打开 check。现有 v9 有正文的章节在升级 SQLite platform v10／Alembic `b08_0002` 时补一条 `version=1` 的 `migration_backfill` 快照。DOCX 导出始终读取 `bid_sections` 当前正文，不读历史快照或任务中间态。
 
 ## 6. 验证
 
-见 [verification](../verification.md) 与 `tests/test_retrieval_and_evidence.py`、`tests/test_export_templates.py`、`tests/test_bid_pipeline.py`。
+见 [verification](../verification.md) 与 `tests/test_retrieval_and_evidence.py`、`tests/test_export_templates.py`、`tests/test_bid_pipeline.py`、`tests/test_section_history_and_jobs.py`。

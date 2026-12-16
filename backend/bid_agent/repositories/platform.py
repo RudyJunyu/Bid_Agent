@@ -352,6 +352,63 @@ def init_platform_schema(db_path: Path = DB_PATH) -> None:
             ON index_versions(project_id, built_at);
         ''')
         conn.execute('INSERT OR IGNORE INTO platform_migrations(version,applied_at) VALUES(9,?)', (now(),))
+        # B11+/B12+ draft: immutable section version snapshots for edit history and restore.
+        conn.executescript('''
+        CREATE TABLE IF NOT EXISTS bid_section_versions (
+            id TEXT PRIMARY KEY,
+            section_id TEXT NOT NULL REFERENCES bid_sections(id) ON DELETE CASCADE,
+            bid_version_id TEXT NOT NULL REFERENCES bid_versions(id) ON DELETE CASCADE,
+            version INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            body_markdown TEXT NOT NULL,
+            change_source TEXT NOT NULL DEFAULT 'manual'
+                CHECK(change_source IN (
+                    'manual','rule_generate','llm_generate','restore',
+                    'seed_placeholder','migration_backfill'
+                )),
+            job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+            restored_from_version_id TEXT REFERENCES bid_section_versions(id) ON DELETE SET NULL,
+            created_by TEXT REFERENCES users(id),
+            created_at TEXT NOT NULL,
+            UNIQUE(section_id, version)
+        );
+        CREATE INDEX IF NOT EXISTS ix_bid_section_versions_section
+            ON bid_section_versions(section_id, version);
+        ''')
+        _backfill_section_versions(conn)
+        conn.execute('INSERT OR IGNORE INTO platform_migrations(version,applied_at) VALUES(10,?)', (now(),))
+
+
+def _backfill_section_versions(conn) -> None:
+    """Give sections that predate v10 a first snapshot so history is never empty."""
+    rows = conn.execute(
+        '''SELECT s.id,s.bid_version_id,s.title,s.body_markdown,s.updated_at,s.updated_by
+           FROM bid_sections s
+           WHERE TRIM(COALESCE(s.body_markdown,''))!=''
+             AND NOT EXISTS (SELECT 1 FROM bid_section_versions v WHERE v.section_id=s.id)
+           ORDER BY s.bid_version_id,s.sort_order,s.id'''
+    ).fetchall()
+    timestamp = now()
+    for row in rows:
+        conn.execute(
+            '''INSERT INTO bid_section_versions(
+                id,section_id,bid_version_id,version,title,body_markdown,change_source,
+                job_id,restored_from_version_id,created_by,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
+            (
+                new_id('ssv'),
+                row[0] if isinstance(row, tuple) else row['id'],
+                row[1] if isinstance(row, tuple) else row['bid_version_id'],
+                1,
+                row[2] if isinstance(row, tuple) else row['title'],
+                row[3] if isinstance(row, tuple) else row['body_markdown'],
+                'migration_backfill',
+                None,
+                None,
+                row[5] if isinstance(row, tuple) else row['updated_by'],
+                (row[4] if isinstance(row, tuple) else row['updated_at']) or timestamp,
+            ),
+        )
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:

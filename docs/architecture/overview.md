@@ -24,7 +24,7 @@ flowchart LR
   DB --> Worker[worker：数据库轮询认领]
   Worker --> Originals
   Worker -->|结果 / 状态 / 事件| DB
-  Worker --> Tasks[解析 / 要求精抽 / DOCX 与可选 PDF 导出]
+  Worker --> Tasks[解析 / 要求精抽 / DOCX 与可选 PDF 导出 / 章节批量生成]
   API --> Legacy[旧分析 / 知识库 / 检索 / 标书工具]
   Legacy --> DB
   Legacy --> Models[可选 LLM / Chroma / 本地模型]
@@ -40,7 +40,7 @@ FastAPI 使用单进程，Worker 是独立进程且同一时间只跑一个后�
 |---|---|---|
 | `api/routes` | 参数、HTTP 返回、文档上传、项目与知识库入口 | 新业务规则进入 service；路由不写新 SQL |
 | `schemas` | Pydantic 请求／响应 | 输入上限、业务枚举、版本兼容集中定义 |
-| `services` | 统一分析引擎、后台任务编排、证据检索与投标闭环 | HTTP 只负责协议适配；解析／精抽／导出共用数据库任务 |
+| `services` | 统一分析引擎、后台任务编排、证据检索与投标闭环 | HTTP 只负责协议适配；解析／精抽／导出／章节生成共用数据库任务 |
 | `repositories` | 项目、知识库、权限、版本、任务和 outbox 数据访问 | 经 db_connection 统一选择 SQLite／PostgreSQL，禁止业务旁路直连 |
 | `parsing` | 文档格式识别、PDF／Word 解析、图像信息 | 产出统一 ParsedDocument，不直接调用页面逻辑 |
 | `analysis` | 规则候选、Prompt、JSON Schema、清洗、预筛 | 证据引用与业务字段分开，不将推测写成事实 |
@@ -64,7 +64,7 @@ FastAPI 使用单进程，Worker 是独立进程且同一时间只跑一个后�
 3. Worker 校验原件哈希，解析并规范化为 ParsedDocument；状态、结果与事件持久化。
 4. 页面优先通过 SSE 接收任务事件，断流时仅对活动任务做低频轮询；任务进入终态后再刷新相关业务链。可按版本下载原件、查看结果与 Markdown，成功结果可交接给管理员旧工具。
 5. 失联租约与从未被认领的任务都由 Worker 的恢复扫描重新排队；新版本不会覆盖旧结果。
-6. B07 要求清单抽取／确认后，经 `project_stages` 闸门进入目录、章节、资产、检索、矩阵、审查审批及导出，详见 [bid-pipeline](../implementation/bid-pipeline.md)。B08 已具备双库运行、逐表校验迁移和独立恢复验证，正式生产切流与 B16 容量签字仍未执行。
+6. B07 要求清单抽取／确认后，经 `project_stages` 闸门进入目录、章节、资产、检索、矩阵、审查审批及导出，详见 [bid-pipeline](../implementation/bid-pipeline.md)。章节正文每次实际变化写入 `bid_section_versions` 不可变快照，可查看历史、行级对比并以新版本恢复；批量章节生成作为 `section_generation` 数据库任务由 Worker 逐章执行（默认跳过已有实质正文和人工 responded／waived 章节），单章失败隔离并汇总结果。B08 已具备双库运行、逐表校验迁移和独立恢复验证（当前 SQLite v10／Alembic `b08_0002`），正式生产切流与 B16 容量签字仍未执行。
 
 ### 保留的旧分析入口
 

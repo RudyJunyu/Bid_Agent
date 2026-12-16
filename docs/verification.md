@@ -1,5 +1,13 @@
 # 0.3.0 验证记录
 
+## 2026-12-16 15:54：章节历史版本与批量生成任务
+
+- **数据迁移**：SQLite `platform_migrations` 升至 v10（新增 `bid_section_versions`，对已有正文的章节回填 `version=1`、`change_source=migration_backfill`）；PostgreSQL 新增 Alembic revision `b08_0002`（`down_revision=b08_0001`），`SCHEMA_REVISION=b08_0002`，`postgres_transfer` 源库版本门槛改为 v10。迁移幂等与非法 `change_source` 被 CHECK 约束拒绝由单测覆盖。
+- **新增回归**（`tests/test_section_history_and_jobs.py` 11 项）：保存章节生成版本、重复保存不产生版本；恢复历史版本生成新版本并撤回审查批准／重新打开 check，重复恢复无变更；viewer 只读、恢复被拒、跨项目与错配版本 404；批量生成跳过已有实质正文与人工 `responded` 行（占位草稿可作为空章节生成）；幂等键重放复用任务、同标书活动任务冲突返回 409；单章异常被隔离并在结果中记录，后续批次只补空章节；`overwrite=true`＋`use_llm=true` 覆盖生成且版本来源为 `llm_generate`；逐章取消返回 `cancelling` 并可由既有 fail 路径收口为 `cancelled`；Worker 分发 `section_generation`；Alembic head 与 `SCHEMA_REVISION` 一致；导出 DOCX 只含当前正文、不含历史快照。
+- **结果**：SQLite 全量 `python -m pytest -q` 为 **119 passed、4 skipped**（2026-12-16）。4 个跳过项仍为需 `BID_TEST_DATABASE_URL` 的真实 PostgreSQL 集成测试；本机 Docker 引擎不可用，**未在 PostgreSQL 上实际执行 b08_0002 迁移**。`ruff check backend tests scripts` 通过；`node --check frontend/web/*.js` 通过。
+- **未覆盖**：未用真实浏览器点击验证工作台新增的批量生成按钮、章节历史抽屉、版本对比与恢复交互；未调用真实 LLM 做批量章节生成（模型路径通过 monkeypatch 覆盖）；未在 PostgreSQL 集成环境重跑全量 119 项。
+- **已知限制**：`jobs.document_version_id` 仍为 NOT NULL，章节生成任务绑定标书版本关联的招标文档版本，未关联文档版本的标书版本会被 400 拒绝；同一标书版本同一时间只允许一个活动生成任务；`overwrite=true` 的批量任务重试／重跑会重新覆盖全部目标章节；批量生成结果只记录章节版本与占位数量，不自动重跑失败章节，需再提交一批（空章节会自然被再次选中）。
+
 ## 2026-12-16 14:56：LLM 用量统计补齐与 MinerU 下载重试
 
 - `LLM_Invoke` 的 `think_json`、`athink`、`athink_json` 现调用 `_record_usage`；流式路径（`think`／`athink`／`astream`）逐块取 `usage` 并跳过 `choices` 为空的尾块。
@@ -348,4 +356,5 @@ python scripts/eval_requirement_recall.py \
 - 冷备副本可通过 `drill_recovery` 校验清单哈希；完整导入新卷切流与生产恢复／容量目标仍未签字。
 - PostgreSQL 正式生产切流、S3 真实桶、独立 PDF Worker、完整标书协同编辑仍属后续。B08／B10／B12／B16 均为草稿骨架或 SQLite 先行能力，不等于方案级全部验收完成。同步模板化 DOCX、闸门、章节、矩阵、审查、资产、关键词检索与证据成章已有 API 回归，不等于人工视觉黄金样本、多级会签、多租户隔离与业务签字。B07 规则／hybrid 精抽、要求清单 UI 与安阳单样本召回已有记录，不等于方案级字段验收完成。旧分析长请求仍未迁入可恢复后台任务；LLM 精抽与导出已于 2026-12-14 迁入数据库任务并由同一 Worker 执行，但容器级 Worker 强杀恢复未做。
 - 账号找回／重置、成员撤销、统一业务审计、企业级多租户与生产安全加固尚未完成；单点登录已有可开关的 OIDC 实现，但尚未用真实身份提供商联调。独立账号管理页面仍未提供，成员权限分配走接口。
-- Electron 安装包未构建。GitHub Actions 已执行并通过（2026-12-15 运行 `49351618742` 的 `postgres` 与 `test` 均绿；之后新增 4 条回归仅在本地通过，最新推送结果以工作流页面为准）。CI 保留仓库原有回归、静态检查、Compose 启动和直接 HTTP 健康检查，不依赖未提交的验证脚本。
+- Electron 安装包未构建。GitHub Actions 已执行并通过（2026-12-15 运行 `49351618742` 的 `postgres` 与 `test` 均绿；之后新增回归仅在本地通过，最新推送结果以工作流页面为准）。CI 保留仓库原有回归、静态检查、Compose 启动和直接 HTTP 健康检查，不依赖未提交的验证脚本。
+- 2026-12-16 章节版本／批量生成：SQLite v10 迁移、11 条新增回归与静态检查通过；PostgreSQL `b08_0002` 未在真实测试库实跑（本机 Docker 引擎不可用），工作台批量生成、历史对比与恢复未做浏览器点击验收，真实 LLM 批量生成未调用；需按 CI `postgres` job 或隔离 PostgreSQL 栈补验后再宣称 PostgreSQL 路径通过。

@@ -118,6 +118,9 @@ def run_attempt(job_id, token):
     elif kind == 'export':
         from bid_agent.services.export_jobs import execute_job
         execute_job(job_id, lease_token=token)
+    elif kind == 'section_generation':
+        from bid_agent.services.section_jobs import execute_job
+        execute_job(job_id, lease_token=token)
     else:
         raise ValueError(f'未知任务类型：{kind}')
 

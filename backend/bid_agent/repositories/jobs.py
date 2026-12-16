@@ -30,6 +30,37 @@ def public_job(row) -> dict:
     return result
 
 
+def _create_job_in_conn(
+    conn,
+    project_id: str,
+    document_version_id: str,
+    kind: str,
+    options: dict,
+    idempotency_key: str,
+    user,
+) -> tuple[dict, bool]:
+    request_content = {'version_id': document_version_id, 'options': options}
+    if kind != 'parse':
+        request_content['kind'] = kind
+    canonical = json.dumps(request_content, sort_keys=True, separators=(',', ':'))
+    digest = hashlib.sha256(canonical.encode()).hexdigest()
+    check_access(conn, project_id, user, write=True)
+    existing = conn.execute('SELECT * FROM jobs WHERE project_id=? AND idempotency_key=?',
+                            (project_id, idempotency_key)).fetchone()
+    if existing:
+        if existing['request_hash'] != digest:
+            raise ConflictError('幂等键已用于不同的任务参数或文档版本')
+        return public_job(existing), False
+    job_id, timestamp = new_id('job'), now()
+    conn.execute('''INSERT INTO jobs(id,project_id,document_version_id,kind,status,options_json,idempotency_key,
+        request_hash,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
+        (job_id, project_id, document_version_id, kind, 'queued', json.dumps(options), idempotency_key, digest, user.id, timestamp, timestamp))
+    _event(conn, job_id, 'queued', status='queued', progress=0)
+    # A database rollback also removes the message. Publish only after this transaction commits.
+    _enqueue(conn, job_id)
+    return public_job(conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()), True
+
+
 def create_job(
     version_id: str,
     options: dict,
@@ -38,32 +69,45 @@ def create_job(
     *,
     kind: str = 'parse',
 ) -> tuple[dict, bool]:
-    request_content = {'version_id': version_id, 'options': options}
-    if kind != 'parse':
-        request_content['kind'] = kind
-    canonical = json.dumps(request_content, sort_keys=True, separators=(',', ':'))
-    digest = hashlib.sha256(canonical.encode()).hexdigest()
     with transaction(immediate=True) as conn:
         version = conn.execute('''SELECT d.project_id FROM document_versions v JOIN documents d ON d.id=v.document_id
             WHERE v.id=?''', (version_id,)).fetchone()
         if not version:
             raise NotFoundError('文档版本不存在')
-        project_id = version['project_id']
-        check_access(conn, project_id, user, write=True)
-        existing = conn.execute('SELECT * FROM jobs WHERE project_id=? AND idempotency_key=?',
-                                (project_id, idempotency_key)).fetchone()
-        if existing:
-            if existing['request_hash'] != digest:
-                raise ConflictError('幂等键已用于不同的任务参数或文档版本')
-            return public_job(existing), False
-        job_id, timestamp = new_id('job'), now()
-        conn.execute('''INSERT INTO jobs(id,project_id,document_version_id,kind,status,options_json,idempotency_key,
-            request_hash,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
-            (job_id, project_id, version_id, kind, 'queued', json.dumps(options), idempotency_key, digest, user.id, timestamp, timestamp))
-        _event(conn, job_id, 'queued', status='queued', progress=0)
-        # A database rollback also removes the message. Publish only after this transaction commits.
-        _enqueue(conn, job_id)
-        return public_job(conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()), True
+        return _create_job_in_conn(
+            conn, version['project_id'], version_id, kind, options, idempotency_key, user,
+        )
+
+
+def create_project_job(
+    project_id: str,
+    document_version_id: str,
+    kind: str,
+    options: dict,
+    idempotency_key: str,
+    user,
+) -> tuple[dict, bool]:
+    """Create a project-scoped job (e.g. section generation) bound to an owning document version."""
+    with transaction(immediate=True) as conn:
+        version = conn.execute('''SELECT dv.id FROM document_versions dv
+            JOIN documents d ON d.id=dv.document_id
+            WHERE dv.id=? AND d.project_id=?''', (document_version_id, project_id)).fetchone()
+        if not version:
+            raise NotFoundError('文档版本不存在或不属于当前项目')
+        return _create_job_in_conn(
+            conn, project_id, document_version_id, kind, options, idempotency_key, user,
+        )
+
+
+def active_jobs(project_id: str, kind: str) -> list[dict]:
+    with transaction() as conn:
+        rows = conn.execute(
+            '''SELECT * FROM jobs WHERE project_id=? AND kind=?
+               AND status IN ('queued','running','retry_wait','cancelling')
+               ORDER BY created_at DESC''',
+            (project_id, kind),
+        ).fetchall()
+        return [public_job(row) for row in rows]
 
 
 def get_job(job_id: str, user, *, write=False) -> dict:
@@ -199,12 +243,15 @@ def heartbeat(job_id: str, token: str) -> bool:
         return result.rowcount == 1
 
 
-def progress(job_id: str, token: str, percent: int, stage: str) -> None:
+def progress(job_id: str, token: str, percent: int, stage: str, message: str | None = None) -> None:
     with transaction(immediate=True) as conn:
         result = conn.execute('''UPDATE jobs SET progress=?,stage=?,updated_at=?
             WHERE id=? AND lease_token=? AND status='running' ''', (percent, stage, now(), job_id, token))
         if result.rowcount:
-            _event(conn, job_id, 'progress', status='running', progress=percent, stage=stage)
+            payload = {'status': 'running', 'progress': percent, 'stage': stage}
+            if message:
+                payload['message'] = message
+            _event(conn, job_id, 'progress', **payload)
 
 
 def _cancel_if_requested(conn, job_id: str, token: str) -> bool:

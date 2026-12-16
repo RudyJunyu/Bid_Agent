@@ -1,5 +1,13 @@
 # 0.3.0 验证记录
 
+## 2026-12-16 16:07：PostgreSQL b08_0002 与全量回归复核
+
+- 本机 Docker 引擎可用（Docker 29.9.3）。未触碰既有容器或业务库，单独启动隔离 `postgres:17-alpine` 容器（`127.0.0.1:15433`），创建非超级用户 `bid_test`（`CREATEDB`／`CREATEROLE`）及其拥有的空库 `bid_test_ci`。
+- 首次运行 **122 passed、1 failed**：新增 `test_sqlite_v10_migration_is_idempotent_and_backfills_history` 在 PostgreSQL 测试模式下未固定 SQLite 上下文，`init_platform_schema(path)` 实际走了 PostgreSQL。已在该用例内 monkeypatch `db_connection.DATABASE_URL=''`，使其无论套件运行在哪种数据库模式都操作临时 SQLite 文件。
+- 重建空测试库后，PostgreSQL 全量 `python -m pytest -q` 为 **123 passed**，包含此前跳过的 4 项真实 PostgreSQL 集成测试：Alembic `b08_0001`→`b08_0002` 升级、SQLite v10→PostgreSQL 离线迁移 dry-run／apply 逐列校验、损坏对象／未停写／非空库拒绝、运行时角色可写业务表但不可改 schema。确认 `b08_0002` 在 PostgreSQL 17 上可执行，`bid_section_versions` 列顺序与 SQLite v10 一致。
+- 注意事项：PostgreSQL 测试夹具要求每次运行使用该测试角色拥有的**全新空库**；同一库重复执行会因上一轮测试数据残留（如 `writer_ops`）触发唯一约束失败，不是产品缺陷。测试完成后已删除隔离容器。
+- 未覆盖：工作台批量生成／历史对比／恢复仍未经浏览器点击验收；真实 LLM 批量生成未调用。
+
 ## 2026-12-16 15:54：章节历史版本与批量生成任务
 
 - **数据迁移**：SQLite `platform_migrations` 升至 v10（新增 `bid_section_versions`，对已有正文的章节回填 `version=1`、`change_source=migration_backfill`）；PostgreSQL 新增 Alembic revision `b08_0002`（`down_revision=b08_0001`），`SCHEMA_REVISION=b08_0002`，`postgres_transfer` 源库版本门槛改为 v10。迁移幂等与非法 `change_source` 被 CHECK 约束拒绝由单测覆盖。
@@ -357,4 +365,4 @@ python scripts/eval_requirement_recall.py \
 - PostgreSQL 正式生产切流、S3 真实桶、独立 PDF Worker、完整标书协同编辑仍属后续。B08／B10／B12／B16 均为草稿骨架或 SQLite 先行能力，不等于方案级全部验收完成。同步模板化 DOCX、闸门、章节、矩阵、审查、资产、关键词检索与证据成章已有 API 回归，不等于人工视觉黄金样本、多级会签、多租户隔离与业务签字。B07 规则／hybrid 精抽、要求清单 UI 与安阳单样本召回已有记录，不等于方案级字段验收完成。旧分析长请求仍未迁入可恢复后台任务；LLM 精抽与导出已于 2026-12-14 迁入数据库任务并由同一 Worker 执行，但容器级 Worker 强杀恢复未做。
 - 账号找回／重置、成员撤销、统一业务审计、企业级多租户与生产安全加固尚未完成；单点登录已有可开关的 OIDC 实现，但尚未用真实身份提供商联调。独立账号管理页面仍未提供，成员权限分配走接口。
 - Electron 安装包未构建。GitHub Actions 已执行并通过（2026-12-15 运行 `49351618742` 的 `postgres` 与 `test` 均绿；之后新增回归仅在本地通过，最新推送结果以工作流页面为准）。CI 保留仓库原有回归、静态检查、Compose 启动和直接 HTTP 健康检查，不依赖未提交的验证脚本。
-- 2026-12-16 章节版本／批量生成：SQLite v10 迁移、11 条新增回归与静态检查通过；PostgreSQL `b08_0002` 未在真实测试库实跑（本机 Docker 引擎不可用），工作台批量生成、历史对比与恢复未做浏览器点击验收，真实 LLM 批量生成未调用；需按 CI `postgres` job 或隔离 PostgreSQL 栈补验后再宣称 PostgreSQL 路径通过。
+- `b08_0002` 与 SQLite platform v10 已于 2026-12-16 在隔离 PostgreSQL 17 容器上复核（PostgreSQL 全量 123 passed，SQLite 119 passed、4 skipped）；工作台批量生成、历史对比与恢复仍未做浏览器点击验收，真实 LLM 批量生成未调用。仍需保留生产切流、容量与人工验收缺口。

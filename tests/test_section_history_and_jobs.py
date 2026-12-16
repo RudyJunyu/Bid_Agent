@@ -547,12 +547,15 @@ def test_worker_run_attempt_dispatches_section_generation(monkeypatch):
     assert calls == [('job_section', 'lease_section')]
 
 
-def test_sqlite_v10_migration_is_idempotent_and_backfills_history(tmp_path):
+def test_sqlite_v10_migration_is_idempotent_and_backfills_history(tmp_path, monkeypatch):
     import sqlite3
 
+    from bid_agent.infrastructure import db_connection
     from bid_agent.infrastructure.database import init_database
     from bid_agent.repositories.platform import init_platform_schema
 
+    # This case targets a local SQLite file even when the suite runs against PostgreSQL.
+    monkeypatch.setattr(db_connection, 'DATABASE_URL', '')
     path = tmp_path / 'v10.db'
     init_database(path)
     init_platform_schema(path)

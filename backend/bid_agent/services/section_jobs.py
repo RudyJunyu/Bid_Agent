@@ -22,13 +22,26 @@ SKIP_REASON_LABELS = {
 }
 
 
-def _human_finalized_response_ids(bid_version_id: str, user) -> dict[str, list[str]]:
+def _human_finalized_response_snapshots(bid_version_id: str, user) -> dict[str, list[dict]]:
     rows = responses.list_for_bid(bid_version_id, user)
-    mapping: dict[str, list[str]] = {}
+    mapping: dict[str, list[dict]] = {}
     for row in rows:
         if row.get('section_id') and row.get('response_status') in HUMAN_FINAL_STATUSES:
-            mapping.setdefault(row['section_id'], []).append(row['id'])
+            mapping.setdefault(row['section_id'], []).append({
+                'id': str(row['id']),
+                'response_status': str(row.get('response_status') or ''),
+                'updated_at': str(row.get('updated_at') or ''),
+            })
     return mapping
+
+
+def _human_finalized_response_ids(bid_version_id: str, user) -> dict[str, list[str]]:
+    return {
+        section_id: [item['id'] for item in items]
+        for section_id, items in _human_finalized_response_snapshots(
+            bid_version_id, user,
+        ).items()
+    }
 
 
 def _human_finalized_section_ids(bid_version_id: str, user) -> set[str]:
@@ -58,14 +71,17 @@ def plan_targets(
     else:
         chosen = sections
 
-    human_finalized = _human_finalized_response_ids(bid_version_id, user)
+    human_finalized = _human_finalized_response_snapshots(bid_version_id, user)
     targets: list[dict] = []
     skipped: list[dict] = []
     for section in chosen:
         title = section.get('title') or '章节'
         has_body = _substantive_body(section.get('body_markdown') or '')
-        finalized_ids = human_finalized.get(section['id'], [])
-        if finalized_ids and not overwrite:
+        finalized_snapshots = sorted(
+            human_finalized.get(section['id'], []),
+            key=lambda item: item['id'],
+        )
+        if finalized_snapshots and not overwrite:
             skipped.append({
                 'section_id': section['id'], 'title': title, 'reason': 'human_finalized',
             })
@@ -80,8 +96,14 @@ def plan_targets(
             'title': title,
             'overwrite': bool(overwrite),
             'planned_version': int(section.get('version_no') or 0),
-            'human_finalized_at_plan': bool(finalized_ids),
-            'allowed_human_finalized_ids': sorted(finalized_ids) if overwrite and finalized_ids else [],
+            'human_finalized_at_plan': bool(finalized_snapshots),
+            'allowed_human_finalized_ids': (
+                [item['id'] for item in finalized_snapshots]
+                if overwrite and finalized_snapshots else []
+            ),
+            'allowed_human_finalized_snapshots': (
+                finalized_snapshots if overwrite and finalized_snapshots else []
+            ),
         })
     return {'bid': bid, 'targets': targets, 'skipped': skipped}
 
@@ -257,18 +279,44 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                     current = bids.get_section(section_id, user)
                     if current['bid_version_id'] != options['bid_version_id']:
                         raise ValueError('章节不属于当前标书版本')
-                    finalized_now = _human_finalized_response_ids(
+                    finalized_now = _human_finalized_response_snapshots(
                         options['bid_version_id'], user,
                     ).get(section_id, [])
                     overwrite_allowed = bool(
                         target.get('overwrite') and target.get('human_finalized_at_plan')
                     )
-                    allowed_ids = (
-                        {str(item) for item in (target.get('allowed_human_finalized_ids') or [])}
-                        if overwrite_allowed else set()
-                    )
-                    new_finalized = [rid for rid in finalized_now if rid not in allowed_ids]
-                    if finalized_now and (not overwrite_allowed or new_finalized):
+                    plan_snapshots = target.get('allowed_human_finalized_snapshots')
+                    if overwrite_allowed and isinstance(plan_snapshots, list):
+                        # New jobs pin id + status + updated_at; any change to the
+                        # same human decision row invalidates the planned override.
+                        snapshot_map = {
+                            str(item.get('id')): (
+                                str(item.get('response_status') or ''),
+                                str(item.get('updated_at') or ''),
+                            )
+                            for item in plan_snapshots
+                            if isinstance(item, dict) and item.get('id')
+                        }
+                        blocked = bool(finalized_now) and not all(
+                            snapshot_map.get(item['id'])
+                            == (item['response_status'], item['updated_at'])
+                            for item in finalized_now
+                        )
+                        allowed_all_snapshots = tuple(plan_snapshots)
+                        legacy_allowed_ids: tuple[str, ...] = ()
+                    else:
+                        # Jobs queued before snapshots existed only stored ids.
+                        allowed_ids = (
+                            {str(item) for item in (target.get('allowed_human_finalized_ids') or [])}
+                            if overwrite_allowed else set()
+                        )
+                        blocked = bool(finalized_now) and (
+                            not overwrite_allowed
+                            or any(item['id'] not in allowed_ids for item in finalized_now)
+                        )
+                        allowed_all_snapshots = ()
+                        legacy_allowed_ids = tuple(sorted(allowed_ids))
+                    if blocked:
                         skipped.append({
                             'section_id': section_id,
                             'title': title,
@@ -294,7 +342,8 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                             use_llm=bool(options.get('use_llm')),
                             job_id=job_id,
                             protect_human_finalized=True,
-                            allowed_human_finalized_ids=tuple(sorted(allowed_ids)),
+                            allowed_human_finalized_ids=legacy_allowed_ids,
+                            allowed_human_finalized_snapshots=allowed_all_snapshots,
                             expected_version=(
                                 int(planned_version) if planned_version is not None else None
                             ),

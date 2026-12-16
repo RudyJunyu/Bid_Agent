@@ -431,6 +431,32 @@ def test_mineru_unmatched_page_emits_unknown_page_barrier():
     assert '证书编号：ABC-123' not in head
 
 
+def test_mineru_partial_page_match_marks_unmatched_prefix_unknown():
+    from bid_agent.infrastructure import mineru
+
+    markdown = (
+        '封面\n\n第一页正文\n\n'
+        '证书编号：ABC-123\n\n'
+        '第二页正文\n\n尾部说明\n'
+    )
+    result = mineru._inject_mineru_page_markers(
+        markdown,
+        {
+            0: ['封面', '第一页正文'],
+            1: ['证书编号 ABC-123', '第二页正文', '尾部说明'],
+        },
+    )
+    assert '<!-- page:1 -->' in result
+    assert '<!-- page:unknown -->' in result
+    assert '<!-- page:2 -->' in result
+    head, rest = result.split('<!-- page:unknown -->', 1)
+    assert '证书编号：ABC-123' not in head
+    before_page2, tail = rest.split('<!-- page:2 -->', 1)
+    assert '证书编号：ABC-123' in before_page2
+    assert '第二页正文' in tail
+    assert '尾部说明' in tail
+
+
 def test_mineru_zip_with_malformed_content_list_keeps_markdown(monkeypatch):
     import io
     import zipfile

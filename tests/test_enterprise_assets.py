@@ -188,6 +188,66 @@ def test_expired_asset_combination_patch_requires_valid_future_expiry(client):
     assert cleared.json()['usable'] is True
 
 
+def test_expired_asset_cannot_clear_expiry_via_disabled_status(client):
+    created = client.post(
+        '/v1/enterprise-assets',
+        json={
+            'category': 'qualification',
+            'title': '过期证书两步激活样例',
+            'status': 'active',
+            'expires_on': '2020-01-01',
+        },
+    )
+    assert created.status_code == 201, created.text
+    asset_id = created.json()['id']
+
+    cleared_while_disabled = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'clear_expires_on': True, 'status': 'disabled'},
+    )
+    assert cleared_while_disabled.status_code == 400, cleared_while_disabled.text
+    assert '不能清除原有到期日期' in cleared_while_disabled.json()['detail']
+
+    disabled = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'status': 'disabled'},
+    )
+    assert disabled.status_code == 200, disabled.text
+    assert disabled.json()['status'] == 'disabled'
+    assert disabled.json()['expires_on'] == '2020-01-01'
+    assert disabled.json()['usable'] is False
+
+    reactivate = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'status': 'active'},
+    )
+    assert reactivate.status_code == 400, reactivate.text
+    assert '合法且未过期' in reactivate.json()['detail']
+
+    clear_disabled = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'clear_expires_on': True},
+    )
+    assert clear_disabled.status_code == 400, clear_disabled.text
+    empty_disabled = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'expires_on': '', 'status': 'disabled'},
+    )
+    assert empty_disabled.status_code == 400, empty_disabled.text
+    still = client.get(f'/v1/enterprise-assets/{asset_id}').json()
+    assert still['status'] == 'disabled'
+    assert still['expires_on'] == '2020-01-01'
+    assert still['usable'] is False
+
+    restored = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'status': 'active', 'expires_on': '2030-01-01'},
+    )
+    assert restored.status_code == 200, restored.text
+    assert restored.json()['status'] == 'active'
+    assert restored.json()['usable'] is True
+
+
 def test_usable_only_list_excludes_draft_and_disabled(client):
     client.post(
         '/v1/enterprise-assets',

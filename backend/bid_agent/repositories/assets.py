@@ -149,6 +149,12 @@ def update_asset(
         )
         if (
             was_expired
+            and str(row['expires_on'] or '').strip()
+            and next_expires is None
+        ):
+            raise ValueError('过期或到期日无效的资产不能清除原有到期日期；请提供合法且未过期的到期日期')
+        if (
+            was_expired
             and next_status == 'active'
             and not _has_known_unexpired(next_expires)
         ):

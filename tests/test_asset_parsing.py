@@ -358,15 +358,18 @@ def test_unknown_expiry_cannot_reactivate_expired_asset(client):
     )
     assert impossible.status_code == 400, impossible.text
 
-    # Clearing the expiry must not flip an expired asset back to active.
+    # Clearing the expiry of an expired asset must be rejected instead of
+    # dropping the only evidence that the certificate was already expired.
     cleared = client.patch(
         f'/v1/enterprise-assets/{asset["id"]}',
         json={'clear_expires_on': True},
     )
-    assert cleared.status_code == 200, cleared.text
-    assert cleared.json()['expires_on'] is None
-    assert cleared.json()['status'] == 'expired'
-    assert cleared.json()['usable'] is False
+    assert cleared.status_code == 400, cleared.text
+    assert '不能清除原有到期日期' in cleared.json()['detail']
+    still_after_clear = client.get(f'/v1/enterprise-assets/{asset["id"]}').json()
+    assert still_after_clear['expires_on'] == '2024-06-30'
+    assert still_after_clear['status'] == 'expired'
+    assert still_after_clear['usable'] is False
 
     # An explicit valid future date is allowed to reactivate the asset.
     fixed = client.patch(
@@ -549,6 +552,52 @@ def test_mineru_unmatched_page_flows_to_unknown_asset_page():
     chunks = build_asset_chunks(
         {'id': 'a_mineru_unknown', 'title': '未知页扫描件', 'usable': True},
         {'id': 'v_mineru_unknown', 'version': 1},
+        parsed,
+    )
+    matching = [chunk for chunk in chunks if 'ABC-123' in chunk['quote']]
+    assert matching
+    assert all(chunk['page'] is None for chunk in matching)
+
+
+def test_mineru_partial_page_match_fields_stay_unknown_page():
+    from bid_agent.infrastructure.mineru import _inject_mineru_page_markers
+    from bid_agent.parsing.document_parser import consolidate_bid_sections, split_bid_markdown_sections
+    from bid_agent.parsing.normalize import normalize_bid_sections, preprocess_bid_markdown
+    from bid_agent.services.asset_parsing import build_asset_chunks, extract_asset_fields
+
+    markdown = (
+        '封面\n\n第一页正文\n\n'
+        '证书编号：ABC-123\n\n'
+        '第二页正文\n\n尾部说明\n'
+    )
+    injected = _inject_mineru_page_markers(
+        markdown,
+        {
+            0: ['封面', '第一页正文'],
+            1: ['证书编号 ABC-123', '第二页正文', '尾部说明'],
+        },
+    )
+    assert '<!-- page:unknown -->' in injected
+    cleaned = preprocess_bid_markdown(injected)
+    sections = normalize_bid_sections(consolidate_bid_sections(split_bid_markdown_sections(cleaned)))
+    parsed = {
+        'blocks': [
+            {
+                'id': f'block_{section.index}',
+                'type': 'section',
+                'page': section.metadata.get('page_start'),
+                'section_path': section.metadata.get('title_path') or [section.title],
+                'text': section.markdown,
+            }
+            for section in sections
+        ]
+    }
+    fields = {field['field_key']: field for field in extract_asset_fields(parsed)}
+    assert fields['certificate_no']['value'] == 'ABC-123'
+    assert fields['certificate_no']['source_refs'][0]['page'] is None
+    chunks = build_asset_chunks(
+        {'id': 'a_partial_unknown', 'title': '部分匹配扫描件', 'usable': True},
+        {'id': 'v_partial_unknown', 'version': 1},
         parsed,
     )
     matching = [chunk for chunk in chunks if 'ABC-123' in chunk['quote']]

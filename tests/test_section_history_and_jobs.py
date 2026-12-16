@@ -770,6 +770,96 @@ def test_batch_overwrite_allows_planned_human_finalized_but_blocks_new_ones(clie
     assert cover_body == ''
 
 
+def test_batch_overwrite_invalidates_same_response_when_decision_changes(client):
+    _project_id, _version_id, bid = _seed(client)
+    commercial = _section(bid, 'commercial')
+    rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuild.status_code == 200, rebuild.text
+    row = rebuild.json()['rows'][0]
+
+    responded = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={
+            'response_status': 'responded',
+            'section_id': commercial['id'],
+            'response_summary': '排队前已响应',
+        },
+    )
+    assert responded.status_code == 200, responded.text
+    initial = responses.get_response(row['id'], USER)
+
+    created = _start_batch(
+        client,
+        bid['id'],
+        body={
+            'scope': 'all',
+            'overwrite': True,
+            'section_ids': [commercial['id']],
+        },
+    )
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+    target = job['options']['targets'][0]
+    assert target['allowed_human_finalized_ids'] == [row['id']]
+    assert target['allowed_human_finalized_snapshots'] == [{
+        'id': row['id'],
+        'response_status': 'responded',
+        'updated_at': initial['updated_at'],
+    }]
+
+    # Same row id, but the human decision changes while the job is queued.
+    waived = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'response_status': 'waived'},
+    )
+    assert waived.status_code == 200, waived.text
+
+    result = _run_job(job['id'])
+    assert result['summary'] == {'planned': 1, 'total': 1, 'generated': 0, 'skipped': 1, 'failed': 0}
+    assert result['skipped'][0]['reason'] == 'human_finalized'
+    refreshed = client.get(f'/v1/bid-sections/{commercial["id"]}').json()
+    assert refreshed['body_markdown'] == ''
+
+
+def test_batch_overwrite_rechecks_same_response_changed_during_generation(client, monkeypatch):
+    _project_id, _version_id, bid = _seed(client)
+    commercial = _section(bid, 'commercial')
+    rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuild.status_code == 200, rebuild.text
+    row = rebuild.json()['rows'][0]
+    responded = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'response_status': 'responded', 'section_id': commercial['id']},
+    )
+    assert responded.status_code == 200, responded.text
+    created = _start_batch(
+        client,
+        bid['id'],
+        body={
+            'scope': 'all',
+            'overwrite': True,
+            'section_ids': [commercial['id']],
+        },
+    )
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+
+    original_collect = evidence_section.collect_evidence
+
+    def collect_then_change_decision(project_id, user, *, bid, section):
+        updated = responses.update_response(
+            row['id'], user, response_status='waived',
+        )
+        assert updated['response_status'] == 'waived'
+        return original_collect(project_id, user, bid=bid, section=section)
+
+    monkeypatch.setattr(evidence_section, 'collect_evidence', collect_then_change_decision)
+    result = _run_job(job['id'])
+    assert result['summary'] == {'planned': 1, 'total': 1, 'generated': 0, 'skipped': 1, 'failed': 0}
+    assert result['skipped'][0]['reason'] == 'human_finalized'
+    assert client.get(f'/v1/bid-sections/{commercial["id"]}').json()['body_markdown'] == ''
+
+
 def test_generate_from_evidence_conflicts_when_manual_edit_lands(client, monkeypatch):
     _project_id, _version_id, bid = _seed(client)
     cover = _section(bid, 'cover')

@@ -219,6 +219,7 @@ def update_section(
     expected_version: int | None = None,
     protect_human_finalized: bool = False,
     allowed_human_finalized_ids: tuple[str, ...] = (),
+    allowed_human_finalized_snapshots: tuple[dict, ...] = (),
 ) -> tuple[dict, dict]:
     if change_source not in CHANGE_SOURCES:
         raise ValueError(f'非法章节变更来源：{change_source}')
@@ -238,6 +239,7 @@ def update_section(
             section['bid_version_id'],
             section_id,
             allowed_ids=allowed_human_finalized_ids,
+            allowed_snapshots=allowed_human_finalized_snapshots,
         ):
             raise SectionHumanFinalizedConflict('章节已被人工标记为已响应或豁免，已放弃自动写入')
         new_title = title if title is not None else section['title']
@@ -396,22 +398,39 @@ def _section_is_human_finalized(
     section_id: str,
     *,
     allowed_ids: tuple[str, ...] = (),
+    allowed_snapshots: tuple[dict, ...] = (),
 ) -> bool:
     marks = ','.join('?' for _ in HUMAN_FINALIZED_RESPONSE_STATUSES)
-    allowed = [str(item) for item in (allowed_ids or ()) if item]
-    allow_clause = ''
-    params: list = [bid_version_id, section_id, *HUMAN_FINALIZED_RESPONSE_STATUSES]
-    if allowed:
-        allow_marks = ','.join('?' for _ in allowed)
-        allow_clause = f' AND id NOT IN ({allow_marks})'
-        params.extend(allowed)
-    row = conn.execute(
-        f'''SELECT 1 FROM requirement_responses
-            WHERE bid_version_id=? AND section_id=? AND response_status IN ({marks}){allow_clause}
-            LIMIT 1''',
-        tuple(params),
-    ).fetchone()
-    return row is not None
+    rows = conn.execute(
+        f'''SELECT id,response_status,updated_at FROM requirement_responses
+            WHERE bid_version_id=? AND section_id=? AND response_status IN ({marks})''',
+        (bid_version_id, section_id, *HUMAN_FINALIZED_RESPONSE_STATUSES),
+    ).fetchall()
+    if not rows:
+        return False
+    allowed_id_set = {str(item) for item in (allowed_ids or ()) if item}
+    snapshot_map = {
+        str(item.get('id')): (
+            str(item.get('response_status') or ''),
+            str(item.get('updated_at') or ''),
+        )
+        for item in (allowed_snapshots or ())
+        if isinstance(item, dict) and item.get('id')
+    }
+    for row in rows:
+        row_id = str(row['id'])
+        revision = (
+            str(row['response_status'] or ''),
+            str(row['updated_at'] or ''),
+        )
+        if row_id in snapshot_map:
+            if snapshot_map[row_id] == revision:
+                continue
+            return True
+        if row_id in allowed_id_set:
+            continue
+        return True
+    return False
 
 
 def _content_stats(sections: list[dict]) -> dict:

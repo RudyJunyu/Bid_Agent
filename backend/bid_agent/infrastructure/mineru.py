@@ -549,18 +549,20 @@ def _select_page_anchor(
     norm_lines: List[str],
     cursor: int,
     probes: List[str],
-) -> Optional[tuple[int, int]]:
+) -> Optional[tuple[int, int, int]]:
     """Locate a page's first line using consecutive text blocks.
 
-    Returns ``(start_index, last_matched_index)`` or ``None`` when the page is
-    ambiguous or matched too weakly; callers leave unknown pages unmarked
-    instead of guessing a wrong physical page.
+    Returns ``(start_index, last_matched_index, first_matched_probe_index)`` or
+    ``None`` when the page is ambiguous or matched too weakly. A non-zero probe
+    index means the page's leading blocks were not matched; callers must treat
+    the preceding region as an unknown-page gap instead of inheriting the
+    previous physical page.
     """
     if not probes:
         return None
     strict_had_candidates = False
     for loose in (False, True):
-        best_by_start: Dict[int, tuple[int, int]] = {}
+        best_by_start: Dict[int, tuple[int, int, int]] = {}
         for index in range(cursor, len(lines)):
             if _is_skippable_line(lines[index]):
                 continue
@@ -574,23 +576,27 @@ def _select_page_anchor(
                     lines, norm_lines, index, probes, probe_index, loose=loose,
                 )
                 current = best_by_start.get(index)
-                if current is None or matched > current[0]:
-                    best_by_start[index] = (matched, last)
+                if current is None or (
+                    matched > current[0]
+                    or (matched == current[0] and probe_index < current[2])
+                ):
+                    best_by_start[index] = (matched, last, probe_index)
         if best_by_start:
             if not loose:
                 strict_had_candidates = True
-            max_score = max(score for score, _last in best_by_start.values())
+            max_score = max(score for score, _last, _probe_index in best_by_start.values())
             # Multi-block pages need at least two consecutive blocks so a
             # repeated table-of-contents title cannot capture the marker.
             if len(probes) >= 2 and max_score < 2:
                 break
             best_starts = [
-                start for start, (score, _last) in best_by_start.items()
+                start for start, (score, _last, _probe_index) in best_by_start.items()
                 if score == max_score
             ]
             if len(best_starts) == 1:
                 start = best_starts[0]
-                return start, best_by_start[start][1]
+                _score, last, first_probe_index = best_by_start[start]
+                return start, last, first_probe_index
             # Ambiguous tie: never guess between two candidate positions.
             break
         if strict_had_candidates:
@@ -651,8 +657,8 @@ def _inject_mineru_page_markers(
         if anchor is None:
             pending_unknown = True
             continue
-        start_index, last_index = anchor
-        if pending_unknown:
+        start_index, last_index, first_probe_index = anchor
+        if pending_unknown or first_probe_index > 0:
             mark_unknown_gap(start_index)
             pending_unknown = False
         add_marker(start_index, page_number)

@@ -19,6 +19,7 @@ def save_section(
     expected_version: int | None = None,
     protect_human_finalized: bool = False,
     allowed_human_finalized_ids: tuple[str, ...] = (),
+    allowed_human_finalized_snapshots: tuple[dict, ...] = (),
 ) -> dict:
     section, binding = bids.update_section(
         section_id,
@@ -31,6 +32,7 @@ def save_section(
         expected_version=expected_version,
         protect_human_finalized=protect_human_finalized,
         allowed_human_finalized_ids=allowed_human_finalized_ids,
+        allowed_human_finalized_snapshots=allowed_human_finalized_snapshots,
     )
     if mark_generate_gate and str(body_markdown or '').strip():
         stages.mark_stage(

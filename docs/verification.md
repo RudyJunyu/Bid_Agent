@@ -1,5 +1,12 @@
 # 0.3.0 验证记录
 
+## 2026-12-16 20:57：成章提示词保留已有事实复验
+
+- **改动**：`draft_section_with_llm` 系统提示明确要求材料中已有的证书编号、人员姓名、金额、电话、身份证、日期等事实必须原样沿用，不得改写、删减或写成【待补充】；只有确实没有的信息才写【待补充】。
+- **自动化回归**：`tests/test_retrieval_and_evidence.py` 新增提示词断言用例；该文件 `pytest -q` 为 **5 passed**。
+- **真实模型复验**：在与 20:52 记录相同的隔离环境与样例（`.tmp-e2e/real-llm-20261216-promptfix/`）重跑 4 章批量生成，任务 `succeeded`，耗时 **27.1 秒**，`generated=4, skipped=0, failed=0`；幂等重放同一任务、默认范围重跑返回 400、过期资产未泄漏均保持通过。有效证书编号 `CN-TEST-ISO9001-2026-001` 在「资格证明文件」正文中出现 3 次（响应内容、可用企业材料、响应小结），不再被写成【待补充】；4 章占位总数从 49 降到 34，正文长度分别为 1389／356／1629／336 字。
+- **未覆盖**：工作台浏览器点击验收与 `use_llm=true`＋`overwrite=true` 组合仍未覆盖。
+
 ## 2026-12-16 20:52：真实模型批量章节生成验收
 
 - **环境**：隔离 SQLite（`.tmp-e2e/real-llm-20261216/storage`）与独立对象存储，启动真实 `uvicorn` API 和 `python -m bid_agent.worker` Worker 进程，`BID_AUTH_ENABLED=true`；通过真实 `/auth/login`＋CSRF 会话调用 API；模型使用 `.env` 的硅基流动 `deepseek-ai/DeepSeek-V4.1-Flash`。未触碰 `storage/`、PostgreSQL 或既有容器。

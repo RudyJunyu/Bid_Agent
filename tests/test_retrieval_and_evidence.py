@@ -130,6 +130,40 @@ def test_search_refreshes_index_version_when_corpus_changes(client):
     assert '最新的质量管理体系认证' in second.json()['hits'][0]['text']
 
 
+def test_llm_section_prompt_requires_preserving_existing_facts():
+    from bid_agent.services import evidence_section
+
+    class FakeLLM:
+        def __init__(self):
+            self.messages = None
+
+        def think(self, messages, **kwargs):
+            self.messages = messages
+            return '## 资格证明文件\n\n证书编号：CN-2026-001\n\n【待补充】盖章页页码。'
+
+    fake = FakeLLM()
+    body = evidence_section.draft_section_with_llm(
+        '资格证明文件',
+        {
+            'items': [],
+            'assets': [{
+                'title': 'ISO 9001 质量管理体系认证证书',
+                'category': 'qualification',
+                'certificate_no': 'CN-2026-001',
+                'expires_on': '2028-12-31',
+            }],
+        },
+        fake,
+    )
+    system_prompt = fake.messages[0]['content']
+    assert '必须原样沿用' in system_prompt
+    assert '不得改写、删减或写成【待补充】' in system_prompt
+    assert '只有材料里确实没有的信息才写成【待补充】' in system_prompt
+    assert 'CN-2026-001' in fake.messages[1]['content']
+    assert 'CN-2026-001' in body
+    assert '【待补充】' in body
+
+
 def test_generate_section_from_evidence_marks_placeholders(client):
     project_id, _version_id, bid = _seed(client)
     technical = next(item for item in bid['sections'] if item['section_key'] == 'technical')

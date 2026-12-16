@@ -1,6 +1,7 @@
 """Evidence-constrained section draft generation (B12 draft)."""
 from __future__ import annotations
 
+import json
 import re
 
 from bid_agent.core.identity import Principal
@@ -9,9 +10,6 @@ from bid_agent.services import bid_sections, enterprise_assets, evidence_search
 from bid_agent.services.response_matrix import _substantive_body
 
 
-FORBIDDEN_FABRICATION = re.compile(
-    r'(证书编号|合同编号|金额|人员姓名|身份证|手机号)[：:]\s*(?!【待补充】)(\S+)'
-)
 LABELED_FACT = re.compile(
     r'(证书编号|合同编号|金额|人员姓名|身份证|手机号)[：:]\s*([^\s，。；\n]+)'
 )
@@ -101,6 +99,7 @@ def generate_from_evidence(
         'evidence_summary': {
             'requirement_count': len(evidence['items']),
             'asset_count': len(evidence['assets']),
+            'asset_quote_count': sum(len(item.get('evidence_quotes') or []) for item in evidence['assets']),
             'quote_count': sum(len(item.get('quotes') or []) for item in evidence['items']),
             'pending_placeholders': body.count('【待补充】'),
         },
@@ -167,6 +166,8 @@ def collect_evidence(project_id: str, user: Principal, *, bid: dict, section: di
             continue
         seen.add(asset['id'])
         assets_out.append(asset)
+    _attach_asset_quotes(project_id, user, title=title, linked=linked,
+                         usable_assets=usable_assets, assets_out=assets_out)
 
     items_out = []
     for row in linked:
@@ -190,6 +191,62 @@ def collect_evidence(project_id: str, user: Principal, *, bid: dict, section: di
     return {'items': items_out, 'assets': assets_out}
 
 
+def _attach_asset_quotes(
+    project_id: str,
+    user: Principal,
+    *,
+    title: str,
+    linked: list[dict],
+    usable_assets: list[dict],
+    assets_out: list[dict],
+) -> None:
+    """Find parsed attachment passages and add them to matched usable assets."""
+    usable_by_id = {asset['id']: asset for asset in usable_assets}
+    if not usable_by_id:
+        return
+    query_parts = [title]
+    for row in linked[:4]:
+        query_parts.append(str(row.get('requirement_title') or ''))
+        query_parts.append(str(row.get('requirement_value') or '')[:120])
+    query = ' '.join(part.strip() for part in query_parts if part and part.strip())[:500]
+    if not query:
+        return
+    try:
+        hits = evidence_search.search(project_id, user, query=query, limit=24).get('hits') or []
+    except Exception:  # noqa: BLE001 — evidence assembly must not fail on retrieval errors
+        return
+    existing_ids = {asset['id'] for asset in assets_out}
+    grouped: dict[str, list[dict]] = {}
+    for hit in hits:
+        if hit.get('source_type') != 'enterprise_asset' or not hit.get('usable'):
+            continue
+        asset_id = hit.get('source_id') or hit.get('asset_id')
+        asset = usable_by_id.get(asset_id)
+        if not asset or asset_id is None:
+            continue
+        if asset_id not in existing_ids:
+            assets_out.append({**asset, 'match_score': 0})
+            existing_ids.add(asset_id)
+        quote = str(hit.get('quote') or hit.get('text') or '').strip()
+        if not quote:
+            continue
+        page = hit.get('page')
+        entries = grouped.setdefault(asset_id, [])
+        key = (page, quote[:300])
+        if key in {(item.get('page'), item.get('quote', '')[:300]) for item in entries}:
+            continue
+        entries.append({
+            'quote': quote[:500],
+            'page': page,
+            'section_path': hit.get('section_path') or [],
+            'asset_version_id': hit.get('asset_version_id'),
+            'asset_version': hit.get('asset_version'),
+            'source_kind': hit.get('source_kind') or 'section',
+        })
+    for asset in assets_out:
+        asset['evidence_quotes'] = grouped.get(asset['id'], [])[:3]
+
+
 def compose_section_body(title: str, evidence: dict, *, use_llm: bool = False) -> str:
     """Turn collected evidence into Markdown body; no persistence happens here."""
     if use_llm:
@@ -205,10 +262,10 @@ def compose_section_body(title: str, evidence: dict, *, use_llm: bool = False) -
             raise ValueError(f'模型成章失败：{exc}') from exc
     else:
         body = _compose_markdown(title=title, evidence=evidence)
-    if FORBIDDEN_FABRICATION.search(body):
-        # Defensive: strip fabricated-looking assignments to placeholders.
-        body = FORBIDDEN_FABRICATION.sub(r'\1：【待补充】', body)
-    return body
+    # Scrub only ungrounded facts; quotes and confirmed asset fields already present in
+    # evidence must survive verbatim (including "证书编号：..." lines).
+    corpus = json.dumps(evidence, ensure_ascii=False, default=str)
+    return scrub_unsupported_facts(body, corpus)
 
 
 def _compose_markdown(*, title: str, evidence: dict) -> str:
@@ -247,11 +304,16 @@ def _compose_markdown(*, title: str, evidence: dict) -> str:
     lines.extend(['### 可用企业材料', ''])
     if assets_list:
         for asset in assets_list[:8]:
+            version = asset.get('latest_version') or {}
+            version_label = f' · 附件 v{version.get("version")}' if version.get('version') else ''
             lines.append(
-                f'- {asset.get("title")}（{asset.get("category")}）'
+                f'- {asset.get("title")}（{asset.get("category")}）{version_label}'
                 + (f' · 编号 {asset.get("certificate_no")}' if asset.get('certificate_no') else ' · 编号【待补充】')
                 + (f' · 到期 {asset.get("expires_on")}' if asset.get('expires_on') else '')
             )
+            for quote in (asset.get('evidence_quotes') or [])[:2]:
+                page = f'（p.{quote["page"]}）' if quote.get('page') else ''
+                lines.append(f'  - 附件证据{page}：{quote.get("quote")}')
     else:
         lines.append('- 【待补充】未匹配到可用（未过期）企业资产；请在企业资产面板补充并关联项目。')
     lines.extend([

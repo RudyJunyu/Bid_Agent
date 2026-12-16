@@ -81,6 +81,29 @@ def list_usable_for_project(project_id: str, user: Principal) -> list[dict]:
     return assets.list_for_project(project_id, user, usable_only=True)
 
 
+def list_asset_fields(version_id: str, user: Principal) -> dict:
+    from bid_agent.repositories import asset_parsing
+
+    return asset_parsing.list_fields(version_id, user)
+
+
+def update_asset_field(field_id: str, user: Principal, *, value: str | None = None,
+                       status: str | None = None) -> dict:
+    from bid_agent.repositories import asset_parsing
+
+    field = asset_parsing.update_field(field_id, user, value=value, status=status)
+    asset = assets.get_asset(field['asset_id'], user)
+    audit.record(
+        actor=user,
+        action='asset.field_confirmed' if field['status'] == 'confirmed' else 'asset.field_updated',
+        object_type='enterprise_asset',
+        object_id=field['asset_id'],
+        summary=f'资产字段更新：{field["label"]}（{field["status"]}）',
+        detail={'field_id': field_id, 'field_key': field['field_key'], 'status': field['status']},
+    )
+    return {'field': field, 'asset': asset}
+
+
 def match_assets_for_requirement(requirement: dict, candidate_assets: list[dict]) -> list[dict]:
     """Suggest usable assets for a requirement; expired candidates are never returned."""
     category = requirement.get('category')

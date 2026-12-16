@@ -377,6 +377,125 @@ def init_platform_schema(db_path: Path = DB_PATH) -> None:
         ''')
         _backfill_section_versions(conn)
         conn.execute('INSERT OR IGNORE INTO platform_migrations(version,applied_at) VALUES(10,?)', (now(),))
+        # B09+/B10+ draft: parsed asset attachment evidence and confirmed structured fields.
+        conn.executescript('''
+        CREATE TABLE IF NOT EXISTS enterprise_asset_parses (
+            id TEXT PRIMARY KEY,
+            asset_version_id TEXT NOT NULL UNIQUE REFERENCES enterprise_asset_versions(id) ON DELETE CASCADE,
+            job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+            parser_version TEXT NOT NULL,
+            parse_method TEXT NOT NULL DEFAULT '',
+            result_json TEXT NOT NULL,
+            chunk_count INTEGER NOT NULL DEFAULT 0,
+            field_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_enterprise_asset_parses_version
+            ON enterprise_asset_parses(asset_version_id);
+        CREATE TABLE IF NOT EXISTS enterprise_asset_fields (
+            id TEXT PRIMARY KEY,
+            asset_id TEXT NOT NULL REFERENCES enterprise_assets(id) ON DELETE CASCADE,
+            asset_version_id TEXT NOT NULL REFERENCES enterprise_asset_versions(id) ON DELETE CASCADE,
+            field_key TEXT NOT NULL,
+            label TEXT NOT NULL,
+            value TEXT NOT NULL DEFAULT '',
+            source_refs_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'suggested'
+                CHECK(status IN ('suggested','confirmed','rejected')),
+            confirmed_by TEXT REFERENCES users(id),
+            confirmed_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(asset_version_id, field_key)
+        );
+        CREATE INDEX IF NOT EXISTS ix_enterprise_asset_fields_version
+            ON enterprise_asset_fields(asset_version_id, field_key);
+        CREATE INDEX IF NOT EXISTS ix_enterprise_asset_fields_asset
+            ON enterprise_asset_fields(asset_id, status);
+        ''')
+    # SQLite cannot drop NOT NULL in place; rebuild jobs outside the transaction with FKs off.
+    _upgrade_jobs_for_asset_parse(db_path)
+
+
+def _upgrade_jobs_for_asset_parse(db_path: Path) -> None:
+    """SQLite platform v11: allow asset_parse jobs to omit document_version_id."""
+    if not db_path.is_file():
+        return
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        columns = {row[1] for row in conn.execute('PRAGMA table_info(jobs)').fetchall()}
+        if not columns or 'asset_version_id' in columns:
+            if columns:
+                conn.execute(
+                    'INSERT OR IGNORE INTO platform_migrations(version,applied_at) VALUES(11,?)',
+                    (now(),),
+                )
+                conn.commit()
+            return
+        conn.execute('PRAGMA foreign_keys=OFF')
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            conn.execute('DROP TABLE IF EXISTS jobs_v11')
+            conn.execute('''
+                CREATE TABLE jobs_v11 (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    document_version_id TEXT REFERENCES document_versions(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL DEFAULT 'parse',
+                    status TEXT NOT NULL,
+                    options_json TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 3,
+                    available_at REAL NOT NULL DEFAULT 0,
+                    lease_token TEXT,
+                    lease_expires_at REAL,
+                    progress INTEGER NOT NULL DEFAULT 0,
+                    stage TEXT NOT NULL DEFAULT 'queued',
+                    error_code TEXT,
+                    error_message TEXT,
+                    retryable INTEGER NOT NULL DEFAULT 0,
+                    created_by TEXT NOT NULL REFERENCES users(id),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    asset_version_id TEXT REFERENCES enterprise_asset_versions(id) ON DELETE CASCADE,
+                    UNIQUE(project_id,idempotency_key)
+                )
+            ''')
+            conn.execute('''
+                INSERT INTO jobs_v11(
+                    id,project_id,document_version_id,kind,status,options_json,idempotency_key,
+                    request_hash,attempts,max_attempts,available_at,lease_token,lease_expires_at,
+                    progress,stage,error_code,error_message,retryable,created_by,created_at,updated_at,
+                    asset_version_id)
+                SELECT id,project_id,document_version_id,kind,status,options_json,idempotency_key,
+                    request_hash,attempts,max_attempts,available_at,lease_token,lease_expires_at,
+                    progress,stage,error_code,error_message,retryable,created_by,created_at,updated_at,
+                    NULL
+                FROM jobs
+            ''')
+            conn.execute('DROP TABLE jobs')
+            conn.execute('ALTER TABLE jobs_v11 RENAME TO jobs')
+            conn.execute('CREATE INDEX ix_jobs_recovery ON jobs(status,lease_expires_at,available_at)')
+            conn.execute('CREATE INDEX ix_jobs_project ON jobs(project_id,created_at)')
+            conn.execute('CREATE INDEX ix_jobs_asset_version ON jobs(asset_version_id)')
+            violations = conn.execute('PRAGMA foreign_key_check').fetchall()
+            if violations:
+                raise RuntimeError(f'jobs v11 migration foreign_key_check failed: {len(violations)}')
+            conn.execute(
+                'INSERT OR IGNORE INTO platform_migrations(version,applied_at) VALUES(11,?)',
+                (now(),),
+            )
+            conn.execute('COMMIT')
+        except Exception:
+            conn.execute('ROLLBACK')
+            raise
+        conn.execute('PRAGMA foreign_keys=ON')
+    finally:
+        conn.close()
 
 
 def _backfill_section_versions(conn) -> None:

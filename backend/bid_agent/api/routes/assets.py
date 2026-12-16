@@ -1,7 +1,7 @@
 """Enterprise assets API (B09 draft)."""
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -9,8 +9,8 @@ from bid_agent.core.identity import Principal
 from bid_agent.core.security import current_user
 from bid_agent.infrastructure.object_store import FileTooLarge, object_store
 from bid_agent.repositories import assets
-from bid_agent.repositories.platform import NotFoundError
-from bid_agent.services import enterprise_assets
+from bid_agent.repositories.platform import ConflictError, ForbiddenError, NotFoundError
+from bid_agent.services import asset_parse_jobs, enterprise_assets
 
 router = APIRouter(prefix='/v1', tags=['enterprise-assets'])
 
@@ -46,6 +46,16 @@ class AssetPatchBody(BaseModel):
     review_notes: str | None = Field(default=None, max_length=2000)
     tags: list[str] | None = Field(default=None, max_length=40)
     metadata: dict | None = None
+
+
+class AssetParseBody(BaseModel):
+    version_id: str | None = Field(default=None, max_length=120)
+    parse_method: str = Field(default='auto', max_length=40)
+
+
+class AssetFieldPatchBody(BaseModel):
+    value: str | None = Field(default=None, max_length=500)
+    status: Literal['suggested', 'confirmed', 'rejected'] | None = None
 
 
 @router.get('/enterprise-assets')
@@ -117,6 +127,55 @@ def download_version(version_id: str, user: Principal = Depends(current_user)):
         media_type=version['media_type'],
         headers={'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store'},
     )
+
+
+@router.post('/projects/{project_id}/assets/{asset_id}/parse-jobs', status_code=202)
+def create_asset_parse_job(
+    project_id: str,
+    asset_id: str,
+    body: AssetParseBody | None = None,
+    idempotency_key: str = Header(min_length=1, max_length=128, alias='Idempotency-Key'),
+    user: Principal = Depends(current_user),
+):
+    payload = body or AssetParseBody()
+    try:
+        job = asset_parse_jobs.start(
+            project_id,
+            asset_id,
+            user,
+            version_id=payload.version_id,
+            parse_method=payload.parse_method,
+            idempotency_key=idempotency_key,
+        )
+        return {'job': job}
+    except (NotFoundError, ConflictError, ForbiddenError):
+        raise
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get('/enterprise-asset-versions/{version_id}/fields')
+def asset_version_fields(version_id: str, user: Principal = Depends(current_user)):
+    try:
+        return enterprise_assets.list_asset_fields(version_id, user)
+    except (NotFoundError, ForbiddenError):
+        raise
+
+
+@router.patch('/enterprise-asset-fields/{field_id}')
+def patch_asset_field(
+    field_id: str,
+    body: AssetFieldPatchBody,
+    user: Principal = Depends(current_user),
+):
+    try:
+        return enterprise_assets.update_asset_field(
+            field_id, user, value=body.value, status=body.status,
+        )
+    except (NotFoundError, ForbiddenError):
+        raise
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.get('/projects/{project_id}/assets')

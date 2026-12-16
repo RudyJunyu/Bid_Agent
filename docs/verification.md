@@ -1,5 +1,14 @@
 # 0.3.0 验证记录
 
+## 2026-12-16 21:15：企业资产附件解析、字段确认与证据引用
+
+- **数据迁移**：SQLite platform v11 新增 `enterprise_asset_parses`、`enterprise_asset_fields`，并在主事务外重建 `jobs`（保留旧 job 行；`document_version_id` 可空；末尾新增 `asset_version_id` FK；重建索引并执行 `foreign_key_check`）。PostgreSQL 新增 Alembic revision `b08_0003`（`down_revision=b08_0002`），`SCHEMA_REVISION=b08_0003`，`postgres_transfer` 源库版本门槛升到 v11。旧 job 行、旧标题／文档解析回归仍通过。
+- **新增回归**：`tests/test_asset_parsing.py` 6 项，覆盖：解析任务入队／幂等重放同任务／同版本换幂等键 409；DOCX 解析 5 字段（证书编号、持证主体、颁发机构、发证日期、有效期至）及日期规范化与 `source_refs`；人工确认同步资产主数据；检索命中且需 `asset_version_id`、未关联项目不可检索；成章引用附件证据含 `证书编号：CN-ASSET-2026-0088` 与 `附件 v1` 且不再被清洁为【待补充】；过期资产块不可检索且确认过期日期使资产过期不可用；同版本重解析保留已确认人工值；无权限确认 Forbidden；Worker 分发 `asset_parse`；SQLite v10→v11 重建保留旧 job 行且外键检查通过；块内 `<!-- page:N -->` 标记驱动字段页码与证据块切分。
+- **自动化结果**：SQLite 全量 `python -m pytest -q` 为 **126 passed、4 skipped**；隔离 PostgreSQL 17 容器（非超级用户 `bid_test` 拥有全新空库）全量 **130 passed**，包含 `b08_0001`→`b08_0003` 升级、SQLite v11→PostgreSQL 离线迁库逐列校验、运行角色权限；`ruff check backend tests scripts`、`node --check frontend/web/workspace.js`（及 `app.js`）、`git diff --check` 通过。验证后已删除隔离容器，未触碰既有容器与业务库。
+- **真实 API＋Worker 端到端验收**：在 `.tmp-e2e/asset-parse-20261216/` 隔离 SQLite 与对象存储上启动真实 `uvicorn` API 与 `python -m bid_agent.worker`，`BID_AUTH_ENABLED=true`，通过 `/auth/login`＋CSRF 调用 API。上传 2 页文本 PDF 证书附件（第 1 页封面、第 2 页证书字段）并关联项目：创建解析任务返回 202（`kind=asset_parse`，同幂等键重放同任务，换 key 返回 409）；Worker 2.5 秒完成（`parse_method=pdfplumber`，`parser_version=bid-parser-v2`，5 个字段，2 个证据块），字段原值、日期规范化值（`2025-01-01`／`2028-12-31`）与 `source_refs` 页码均为 p.2；逐项确认 5 字段后资产证书编号／主体／颁发机构／日期／有效期同步、状态 `active` 且 `usable=true`，项目资产 `parse_status=parsed`、`field_confirmed_count=5`；目录与响应矩阵重建后规则成章，正文含 `附件 v1`、`附件证据（p.2）` 及 `证书编号：CN-E2E-ISO9001-2026-888`，`asset_quote_count=3`。脚本与结果在未跟踪临时目录，不提交。
+- **验收发现并已修复的问题**：① 章节级 block 跨页时 `page_start` 只有首页，已改为跟踪块内 `<!-- page:N -->` 标记，字段与证据块均定位到真实页码；② `compose_section_body` 末段无条件把 `证书编号：...` 替换为【待补充】，误伤证据原文与确认字段，已改为按证据语料调用 `scrub_unsupported_facts`，只清洗语料外赋值，并新增回归断言。③ 2 页样例最初每页文本不足 80 字，`parse_method=auto` 按预检走 MinerU 且本机 DNS 无法下载结果包而失败；补足文本层后走本地 pdfplumber，说明短文本 PDF 的自动判定限制。
+- **未覆盖**：工作台新增的解析状态／按钮／字段确认交互未做真实浏览器点击验收（仅静态 JS 语法检查与 API 端到端验证）；MinerU 扫描件 PDF 解析与 OCR 字段抽取质量未评测；真实模型成章引用资产附件证据未在本轮重跑（规则成章链路已验证，模型路径仍复用同一证据语料与清洗函数）。
+
 ## 2026-12-16 20:57：成章提示词保留已有事实复验
 
 - **改动**：`draft_section_with_llm` 系统提示明确要求材料中已有的证书编号、人员姓名、金额、电话、身份证、日期等事实必须原样沿用，不得改写、删减或写成【待补充】；只有确实没有的信息才写【待补充】。
@@ -381,4 +390,4 @@ python scripts/eval_requirement_recall.py \
 - PostgreSQL 正式生产切流、S3 真实桶、独立 PDF Worker、完整标书协同编辑仍属后续。B08／B10／B12／B16 均为草稿骨架或 SQLite 先行能力，不等于方案级全部验收完成。同步模板化 DOCX、闸门、章节、矩阵、审查、资产、关键词检索与证据成章已有 API 回归，不等于人工视觉黄金样本、多级会签、多租户隔离与业务签字。B07 规则／hybrid 精抽、要求清单 UI 与安阳单样本召回已有记录，不等于方案级字段验收完成。旧分析长请求仍未迁入可恢复后台任务；LLM 精抽与导出已于 2026-12-14 迁入数据库任务并由同一 Worker 执行，但容器级 Worker 强杀恢复未做。
 - 账号找回／重置、成员撤销、统一业务审计、企业级多租户与生产安全加固尚未完成；单点登录已有可开关的 OIDC 实现，但尚未用真实身份提供商联调。独立账号管理页面仍未提供，成员权限分配走接口。
 - Electron 安装包未构建。GitHub Actions 已执行并通过（2026-12-15 运行 `49351618742` 的 `postgres` 与 `test` 均绿；之后新增回归仅在本地通过，最新推送结果以工作流页面为准）。CI 保留仓库原有回归、静态检查、Compose 启动和直接 HTTP 健康检查，不依赖未提交的验证脚本。
-- `b08_0002` 与 SQLite platform v10 已于 2026-12-16 在隔离 PostgreSQL 17 容器上复核（PostgreSQL 全量 123 passed，SQLite 119 passed、4 skipped）。真实模型批量章节生成已于 2026-12-16 在隔离 SQLite＋真实 API／Worker 上跑通（4 章 36.2 秒，版本来源 `llm_generate` 正确；发现模型会把材料已有证书编号过度保守写回【待补充】）。工作台批量生成、历史对比与恢复仍未做浏览器点击验收。仍需保留生产切流、容量与人工验收缺口。
+- `b08_0003` 与 SQLite platform v11 已于 2026-12-16 在隔离 PostgreSQL 17 容器上复核（PostgreSQL 全量 130 passed，SQLite 126 passed、4 skipped）。真实模型批量章节生成已于 2026-12-16 在隔离 SQLite＋真实 API／Worker 上跑通（4 章 36.2 秒，版本来源 `llm_generate` 正确；后续已收紧提示词保留材料已有证书编号并复跑，证书编号出现 3 次）。企业资产 PDF 附件解析／字段确认／规则成章引用已于 2026-12-16 在隔离 API＋Worker 上跑通（5 字段、字段与摘录页码 p.2、证书编号保留；成章清洁误伤证据编号的问题已修复）。工作台批量生成、历史对比与恢复以及资产解析／字段确认 UI 仍未做浏览器点击验收；MinerU 扫描件解析、真实模型引用资产附件证据与 OCR 质量评测未重跑。仍需保留生产切流、容量与人工验收缺口。

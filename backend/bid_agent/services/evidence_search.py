@@ -7,10 +7,17 @@ import re
 from typing import Any
 
 from bid_agent.core.identity import Principal
-from bid_agent.repositories import assets, bids, indexes, requirements as requirement_repo, workspace
+from bid_agent.repositories import (
+    asset_parsing as asset_parsing_repo,
+    assets,
+    bids,
+    indexes,
+    requirements as requirement_repo,
+    workspace,
+)
 from bid_agent.repositories.platform import transaction
 from bid_agent.repositories.workspace import check_access
-from bid_agent.services import vector_index
+from bid_agent.services import asset_parsing as asset_parsing_service, vector_index
 
 
 def rebuild_index(project_id: str, user: Principal, *, notes: str = '') -> dict:
@@ -209,10 +216,22 @@ def _build_corpus(project_id: str, user: Principal) -> dict:
 
     linked_assets = assets.list_for_project(project_id, user, usable_only=False)
     for asset in linked_assets:
+        latest = asset.get('latest_version')
+        parsed = asset_parsing_repo.get_parse(latest['id']) if latest else None
+        if parsed:
+            confirmed = asset_parsing_repo.list_confirmed_fields(latest['id'])
+            chunks.extend(
+                asset_parsing_service.build_asset_chunks(asset, latest, parsed['result'], confirmed)
+            )
+            continue
         chunks.append({
             'id': f"asset:{asset['id']}",
             'source_type': 'enterprise_asset',
             'source_id': asset['id'],
+            'asset_id': asset['id'],
+            'asset_version_id': latest['id'] if latest else None,
+            'asset_version': latest.get('version') if latest else None,
+            'source_kind': 'metadata',
             'title': asset.get('title') or '资产',
             'text': ' '.join(
                 str(part or '')
@@ -224,6 +243,9 @@ def _build_corpus(project_id: str, user: Principal) -> dict:
                     ' '.join(asset.get('tags') or []),
                 )
             ),
+            'quote': '',
+            'page': None,
+            'section_path': [],
             'usable': bool(asset.get('usable')),
         })
 

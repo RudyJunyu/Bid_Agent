@@ -33,13 +33,17 @@ def public_job(row) -> dict:
 def _create_job_in_conn(
     conn,
     project_id: str,
-    document_version_id: str,
+    document_version_id: str | None,
     kind: str,
     options: dict,
     idempotency_key: str,
     user,
+    *,
+    asset_version_id: str | None = None,
 ) -> tuple[dict, bool]:
     request_content = {'version_id': document_version_id, 'options': options}
+    if asset_version_id is not None:
+        request_content['asset_version_id'] = asset_version_id
     if kind != 'parse':
         request_content['kind'] = kind
     canonical = json.dumps(request_content, sort_keys=True, separators=(',', ':'))
@@ -51,10 +55,18 @@ def _create_job_in_conn(
         if existing['request_hash'] != digest:
             raise ConflictError('幂等键已用于不同的任务参数或文档版本')
         return public_job(existing), False
+    if asset_version_id is not None:
+        active = conn.execute(
+            '''SELECT id FROM jobs WHERE asset_version_id=? AND kind=?
+               AND status IN ('queued','running','retry_wait','cancelling') LIMIT 1''',
+            (asset_version_id, kind),
+        ).fetchone()
+        if active:
+            raise ConflictError('该资产附件版本已有进行中的解析任务，请等待完成或先取消')
     job_id, timestamp = new_id('job'), now()
     conn.execute('''INSERT INTO jobs(id,project_id,document_version_id,kind,status,options_json,idempotency_key,
-        request_hash,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
-        (job_id, project_id, document_version_id, kind, 'queued', json.dumps(options), idempotency_key, digest, user.id, timestamp, timestamp))
+        request_hash,created_by,created_at,updated_at,asset_version_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
+        (job_id, project_id, document_version_id, kind, 'queued', json.dumps(options), idempotency_key, digest, user.id, timestamp, timestamp, asset_version_id))
     _event(conn, job_id, 'queued', status='queued', progress=0)
     # A database rollback also removes the message. Publish only after this transaction commits.
     _enqueue(conn, job_id)
@@ -96,6 +108,31 @@ def create_project_job(
             raise NotFoundError('文档版本不存在或不属于当前项目')
         return _create_job_in_conn(
             conn, project_id, document_version_id, kind, options, idempotency_key, user,
+        )
+
+
+def create_asset_job(
+    project_id: str,
+    asset_version_id: str,
+    kind: str,
+    options: dict,
+    idempotency_key: str,
+    user,
+) -> tuple[dict, bool]:
+    """Create an asset attachment job only when the asset is linked to the project."""
+    with transaction(immediate=True) as conn:
+        check_access(conn, project_id, user, write=True)
+        linked = conn.execute(
+            '''SELECT v.id FROM enterprise_asset_versions v
+               JOIN project_asset_links l ON l.asset_id=v.asset_id AND l.project_id=?
+               WHERE v.id=?''',
+            (project_id, asset_version_id),
+        ).fetchone()
+        if not linked:
+            raise NotFoundError('资产附件版本不存在或尚未关联到当前项目')
+        return _create_job_in_conn(
+            conn, project_id, None, kind, options, idempotency_key, user,
+            asset_version_id=asset_version_id,
         )
 
 
@@ -281,6 +318,47 @@ def complete(job_id: str, token: str, result: dict) -> bool:
         if row['kind'] != 'parse':
             payload['result'] = result
         _event(conn, job_id, 'succeeded', **payload)
+        return True
+
+
+def complete_asset_parse(
+    job_id: str,
+    token: str,
+    *,
+    asset_id: str,
+    asset_version_id: str,
+    parser_version: str,
+    parse_method: str,
+    result: dict,
+    chunk_count: int,
+    fields: list[dict],
+    summary: dict,
+) -> bool:
+    """Atomically save a parsed asset attachment, refresh suggested fields and finish the job."""
+    from bid_agent.repositories import asset_parsing
+
+    with transaction(immediate=True) as conn:
+        if _cancel_if_requested(conn, job_id, token):
+            return False
+        row = conn.execute('SELECT asset_version_id FROM jobs WHERE id=?', (job_id,)).fetchone()
+        if not row or row['asset_version_id'] != asset_version_id:
+            raise ConflictError('任务与资产附件版本不匹配')
+        timestamp = now()
+        asset_parsing.write_parse_in_conn(
+            conn,
+            asset_id=asset_id,
+            asset_version_id=asset_version_id,
+            job_id=job_id,
+            parser_version=parser_version,
+            parse_method=parse_method,
+            result=result,
+            chunk_count=chunk_count,
+            fields=fields,
+            timestamp=timestamp,
+        )
+        conn.execute('''UPDATE jobs SET status='succeeded',stage='succeeded',progress=100,lease_token=NULL,
+            lease_expires_at=NULL,error_code=NULL,error_message=NULL,retryable=0,updated_at=? WHERE id=?''', (timestamp, job_id))
+        _event(conn, job_id, 'succeeded', status='succeeded', progress=100, result=summary)
         return True
 
 

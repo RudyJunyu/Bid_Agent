@@ -10,7 +10,7 @@ const state = {
   reviewRuns: [], auditLogs: [], findingFilter: "open", projectAssets: [], expiredAssets: [], exports: [],
   activeView: "source", refreshSerial: 0, requirementsSerial: 0, pipelineSerial: 0, eventCursor: 0,
   templatesLoaded: false, matrixError: "",
-  sectionVersions: [], sectionHistoryFor: "", sectionJobResults: {},
+  sectionVersions: [], sectionHistoryFor: "", sectionJobResults: {}, assetFields: {},
 };
 const changeSourceLabels = {
   manual: "人工编辑", rule_generate: "证据生成", llm_generate: "模型成章",
@@ -23,9 +23,14 @@ const assetCategoryLabels = {
 const assetStatusLabels = {
   draft: "草稿", pending_review: "待核实", active: "有效", expired: "过期", disabled: "停用",
 };
+const assetFieldStatusLabels = { suggested: "待确认", confirmed: "已确认", rejected: "已忽略" };
+const assetParseStatusLabels = {
+  not_parsed: "未解析", queued: "排队中", running: "解析中", retry_wait: "等待重试",
+  cancelling: "取消中", cancelled: "已取消", failed: "解析失败", parsed: "已解析",
+};
 const labels = { queued: "排队中", running: "执行中", retry_wait: "等待重试", succeeded: "已完成", failed: "失败", cancelling: "取消中", cancelled: "已取消" };
-const jobKindLabels = { parse: "文档解析", requirement_refine: "要求精抽", export: "文件导出", section_generation: "章节生成" };
-const stages = { queued: "等待 Worker 领取", starting: "开始处理", verifying_source: "校验原件", parsing: "解析文档", normalizing: "统一结构", requirement_refine: "规则与模型精抽", export_docx: "生成 DOCX / PDF", section_generating: "逐章生成正文", succeeded: "完成", failed: "失败", cancelled: "已取消", cancelling: "等待当前步骤结束", retry_wait: "等待自动重试" };
+const jobKindLabels = { parse: "文档解析", requirement_refine: "要求精抽", export: "文件导出", section_generation: "章节生成", asset_parse: "资产附件解析" };
+const stages = { queued: "等待 Worker 领取", starting: "开始处理", verifying_source: "校验原件", parsing: "解析文档", normalizing: "统一结构", requirement_refine: "规则与模型精抽", export_docx: "生成 DOCX / PDF", section_generating: "逐章生成正文", asset_verifying: "校验附件原件", asset_parsing: "解析附件正文", asset_normalizing: "整理附件结构", asset_extracting: "抽取结构化字段", asset_saving: "保存解析结果", succeeded: "完成", failed: "失败", cancelled: "已取消", cancelling: "等待当前步骤结束", retry_wait: "等待自动重试" };
 const categoryLabels = {
   overview: "概览", qualification: "资格", rejection: "废标",
   commercial: "商务", technical: "技术", scoring: "评分",
@@ -192,6 +197,7 @@ async function selectProject(id) {
     state.auditLogs = [];
     state.projectAssets = [];
     state.expiredAssets = [];
+    state.assetFields = {};
     state.exports = [];
     state.eventCursor = 0;
     state.activeView = "source";
@@ -721,6 +727,8 @@ async function loadPipeline(quiet = false) {
   state.projectAssets = projectAssets.assets || [];
   state.expiredAssets = projectAssets.expired || [];
   state.exports = exports.exports || [];
+  await loadAssetFields(projectId, serial);
+  if (projectId !== state.projectId || serial !== state.pipelineSerial) return;
   renderAssets();
   renderStages();
   renderBids();
@@ -733,6 +741,23 @@ async function loadPipeline(quiet = false) {
   if (!state.templatesLoaded || !quiet) await loadExportTemplates();
   applyView();
   if (!quiet) notify("已刷新资产、阶段、目录、章节、矩阵、审查与导出");
+}
+
+async function loadAssetFields(projectId = state.projectId, serial = state.pipelineSerial) {
+  const targets = state.projectAssets
+    .filter((item) => item.latest_version?.parse_status === "parsed")
+    .map((item) => item.latest_version.id);
+  const missing = targets.filter((versionId) => !(versionId in state.assetFields));
+  if (!missing.length) return;
+  await Promise.all(missing.map(async (versionId) => {
+    try {
+      const data = await api.request(`/v1/enterprise-asset-versions/${versionId}/fields`);
+      state.assetFields[versionId] = data.fields || [];
+    } catch (error) {
+      state.assetFields[versionId] = [];
+    }
+  }));
+  if (projectId !== state.projectId || serial !== state.pipelineSerial) return;
 }
 
 function renderAssets() {
@@ -761,10 +786,91 @@ function renderAssets() {
     meta.append(element("span", item.usable ? "可用于生成" : "不可用于生成", "muted"));
     if (item.expires_on) meta.append(element("span", `到期 ${item.expires_on}`, "muted"));
     card.append(meta);
-    if (item.latest_version) {
-      const link = element("a", `附件 v${item.latest_version.version} · ${item.latest_version.file_name}`);
-      link.href = `${api.base}/v1/enterprise-asset-versions/${item.latest_version.id}/download`;
+    const latestVersion = item.latest_version;
+    if (latestVersion) {
+      const link = element("a", `附件 v${latestVersion.version} · ${latestVersion.file_name}`);
+      link.href = `${api.base}/v1/enterprise-asset-versions/${latestVersion.id}/download`;
       card.append(link);
+      const parseStatus = latestVersion.parse_status || "not_parsed";
+      const parseMeta = element("div", "", "matrix-meta");
+      parseMeta.append(element("span", `附件解析：${assetParseStatusLabels[parseStatus] || parseStatus}`, "badge"));
+      if (latestVersion.parser_version) parseMeta.append(element("span", `解析器 ${latestVersion.parser_version}`, "muted"));
+      if (latestVersion.parse_method) parseMeta.append(element("span", `方式 ${latestVersion.parse_method}`, "muted"));
+      if (parseStatus === "parsed") {
+        parseMeta.append(element("span", `字段 ${latestVersion.field_confirmed_count || 0}/${latestVersion.field_count || 0} 已确认`, "muted"));
+        parseMeta.append(element("span", `证据块 ${latestVersion.chunk_count || 0}`, "muted"));
+      }
+      card.append(parseMeta);
+      if (latestVersion.parse_error) card.append(element("p", `解析失败：${latestVersion.parse_error}`, "job-error"));
+      const activeParse = ["queued", "running", "retry_wait", "cancelling"].includes(parseStatus);
+      if (canEdit()) {
+        const parseButton = action(
+          activeParse ? "解析中…" : (parseStatus === "parsed" ? "重新解析附件" : "解析附件"),
+          async () => {
+            await api.request(`/v1/projects/${state.projectId}/assets/${item.id}/parse-jobs`, {
+              method: "POST",
+              headers: { "Idempotency-Key": requestKey() },
+              body: { version_id: latestVersion.id, parse_method: "auto" },
+            });
+            delete state.assetFields[latestVersion.id];
+            notify(`已提交附件解析：${item.title}，可在任务中心查看进度`);
+            await refreshProject({ includePipeline: true });
+          },
+          activeParse,
+        );
+        parseButton.className = "asset-parse-button";
+        card.append(parseButton);
+      }
+      if (parseStatus === "parsed") {
+        const fields = state.assetFields[latestVersion.id];
+        if (Array.isArray(fields) && fields.length) {
+          const box = element("div", "", "asset-fields");
+          box.append(element("div", "结构化字段（确认后写入资产信息并可作为成章证据）", "muted"));
+          for (const field of fields) {
+            const row = element("div", "", "asset-field");
+            row.append(element("span", field.label || field.field_key, "badge"));
+            const valueInput = document.createElement("input");
+            valueInput.value = field.value || "";
+            valueInput.maxLength = 500;
+            valueInput.disabled = !canEdit() || field.status === "confirmed";
+            valueInput.setAttribute("aria-label", `${field.label || field.field_key}值`);
+            row.append(valueInput);
+            const statusClass = field.status === "confirmed" ? "confirmed" : field.status === "rejected" ? "rejected" : "pending";
+            row.append(element("span", assetFieldStatusLabels[field.status] || field.status, `state state-${statusClass} field-status`));
+            const refs = field.source_refs || [];
+            if (refs.length) {
+              const page = refs[0].page ? `p.${refs[0].page} · ` : "";
+              row.append(element("span", `${page}“${(refs[0].quote || "").slice(0, 80)}”`, "muted field-source"));
+            }
+            if (canEdit() && field.status !== "confirmed") {
+              row.append(action("确认", async () => {
+                const value = valueInput.value.trim();
+                if (!value) return notify("确认字段需要填写非空值", true);
+                await api.request(`/v1/enterprise-asset-fields/${field.id}`, {
+                  method: "PATCH", body: { value, status: "confirmed" },
+                });
+                delete state.assetFields[latestVersion.id];
+                notify(`已确认字段：${field.label}`);
+                await loadPipeline(true);
+              }));
+            }
+            if (canEdit() && field.status !== "rejected") {
+              row.append(action("忽略", async () => {
+                await api.request(`/v1/enterprise-asset-fields/${field.id}`, {
+                  method: "PATCH", body: { status: "rejected" },
+                });
+                delete state.assetFields[latestVersion.id];
+                notify(`已忽略字段：${field.label}`);
+                await loadPipeline(true);
+              }));
+            }
+            box.append(row);
+          }
+          card.append(box);
+        } else if (Array.isArray(fields)) {
+          card.append(element("div", "未识别到结构化字段，可在资产信息中手工补充。", "muted"));
+        }
+      }
     } else {
       card.append(element("div", "尚无附件版本", "muted"));
     }
@@ -1461,13 +1567,28 @@ $("createAsset").addEventListener("click", async () => {
       },
     });
     const file = $("assetFile").files?.[0];
+    let versionId = "";
     if (file) {
       const form = new FormData();
       form.append("file", file);
       form.append("notes", "工作台上传");
-      await api.request(`/v1/enterprise-assets/${asset.id}/versions`, { method: "POST", body: form });
+      const uploaded = await api.request(`/v1/enterprise-assets/${asset.id}/versions`, { method: "POST", body: form });
+      versionId = uploaded.version?.id || "";
     }
     await api.request(`/v1/projects/${state.projectId}/assets/${asset.id}/link`, { method: "POST", body: {} });
+    let parseNote = "";
+    if (versionId) {
+      try {
+        await api.request(`/v1/projects/${state.projectId}/assets/${asset.id}/parse-jobs`, {
+          method: "POST",
+          headers: { "Idempotency-Key": requestKey() },
+          body: { version_id: versionId, parse_method: "auto" },
+        });
+        parseNote = "；附件解析任务已提交";
+      } catch (error) {
+        parseNote = `；但解析任务提交失败：${error.message}`;
+      }
+    }
     $("assetTitle").value = "";
     $("assetSubject").value = "";
     $("assetCertNo").value = "";
@@ -1475,8 +1596,8 @@ $("createAsset").addEventListener("click", async () => {
     $("assetIssuedOn").value = "";
     $("assetExpiresOn").value = "";
     $("assetFile").value = "";
-    notify(`已创建并关联：${asset.title}${asset.usable ? "" : "（当前不可用于生成）"}`);
-    await loadPipeline(true);
+    notify(`已创建并关联：${asset.title}${asset.usable ? "" : "（当前不可用于生成）"}${parseNote}`, parseNote.includes("失败"));
+    await refreshProject({ includePipeline: true });
   } catch (error) { handleError(error); }
   finally { $("createAsset").disabled = !canEdit(); }
 });

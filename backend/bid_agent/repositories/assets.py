@@ -152,7 +152,7 @@ def get_asset(asset_id: str, user: Principal) -> dict:
         _refresh_expired(conn, row)
         row = conn.execute('SELECT * FROM enterprise_assets WHERE id=?', (asset_id,)).fetchone()
         versions = [
-            dict(item)
+            _decorate_version(conn, dict(item))
             for item in conn.execute(
                 '''SELECT id,asset_id,version,file_name,media_type,sha256,size_bytes,
                           created_by,created_at,notes
@@ -210,7 +210,7 @@ def list_assets(
                    ORDER BY version DESC LIMIT 1''',
                 (item['id'],),
             ).fetchone()
-            item['latest_version'] = dict(latest) if latest else None
+            item['latest_version'] = _decorate_version(conn, dict(latest)) if latest else None
             item['usable'] = _is_usable(item)
             if usable_only and not item['usable']:
                 continue
@@ -338,12 +338,55 @@ def list_for_project(
                    ORDER BY version DESC LIMIT 1''',
                 (item['id'],),
             ).fetchone()
-            item['latest_version'] = dict(latest) if latest else None
+            item['latest_version'] = _decorate_version(conn, dict(latest)) if latest else None
             item['usable'] = _is_usable(item)
             if usable_only and not item['usable']:
                 continue
             result.append(item)
         return result
+
+
+def _decorate_version(conn, version: dict) -> dict:
+    """Attach parse job state and parsed field counts to an immutable attachment version."""
+    version_id = version['id']
+    parse = conn.execute(
+        '''SELECT parser_version,parse_method,chunk_count,field_count,created_at,updated_at
+           FROM enterprise_asset_parses WHERE asset_version_id=?''',
+        (version_id,),
+    ).fetchone()
+    job = conn.execute(
+        '''SELECT id,status,progress,stage,error_code,error_message,updated_at
+           FROM jobs WHERE asset_version_id=? ORDER BY created_at DESC,id DESC LIMIT 1''',
+        (version_id,),
+    ).fetchone()
+    confirmed = 0
+    if parse:
+        confirmed_row = conn.execute(
+            '''SELECT COUNT(*) AS total FROM enterprise_asset_fields
+               WHERE asset_version_id=? AND status='confirmed' ''',
+            (version_id,),
+        ).fetchone()
+        confirmed = int(confirmed_row['total'] or 0)
+    if job and job['status'] != 'succeeded':
+        status = job['status']
+    elif parse:
+        status = 'parsed'
+    else:
+        status = 'not_parsed'
+    version.update({
+        'parse_status': status,
+        'parse_job_id': job['id'] if job else None,
+        'parse_progress': int(job['progress'] or 0) if job else 0,
+        'parse_stage': job['stage'] if job else None,
+        'parse_error': job['error_message'] if job and job['status'] in {'failed', 'retry_wait'} else None,
+        'parsed_at': parse['created_at'] if parse else None,
+        'parser_version': parse['parser_version'] if parse else None,
+        'parse_method': parse['parse_method'] if parse else None,
+        'chunk_count': int(parse['chunk_count'] or 0) if parse else 0,
+        'field_count': int(parse['field_count'] or 0) if parse else 0,
+        'field_confirmed_count': confirmed,
+    })
+    return version
 
 
 def _public_asset(row) -> dict:

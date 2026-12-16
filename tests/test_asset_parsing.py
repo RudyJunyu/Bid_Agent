@@ -310,6 +310,74 @@ def test_confirming_expired_field_marks_asset_expired_and_is_audited(client):
     assert expires_after['value'] == '2024-06-30'
 
 
+def test_unknown_expiry_cannot_reactivate_expired_asset(client):
+    project = _project(client, '过期证书未知到期日校验样例')
+    project_id = project['id']
+    asset = client.post(
+        '/v1/enterprise-assets',
+        json={
+            'category': 'qualification',
+            'title': '已过期证书（未知到期日样例）',
+            'status': 'active',
+            'expires_on': (date.today() + timedelta(days=180)).isoformat(),
+        },
+    ).json()
+    version = _upload_asset_version(
+        client,
+        asset['id'],
+        ['质量管理体系认证证书', '证书编号：CERT-UNKNOWN-888', '有效期至：2024-06-30'],
+    )
+    client.post(f'/v1/projects/{project_id}/assets/{asset["id"]}/link')
+    job = _start_parse(client, project_id, asset['id']).json()['job']
+    _run_job(job['id'])
+    fields = client.get(f'/v1/enterprise-asset-versions/{version["id"]}/fields').json()['fields']
+    expires_field = next(item for item in fields if item['field_key'] == 'expires_on')
+    confirmed = client.patch(
+        f'/v1/enterprise-asset-fields/{expires_field["id"]}',
+        json={'status': 'confirmed', 'value': '2024-06-30'},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()['asset']['status'] == 'expired'
+    assert confirmed.json()['asset']['usable'] is False
+
+    # Confirming an unparseable expiry must be rejected instead of reactivating the asset.
+    invalid = client.patch(
+        f'/v1/enterprise-asset-fields/{expires_field["id"]}',
+        json={'status': 'confirmed', 'value': '未知'},
+    )
+    assert invalid.status_code == 400, invalid.text
+    assert 'YYYY-MM-DD' in invalid.json()['detail']
+    still = client.get(f'/v1/enterprise-assets/{asset["id"]}').json()
+    assert still['status'] == 'expired'
+    assert still['usable'] is False
+    assert still['expires_on'] == '2024-06-30'
+
+    impossible = client.patch(
+        f'/v1/enterprise-asset-fields/{expires_field["id"]}',
+        json={'status': 'confirmed', 'value': '2024-02-30'},
+    )
+    assert impossible.status_code == 400, impossible.text
+
+    # Clearing the expiry must not flip an expired asset back to active.
+    cleared = client.patch(
+        f'/v1/enterprise-assets/{asset["id"]}',
+        json={'clear_expires_on': True},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()['expires_on'] is None
+    assert cleared.json()['status'] == 'expired'
+    assert cleared.json()['usable'] is False
+
+    # An explicit valid future date is allowed to reactivate the asset.
+    fixed = client.patch(
+        f'/v1/enterprise-asset-fields/{expires_field["id"]}',
+        json={'status': 'confirmed', 'value': (date.today() + timedelta(days=365)).isoformat()},
+    )
+    assert fixed.status_code == 200, fixed.text
+    assert fixed.json()['asset']['status'] == 'active'
+    assert fixed.json()['asset']['usable'] is True
+
+
 def test_asset_field_confirmation_requires_writer_and_worker_dispatch(monkeypatch):
     from bid_agent import worker
     from bid_agent.repositories import asset_parsing

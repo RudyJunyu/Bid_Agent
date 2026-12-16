@@ -98,6 +98,49 @@ def test_expired_asset_not_usable_and_flagged_in_review(client):
     assert any('已过期' in title for title in titles)
 
 
+def test_asset_expiry_dates_are_strictly_validated(client):
+    for bad in ('未知', '2024/01/01', '2024-1-1', '2024-02-30'):
+        created = client.post(
+            '/v1/enterprise-assets',
+            json={
+                'category': 'qualification',
+                'title': '非法日期证书',
+                'status': 'active',
+                'expires_on': bad,
+            },
+        )
+        assert created.status_code == 400, created.text
+        assert 'YYYY-MM-DD' in created.json()['detail'] or '有效日期' in created.json()['detail']
+
+    valid = client.post(
+        '/v1/enterprise-assets',
+        json={
+            'category': 'qualification',
+            'title': '日期校验证书',
+            'status': 'active',
+            'expires_on': '2030-01-01',
+        },
+    )
+    assert valid.status_code == 201, valid.text
+    asset_id = valid.json()['id']
+    bad_patch = client.patch(f'/v1/enterprise-assets/{asset_id}', json={'expires_on': '未知'})
+    assert bad_patch.status_code == 400, bad_patch.text
+    assert client.get(f'/v1/enterprise-assets/{asset_id}').json()['expires_on'] == '2030-01-01'
+
+    # Legacy rows that already contain an unreadable date must not stay usable.
+    from bid_agent.repositories.platform import transaction
+
+    with transaction(immediate=True) as conn:
+        conn.execute(
+            "UPDATE enterprise_assets SET expires_on='未知', status='active' WHERE id=?",
+            (asset_id,),
+        )
+    legacy = client.get(f'/v1/enterprise-assets/{asset_id}').json()
+    assert legacy['status'] == 'active'
+    assert legacy['expired'] is True
+    assert legacy['usable'] is False
+
+
 def test_usable_only_list_excludes_draft_and_disabled(client):
     client.post(
         '/v1/enterprise-assets',

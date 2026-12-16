@@ -5,7 +5,13 @@ import json
 
 from bid_agent.core.identity import Principal
 from bid_agent.repositories import reviews
-from bid_agent.repositories.platform import NotFoundError, new_id, now, transaction
+from bid_agent.repositories.platform import (
+    ConflictError,
+    NotFoundError,
+    new_id,
+    now,
+    transaction,
+)
 from bid_agent.repositories.workspace import check_access
 
 CHANGE_SOURCES = (
@@ -16,6 +22,15 @@ CHANGE_SOURCES = (
     'seed_placeholder',
     'migration_backfill',
 )
+HUMAN_FINALIZED_RESPONSE_STATUSES = ('responded', 'waived')
+
+
+class SectionVersionConflict(ConflictError):
+    """The section changed after the caller captured its history version."""
+
+
+class SectionHumanFinalizedConflict(ConflictError):
+    """The section is linked to a requirement already marked responded or waived."""
 
 
 def create_bid_version(
@@ -163,6 +178,13 @@ def get_section(section_id: str, user: Principal) -> dict:
         return _load_section(conn, section_id, user, write=False)
 
 
+def get_section_state(section_id: str, user: Principal) -> tuple[dict, int]:
+    """Return the section row and its current history version number (0 when none)."""
+    with transaction() as conn:
+        section = _load_section(conn, section_id, user, write=False)
+        return section, _section_version_number(conn, section_id)
+
+
 def update_section(
     section_id: str,
     user: Principal,
@@ -172,6 +194,8 @@ def update_section(
     change_source: str = 'manual',
     job_id: str | None = None,
     restored_from_version_id: str | None = None,
+    expected_version: int | None = None,
+    protect_human_finalized: bool = False,
 ) -> tuple[dict, dict]:
     if change_source not in CHANGE_SOURCES:
         raise ValueError(f'非法章节变更来源：{change_source}')
@@ -184,6 +208,12 @@ def update_section(
     }
     with transaction(immediate=True) as conn:
         section = _load_section(conn, section_id, user, write=True)
+        if expected_version is not None and _section_version_number(conn, section_id) != int(expected_version):
+            raise SectionVersionConflict('章节在生成期间已被修改，已放弃自动写入')
+        if protect_human_finalized and _section_is_human_finalized(
+            conn, section['bid_version_id'], section_id,
+        ):
+            raise SectionHumanFinalizedConflict('章节已被人工标记为已响应或豁免，已放弃自动写入')
         new_title = title if title is not None else section['title']
         if not str(new_title or '').strip():
             raise ValueError('章节标题不能为空')
@@ -324,6 +354,25 @@ def _load_section(
         raise NotFoundError('章节不存在')
     check_access(conn, row['project_id'], user, write=write)
     return dict(row)
+
+
+def _section_version_number(conn, section_id: str) -> int:
+    row = conn.execute(
+        'SELECT COALESCE(MAX(version),0) FROM bid_section_versions WHERE section_id=?',
+        (section_id,),
+    ).fetchone()
+    return int(row[0] or 0)
+
+
+def _section_is_human_finalized(conn, bid_version_id: str, section_id: str) -> bool:
+    marks = ','.join('?' for _ in HUMAN_FINALIZED_RESPONSE_STATUSES)
+    row = conn.execute(
+        f'''SELECT 1 FROM requirement_responses
+            WHERE bid_version_id=? AND section_id=? AND response_status IN ({marks})
+            LIMIT 1''',
+        (bid_version_id, section_id, *HUMAN_FINALIZED_RESPONSE_STATUSES),
+    ).fetchone()
+    return row is not None
 
 
 def _content_stats(sections: list[dict]) -> dict:

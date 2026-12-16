@@ -7,7 +7,7 @@ from docx import Document
 
 from bid_agent.core.identity import Principal
 from bid_agent.infrastructure.object_store import object_store
-from bid_agent.repositories import bids, jobs, requirements as requirement_repo
+from bid_agent.repositories import bids, jobs, requirements as requirement_repo, responses
 from bid_agent.repositories.platform import ForbiddenError, NotFoundError, now, transaction
 from bid_agent.services import bid_sections, evidence_section, section_jobs
 
@@ -605,6 +605,177 @@ def test_postgres_alembic_heads_match_schema_revision():
     assert heads == {db_connection.SCHEMA_REVISION}
     assert revisions['b08_0002'] == 'b08_0001'
     assert revisions['b08_0003'] == 'b08_0002'
+
+
+def test_batch_generation_does_not_overwrite_manual_save_during_generation(client, monkeypatch):
+    _project_id, _version_id, bid = _seed(client)
+    cover = _section(bid, 'cover')
+    created = _start_batch(client, bid['id'], body={'section_ids': [cover['id']]})
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+
+    original_collect = evidence_section.collect_evidence
+
+    def collect_with_manual_edit(project_id, user, *, bid, section):
+        if section['id'] == cover['id']:
+            # Simulate a human saving the chapter while the model is generating.
+            saved = bid_sections.save_section(
+                cover['id'], user, body_markdown='人工在模型生成期间保存的正文。',
+            )
+            assert saved['version'] == 1
+        return original_collect(project_id, user, bid=bid, section=section)
+
+    monkeypatch.setattr(evidence_section, 'collect_evidence', collect_with_manual_edit)
+    result = _run_job(job['id'])
+    assert result['summary'] == {'planned': 1, 'total': 1, 'generated': 0, 'skipped': 1, 'failed': 0}
+    assert result['skipped'][0]['reason'] == 'section_changed'
+
+    refreshed = client.get(f'/v1/bid-sections/{cover["id"]}').json()
+    assert refreshed['body_markdown'] == '人工在模型生成期间保存的正文。'
+    versions = client.get(f'/v1/bid-sections/{cover["id"]}/versions').json()['versions']
+    assert len(versions) == 1
+    assert versions[0]['change_source'] == 'manual'
+
+
+def test_generate_from_evidence_conflicts_when_manual_edit_lands(client, monkeypatch):
+    _project_id, _version_id, bid = _seed(client)
+    cover = _section(bid, 'cover')
+    original_collect = evidence_section.collect_evidence
+
+    def collect_with_manual_edit(project_id, user, *, bid, section):
+        bid_sections.save_section(section['id'], user, body_markdown='人工先保存的正文。')
+        return original_collect(project_id, user, bid=bid, section=section)
+
+    monkeypatch.setattr(evidence_section, 'collect_evidence', collect_with_manual_edit)
+    response = client.post(
+        f'/v1/bid-sections/{cover["id"]}/generate-from-evidence',
+        json={'overwrite': True},
+    )
+    assert response.status_code == 409, response.text
+    assert '被修改' in response.json()['detail']
+    assert client.get(f'/v1/bid-sections/{cover["id"]}').json()['body_markdown'] == '人工先保存的正文。'
+
+
+def test_batch_generation_rechecks_human_finalized_before_and_during_chapter(client, monkeypatch):
+    _project_id, _version_id, bid = _seed(client)
+    commercial = _section(bid, 'commercial')
+    cover = _section(bid, 'cover')
+    rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuild.status_code == 200, rebuild.text
+    row = rebuild.json()['rows'][0]
+
+    created = _start_batch(
+        client, bid['id'], body={'section_ids': [commercial['id'], cover['id']]},
+    )
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+    assert [item['section_id'] for item in job['options']['targets']] == [
+        commercial['id'], cover['id'],
+    ]
+
+    # Mark commercial responded while the job is still queued; execution must re-check.
+    responded = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={
+            'response_status': 'responded',
+            'section_id': commercial['id'],
+            'response_summary': '排队后人工已响应',
+        },
+    )
+    assert responded.status_code == 200, responded.text
+
+    original_collect = evidence_section.collect_evidence
+
+    def collect_then_human_finalize(project_id, user, *, bid, section):
+        if section['id'] == cover['id']:
+            updated = responses.update_response(
+                row['id'], USER, response_status='responded', section_id=cover['id'],
+            )
+            assert updated['response_status'] == 'responded'
+        return original_collect(project_id, user, bid=bid, section=section)
+
+    monkeypatch.setattr(evidence_section, 'collect_evidence', collect_then_human_finalize)
+    result = _run_job(job['id'])
+    assert result['summary'] == {'planned': 2, 'total': 2, 'generated': 0, 'skipped': 2, 'failed': 0}
+    reasons = {item['section_id']: item['reason'] for item in result['skipped']}
+    assert reasons == {
+        commercial['id']: 'human_finalized',
+        cover['id']: 'human_finalized',
+    }
+    refreshed = client.get(f'/v1/bid-versions/{bid["id"]}').json()
+    assert next(
+        item for item in refreshed['sections'] if item['id'] == commercial['id']
+    )['body_markdown'] == ''
+    assert next(
+        item for item in refreshed['sections'] if item['id'] == cover['id']
+    )['body_markdown'] == ''
+
+
+def test_batch_generation_idempotent_replay_after_completion(client):
+    _project_id, _version_id, bid = _seed(client)
+    key = uuid4().hex
+    created = _start_batch(client, bid['id'], key=key)
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+    result = _run_job(job['id'])
+    assert result['summary']['failed'] == 0
+    assert result['summary']['generated'] == job['options']['planned_count']
+
+    # Replaying the same key after completion returns the original job instead of 400.
+    replay = _start_batch(client, bid['id'], key=key)
+    assert replay.status_code == 202, replay.text
+    replayed = replay.json()['job']
+    assert replayed['id'] == job['id']
+    assert replayed['status'] == 'succeeded'
+    assert replayed['options']['targets'] == job['options']['targets']
+
+    conflict = _start_batch(
+        client, bid['id'], key=key, body={'scope': 'all', 'overwrite': True},
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert '幂等键' in conflict.json()['detail']
+
+    fresh = _start_batch(client, bid['id'], key=uuid4().hex)
+    assert fresh.status_code == 400
+    assert '没有可生成' in fresh.json()['detail']
+
+
+def test_section_generation_recovers_after_worker_loss_without_duplicate_writes(client):
+    _project_id, _version_id, bid = _seed(client)
+    cover = _section(bid, 'cover')
+    qualification = _section(bid, 'qualification')
+    created = _start_batch(
+        client, bid['id'], body={'section_ids': [cover['id'], qualification['id']]},
+    )
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+    claimed = jobs.claim_job(job['id'])
+    assert claimed is not None
+    # First attempt finishes the first chapter, then the worker disappears.
+    first = evidence_section.generate_from_evidence(
+        cover['id'], USER, mark_generate_gate=False, job_id=job['id'],
+    )
+    assert first['version'] == 1
+    with transaction(immediate=True) as conn:
+        conn.execute('UPDATE jobs SET lease_expires_at=0 WHERE id=?', (job['id'],))
+    assert jobs.recover_stale_jobs() >= 1
+    assert jobs.get_job(job['id'], USER)['status'] == 'queued'
+
+    result = _run_job(job['id'])
+    assert result['summary'] == {
+        'planned': 2, 'total': 2, 'generated': 1, 'skipped': 1, 'failed': 0,
+    }
+    assert result['generated'][0]['section_id'] == qualification['id']
+    assert result['skipped'][0] == {
+        'section_id': cover['id'],
+        'title': cover['title'],
+        'reason': 'has_body_changed',
+    }
+    versions = client.get(f'/v1/bid-sections/{cover["id"]}/versions').json()['versions']
+    assert len(versions) == 1
+    assert '【待补充】' in client.get(
+        f'/v1/bid-sections/{qualification["id"]}'
+    ).json()['body_markdown']
 
 
 def test_export_uses_current_section_body_not_history(client):

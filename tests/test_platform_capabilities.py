@@ -371,6 +371,47 @@ def test_mineru_zip_reads_v2_content_list_and_applies_page_offset(monkeypatch, t
     assert (tmp_path / 'mineru_result.zip').exists()
 
 
+def test_mineru_page_markers_ignore_repeated_toc_title():
+    from bid_agent.infrastructure import mineru
+
+    markdown = (
+        '封面\n\n'
+        '资格要求\n\n'
+        '第一页正文\n\n'
+        '# 资格要求\n\n'
+        '第二页正文\n'
+    )
+    page_texts = {
+        0: ['封面', '资格要求', '第一页正文'],
+        1: ['资格要求', '第二页正文'],
+    }
+    result = mineru._inject_mineru_page_markers(markdown, page_texts)
+    assert result.startswith('<!-- page:1 -->\n\n封面')
+    assert result.count('<!-- page:') == 2
+    head, tail = result.split('<!-- page:2 -->', 1)
+    assert '第一页正文' in head
+    assert '# 资格要求' in head
+    assert '第二页正文' not in head
+    assert '第二页正文' in tail
+
+
+def test_mineru_ambiguous_single_block_page_stays_unmarked():
+    from bid_agent.infrastructure import mineru
+
+    markdown = '封面\n\n资格要求\n\n第一页正文\n\n# 资格要求\n\n第二页正文\n'
+    page_texts = {
+        0: ['封面'],
+        1: ['资格要求'],
+        2: ['资格要求', '第二页正文'],
+    }
+    result = mineru._inject_mineru_page_markers(markdown, page_texts)
+    assert '<!-- page:2 -->' not in result
+    assert '<!-- page:3 -->' in result
+    head, tail = result.split('<!-- page:3 -->', 1)
+    assert '第一页正文' in head
+    assert '第二页正文' in tail
+
+
 def test_mineru_zip_with_malformed_content_list_keeps_markdown(monkeypatch):
     import io
     import zipfile

@@ -18,6 +18,7 @@ SKIP_REASON_LABELS = {
     'has_body': '已有实质正文',
     'human_finalized': '人工已响应或豁免',
     'has_body_changed': '任务排队期间被写入正文',
+    'section_changed': '排队或生成期间章节被修改',
 }
 
 
@@ -70,7 +71,10 @@ def plan_targets(
             })
             continue
         targets.append({
-            'section_id': section['id'], 'title': title, 'overwrite': bool(overwrite),
+            'section_id': section['id'],
+            'title': title,
+            'overwrite': bool(overwrite),
+            'human_finalized_at_plan': section['id'] in human_finalized,
         })
     return {'bid': bid, 'targets': targets, 'skipped': skipped}
 
@@ -81,6 +85,64 @@ def _skip_summary(skipped: list[dict]) -> str:
         label = SKIP_REASON_LABELS.get(item.get('reason'), item.get('reason') or '已跳过')
         counts[label] = counts.get(label, 0) + 1
     return '；'.join(f'{label} {count} 章' for label, count in counts.items())
+
+
+def _request_snapshot(
+    bid_version_id: str,
+    *,
+    section_ids: list[str] | None,
+    scope: str,
+    overwrite: bool,
+    use_llm: bool,
+    mark_generate_gate: bool,
+) -> dict:
+    """Stable caller-supplied parameters used to validate idempotent replays."""
+    return {
+        'bid_version_id': bid_version_id,
+        'section_ids': list(dict.fromkeys(section_ids or [])),
+        'scope': scope,
+        'overwrite': bool(overwrite),
+        'use_llm': bool(use_llm),
+        'mark_generate_gate': bool(mark_generate_gate),
+    }
+
+
+def _find_replay(
+    project_id: str,
+    idempotency_key: str,
+    request: dict,
+    user,
+) -> dict | None:
+    existing = jobs.find_project_job(project_id, idempotency_key, user)
+    if not existing:
+        return None
+    if existing.get('kind') != KIND:
+        raise ConflictError('幂等键已用于其他类型的任务')
+    options = existing.get('options') or {}
+    stored = options.get('request')
+    if isinstance(stored, dict):
+        comparable = {
+            key: stored.get(key) for key in request
+        }
+        comparable['section_ids'] = list(dict.fromkeys(comparable.get('section_ids') or []))
+        comparable['overwrite'] = bool(comparable.get('overwrite'))
+        comparable['use_llm'] = bool(comparable.get('use_llm'))
+        comparable['mark_generate_gate'] = bool(comparable.get('mark_generate_gate', True))
+        if comparable != request:
+            raise ConflictError('幂等键已用于不同的任务参数或文档版本')
+        return existing
+    # Jobs queued by releases before the request snapshot existed: compare stable flags.
+    legacy = {
+        'bid_version_id': options.get('bid_version_id'),
+        'scope': options.get('scope') or 'empty_or_mapped',
+        'overwrite': bool(options.get('overwrite')),
+        'use_llm': bool(options.get('use_llm')),
+        'mark_generate_gate': bool(options.get('mark_generate_gate', True)),
+    }
+    for key, value in legacy.items():
+        if request[key] != value:
+            raise ConflictError('幂等键已用于不同的任务参数或文档版本')
+    return existing
 
 
 def start(
@@ -94,10 +156,26 @@ def start(
     mark_generate_gate: bool = True,
     idempotency_key: str,
 ) -> dict:
+    if scope not in SCOPES:
+        raise ValueError('scope 必须是 empty_or_mapped 或 all')
+    bid = bids.get_bid_version(bid_version_id, user)
+    project_id = bid['project_id']
+    request = _request_snapshot(
+        bid_version_id,
+        section_ids=section_ids,
+        scope=scope,
+        overwrite=overwrite,
+        use_llm=use_llm,
+        mark_generate_gate=mark_generate_gate,
+    )
+    # Replays must return the original job even after it completed and the
+    # freshly-planned targets would now be empty or different.
+    replay = _find_replay(project_id, idempotency_key, request, user)
+    if replay is not None:
+        return replay
     plan = plan_targets(
         bid_version_id, user, section_ids=section_ids, scope=scope, overwrite=overwrite,
     )
-    bid = plan['bid']
     if not plan['targets']:
         detail = _skip_summary(plan['skipped'])
         if detail:
@@ -111,7 +189,6 @@ def start(
     if not document_version_id:
         raise ValueError('标书版本未关联招标文档版本，无法创建章节生成任务')
 
-    project_id = bid['project_id']
     for active in jobs.active_jobs(project_id, KIND):
         same_bid = (active.get('options') or {}).get('bid_version_id') == bid_version_id
         if same_bid and active.get('idempotency_key') != idempotency_key:
@@ -126,9 +203,21 @@ def start(
         'targets': plan['targets'],
         'skipped': plan['skipped'],
         'planned_count': len(plan['targets']),
+        'request': request,
+    }
+    request_payload = {
+        'kind': KIND,
+        'version_id': document_version_id,
+        'request': request,
     }
     job, _ = jobs.create_project_job(
-        project_id, document_version_id, KIND, options, idempotency_key, user,
+        project_id,
+        document_version_id,
+        KIND,
+        options,
+        idempotency_key,
+        user,
+        request_payload=request_payload,
     )
     return job
 
@@ -161,6 +250,19 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                     current = bids.get_section(section_id, user)
                     if current['bid_version_id'] != options['bid_version_id']:
                         raise ValueError('章节不属于当前标书版本')
+                    human_finalized = _human_finalized_section_ids(
+                        options['bid_version_id'], user,
+                    )
+                    overwrite_allowed = bool(
+                        target.get('overwrite') and target.get('human_finalized_at_plan')
+                    )
+                    if section_id in human_finalized and not overwrite_allowed:
+                        skipped.append({
+                            'section_id': section_id,
+                            'title': title,
+                            'reason': 'human_finalized',
+                        })
+                        continue
                     if not target.get('overwrite') and _substantive_body(
                         current.get('body_markdown') or ''
                     ):
@@ -170,14 +272,30 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                             'reason': 'has_body_changed',
                         })
                         continue
-                    saved = evidence_section.generate_from_evidence(
-                        section_id,
-                        user,
-                        overwrite=bool(target.get('overwrite')),
-                        mark_generate_gate=bool(options.get('mark_generate_gate', True)),
-                        use_llm=bool(options.get('use_llm')),
-                        job_id=job_id,
-                    )
+                    try:
+                        saved = evidence_section.generate_from_evidence(
+                            section_id,
+                            user,
+                            overwrite=bool(target.get('overwrite')),
+                            mark_generate_gate=bool(options.get('mark_generate_gate', True)),
+                            use_llm=bool(options.get('use_llm')),
+                            job_id=job_id,
+                            protect_human_finalized=True,
+                        )
+                    except bids.SectionHumanFinalizedConflict:
+                        skipped.append({
+                            'section_id': section_id,
+                            'title': title,
+                            'reason': 'human_finalized',
+                        })
+                        continue
+                    except bids.SectionVersionConflict:
+                        skipped.append({
+                            'section_id': section_id,
+                            'title': title,
+                            'reason': 'section_changed',
+                        })
+                        continue
                     generated.append({
                         'section_id': section_id,
                         'title': saved['section'].get('title') or title,

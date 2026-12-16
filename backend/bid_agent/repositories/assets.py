@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
@@ -16,6 +17,21 @@ CATEGORIES = {
 }
 STATUSES = {'draft', 'pending_review', 'active', 'expired', 'disabled'}
 USABLE_STATUSES = {'active'}
+_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+
+
+def normalize_date_field(value: str | None, *, label: str = '日期') -> str | None:
+    """Validate a calendar date field; empty means "not provided"."""
+    text = str(value or '').strip()
+    if not text:
+        return None
+    if not _DATE_RE.fullmatch(text):
+        raise ValueError(f'{label}格式必须为 YYYY-MM-DD')
+    try:
+        date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f'{label}不是有效日期：{text}') from exc
+    return text
 
 
 def ensure_member(user: Principal) -> None:
@@ -67,6 +83,8 @@ def create_asset(
     title = (title or '').strip()
     if not title:
         raise ValueError('资产标题不能为空')
+    issued_on = normalize_date_field(issued_on, label='发证日期')
+    expires_on = normalize_date_field(expires_on, label='到期日期')
     ensure_writer(user)
     asset_id = new_id('ea')
     timestamp = now()
@@ -114,8 +132,15 @@ def update_asset(
         next_status = status if status is not None else row['status']
         if next_status not in STATUSES:
             raise ValueError(f'不支持的资产状态：{next_status}')
-        next_expires = None if clear_expires_on else (
-            expires_on if expires_on is not None else row['expires_on']
+        if clear_expires_on:
+            next_expires = None
+        elif expires_on is not None:
+            next_expires = normalize_date_field(expires_on, label='到期日期')
+        else:
+            next_expires = row['expires_on']
+        next_issued = (
+            normalize_date_field(issued_on, label='发证日期')
+            if issued_on is not None else row['issued_on']
         )
         next_status = _effective_status(next_status, next_expires)
         conn.execute(
@@ -129,7 +154,7 @@ def update_asset(
                 subject_name if subject_name is not None else row['subject_name'],
                 certificate_no if certificate_no is not None else row['certificate_no'],
                 issuer if issuer is not None else row['issuer'],
-                issued_on if issued_on is not None else row['issued_on'],
+                next_issued,
                 next_expires,
                 next_status,
                 review_notes if review_notes is not None else row['review_notes'],
@@ -393,12 +418,14 @@ def _public_asset(row) -> dict:
     item = dict(row)
     item['tags'] = json.loads(item.pop('tags_json') or '[]')
     item['metadata'] = json.loads(item.pop('metadata_json') or '{}')
-    item['expired'] = _is_past(item.get('expires_on'))
+    item['expired'] = _is_past(item.get('expires_on')) or _has_invalid_expiry(item.get('expires_on'))
     return item
 
 
 def _is_usable(asset: dict) -> bool:
     if asset.get('status') not in USABLE_STATUSES:
+        return False
+    if _has_invalid_expiry(asset.get('expires_on')):
         return False
     if _is_past(asset.get('expires_on')):
         return False
@@ -408,10 +435,12 @@ def _is_usable(asset: dict) -> bool:
 def _effective_status(status: str, expires_on: str | None) -> str:
     if status == 'disabled':
         return status
-    if _is_past(expires_on):
+    if _has_invalid_expiry(expires_on) or _is_past(expires_on):
         return 'expired'
-    if status == 'expired' and not _is_past(expires_on):
-        return 'active'
+    if status == 'expired':
+        # Only a known, unexpired date can restore an expired asset; missing or
+        # unreadable expiry dates must never flip it back to active.
+        return 'active' if _parse_expiry_date(expires_on) is not None else 'expired'
     return status
 
 
@@ -419,12 +448,24 @@ def _business_today() -> date:
     return datetime.now(BUSINESS_TZ).date()
 
 
-def _is_past(expires_on: str | None) -> bool:
-    if not expires_on:
-        return False
+def _parse_expiry_date(expires_on: str | None) -> date | None:
+    text = str(expires_on or '').strip()
+    if not text or not _DATE_RE.fullmatch(text):
+        return None
     try:
-        day = date.fromisoformat(str(expires_on)[:10])
+        return date.fromisoformat(text)
     except ValueError:
+        return None
+
+
+def _has_invalid_expiry(expires_on: str | None) -> bool:
+    text = str(expires_on or '').strip()
+    return bool(text) and _parse_expiry_date(text) is None
+
+
+def _is_past(expires_on: str | None) -> bool:
+    day = _parse_expiry_date(expires_on)
+    if day is None:
         return False
     # Certificate is usable through the expiry calendar day in Asia/Shanghai.
     return day < _business_today()

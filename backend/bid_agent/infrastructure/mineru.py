@@ -337,6 +337,9 @@ def _download_markdown_from_zip(
 _MARKDOWN_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S")
 _PAGE_MARKER_PRESENT_RE = re.compile(r"<!--\s*page:\d+\s*-->", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_SKIPPABLE_MARKDOWN_LINE_RE = re.compile(
+    r"^\s*(?:!\[[^\]]*\]\([^)]*\)|<!--.*-->|<[^>]+>|[-*_]{3,}|\|(?:\s*:?-+:?\s*\|)+)\s*$"
+)
 
 
 def _read_markdown_with_page_markers(
@@ -475,6 +478,125 @@ def _normalize_page_match(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
+def _probe_matches_line(line_norm: str, probe: str, *, loose: bool = False) -> bool:
+    if not line_norm or not probe:
+        return False
+    if line_norm == probe or line_norm.startswith(probe):
+        return True
+    if len(line_norm) >= 4 and probe.startswith(line_norm):
+        return True
+    if not loose:
+        return False
+    needle = probe[:32]
+    return bool(needle) and (
+        needle in line_norm or (len(line_norm) >= 4 and line_norm[:32] in probe)
+    )
+
+
+def _is_skippable_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return True
+    return bool(_SKIPPABLE_MARKDOWN_LINE_RE.match(stripped))
+
+
+def _next_matchable_line(lines: List[str], start: int) -> Optional[int]:
+    for index in range(start, len(lines)):
+        if not _is_skippable_line(lines[index]):
+            return index
+    return None
+
+
+def _page_probes(page_texts: List[str]) -> List[str]:
+    probes: List[str] = []
+    seen = set()
+    for raw_text in page_texts or []:
+        probe = _normalize_page_match(raw_text)
+        if len(probe) >= 2 and probe not in seen:
+            seen.add(probe)
+            probes.append(probe)
+    return probes
+
+
+def _match_probe_sequence(
+    lines: List[str],
+    norm_lines: List[str],
+    start: int,
+    probes: List[str],
+    probe_index: int,
+    *,
+    loose: bool,
+) -> tuple[int, int]:
+    """Count consecutive page blocks aligned from ``start`` and return the last line index."""
+    matched = 1
+    last = start
+    position = start + 1
+    for probe in probes[probe_index + 1:]:
+        next_index = _next_matchable_line(lines, position)
+        if next_index is None or not _probe_matches_line(
+            norm_lines[next_index], probe, loose=loose,
+        ):
+            break
+        matched += 1
+        last = next_index
+        position = next_index + 1
+    return matched, last
+
+
+def _select_page_anchor(
+    lines: List[str],
+    norm_lines: List[str],
+    cursor: int,
+    probes: List[str],
+) -> Optional[tuple[int, int]]:
+    """Locate a page's first line using consecutive text blocks.
+
+    Returns ``(start_index, last_matched_index)`` or ``None`` when the page is
+    ambiguous or matched too weakly; callers leave unknown pages unmarked
+    instead of guessing a wrong physical page.
+    """
+    if not probes:
+        return None
+    strict_had_candidates = False
+    for loose in (False, True):
+        best_by_start: Dict[int, tuple[int, int]] = {}
+        for index in range(cursor, len(lines)):
+            if _is_skippable_line(lines[index]):
+                continue
+            line_norm = norm_lines[index]
+            if not line_norm:
+                continue
+            for probe_index, probe in enumerate(probes):
+                if not _probe_matches_line(line_norm, probe, loose=loose):
+                    continue
+                matched, last = _match_probe_sequence(
+                    lines, norm_lines, index, probes, probe_index, loose=loose,
+                )
+                current = best_by_start.get(index)
+                if current is None or matched > current[0]:
+                    best_by_start[index] = (matched, last)
+        if best_by_start:
+            if not loose:
+                strict_had_candidates = True
+            max_score = max(score for score, _last in best_by_start.values())
+            # Multi-block pages need at least two consecutive blocks so a
+            # repeated table-of-contents title cannot capture the marker.
+            if len(probes) >= 2 and max_score < 2:
+                break
+            best_starts = [
+                start for start, (score, _last) in best_by_start.items()
+                if score == max_score
+            ]
+            if len(best_starts) == 1:
+                start = best_starts[0]
+                return start, best_by_start[start][1]
+            # Ambiguous tie: never guess between two candidate positions.
+            break
+        if strict_had_candidates:
+            break
+    return None
+
+
 def _inject_mineru_page_markers(
     markdown: str,
     page_texts: Dict[int, List[str]],
@@ -504,45 +626,20 @@ def _inject_mineru_page_markers(
 
     for page_idx in sorted(page_texts):
         page_number = page_idx + 1 + int(page_number_offset)
+        probes = _page_probes(page_texts[page_idx])
         if page_idx == 0:
             first_index = next((i for i, line in enumerate(lines) if line.strip()), 0)
             add_marker(first_index, page_number)
-            cursor = max(cursor, first_index + 1)
+            anchor = _select_page_anchor(lines, norm_lines, first_index, probes)
+            end = anchor[1] if anchor else first_index
+            cursor = max(cursor, end + 1)
             continue
-        matched = False
-        probes = []
-        for raw_text in page_texts[page_idx]:
-            probe = _normalize_page_match(raw_text)
-            if len(probe) >= 2:
-                probes.append(probe)
-        # Prefer exact/prefix line matches so a heading on the next page is not
-        # mistaken for a body line that merely mentions the same phrase.
-        for allow_substring in (False, True):
-            for probe in probes:
-                needle = probe[:32]
-                for index in range(cursor, len(lines)):
-                    line_norm = norm_lines[index]
-                    if not line_norm:
-                        continue
-                    if allow_substring:
-                        hit = needle in line_norm or (
-                            len(line_norm) >= 4 and line_norm[:32] in probe
-                        )
-                    else:
-                        hit = (
-                            line_norm == probe
-                            or line_norm.startswith(probe)
-                            or (len(line_norm) >= 4 and probe.startswith(line_norm))
-                        )
-                    if hit:
-                        add_marker(index, page_number)
-                        cursor = index + 1
-                        matched = True
-                        break
-                if matched:
-                    break
-            if matched:
-                break
+        anchor = _select_page_anchor(lines, norm_lines, cursor, probes)
+        if anchor is None:
+            continue
+        start_index, last_index = anchor
+        add_marker(start_index, page_number)
+        cursor = max(cursor, last_index + 1)
 
     if not insert_before and not insert_after:
         return markdown

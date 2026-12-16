@@ -16,6 +16,8 @@ def save_section(
     change_source: str = 'manual',
     job_id: str | None = None,
     restored_from_version_id: str | None = None,
+    expected_version: int | None = None,
+    protect_human_finalized: bool = False,
 ) -> dict:
     section, binding = bids.update_section(
         section_id,
@@ -25,6 +27,8 @@ def save_section(
         change_source=change_source,
         job_id=job_id,
         restored_from_version_id=restored_from_version_id,
+        expected_version=expected_version,
+        protect_human_finalized=protect_human_finalized,
     )
     if mark_generate_gate and str(body_markdown or '').strip():
         stages.mark_stage(

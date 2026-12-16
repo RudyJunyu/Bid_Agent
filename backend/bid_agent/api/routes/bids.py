@@ -143,6 +143,8 @@ def generate_section_from_evidence(
             mark_generate_gate=payload.mark_generate_gate,
             use_llm=payload.use_llm,
         )
+    except ConflictError:
+        raise
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 

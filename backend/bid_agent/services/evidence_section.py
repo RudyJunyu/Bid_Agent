@@ -74,8 +74,9 @@ def generate_from_evidence(
     mark_generate_gate: bool = True,
     use_llm: bool = False,
     job_id: str | None = None,
+    protect_human_finalized: bool = False,
 ) -> dict:
-    current = bids.get_section(section_id, user)
+    current, base_version = bids.get_section_state(section_id, user)
     existing = str(current.get('body_markdown') or '').strip()
     if existing and _substantive_body(existing) and not overwrite:
         raise ValueError('章节已有正文；如需覆盖请传 overwrite=true')
@@ -86,6 +87,8 @@ def generate_from_evidence(
     evidence = collect_evidence(project_id, user, bid=bid, section=current)
     body = compose_section_body(title, evidence, use_llm=use_llm)
 
+    # Re-check the captured history version inside the write transaction so a manual
+    # save that lands while the model is generating is never overwritten.
     saved = bid_sections.save_section(
         section_id,
         user,
@@ -93,6 +96,8 @@ def generate_from_evidence(
         mark_generate_gate=mark_generate_gate and bool(evidence['items'] or evidence['assets']),
         change_source='llm_generate' if use_llm else 'rule_generate',
         job_id=job_id,
+        expected_version=base_version,
+        protect_human_finalized=protect_human_finalized,
     )
     return {
         **saved,

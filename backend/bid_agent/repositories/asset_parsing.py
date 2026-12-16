@@ -152,7 +152,11 @@ def write_parse_in_conn(
 
 
 def update_field(field_id: str, user, *, value: str | None = None, status: str | None = None) -> dict:
-    from bid_agent.repositories.assets import ensure_writer, _effective_status
+    from bid_agent.repositories.assets import (
+        _effective_status,
+        ensure_writer,
+        normalize_date_field,
+    )
 
     ensure_writer(user)
     if status is not None and status not in FIELD_STATUSES:
@@ -173,6 +177,9 @@ def update_field(field_id: str, user, *, value: str | None = None, status: str |
         next_status = status if status is not None else row['status']
         if next_status == 'confirmed' and not next_value:
             raise ValueError('确认字段需要非空值')
+        if next_status == 'confirmed' and row['field_key'] in DATE_FIELDS:
+            label = '到期日期' if row['field_key'] == 'expires_on' else '发证日期'
+            next_value = normalize_date_field(next_value, label=label) or ''
         confirmed_by = row['confirmed_by']
         confirmed_at = row['confirmed_at']
         if next_status == 'confirmed':

@@ -40,12 +40,16 @@ def _create_job_in_conn(
     user,
     *,
     asset_version_id: str | None = None,
+    request_payload: dict | None = None,
 ) -> tuple[dict, bool]:
-    request_content = {'version_id': document_version_id, 'options': options}
-    if asset_version_id is not None:
-        request_content['asset_version_id'] = asset_version_id
-    if kind != 'parse':
-        request_content['kind'] = kind
+    if request_payload is not None:
+        request_content = request_payload
+    else:
+        request_content = {'version_id': document_version_id, 'options': options}
+        if asset_version_id is not None:
+            request_content['asset_version_id'] = asset_version_id
+        if kind != 'parse':
+            request_content['kind'] = kind
     canonical = json.dumps(request_content, sort_keys=True, separators=(',', ':'))
     digest = hashlib.sha256(canonical.encode()).hexdigest()
     check_access(conn, project_id, user, write=True)
@@ -98,6 +102,8 @@ def create_project_job(
     options: dict,
     idempotency_key: str,
     user,
+    *,
+    request_payload: dict | None = None,
 ) -> tuple[dict, bool]:
     """Create a project-scoped job (e.g. section generation) bound to an owning document version."""
     with transaction(immediate=True) as conn:
@@ -108,7 +114,19 @@ def create_project_job(
             raise NotFoundError('文档版本不存在或不属于当前项目')
         return _create_job_in_conn(
             conn, project_id, document_version_id, kind, options, idempotency_key, user,
+            request_payload=request_payload,
         )
+
+
+def find_project_job(project_id: str, idempotency_key: str, user) -> dict | None:
+    """Look up an existing job by its project-scoped idempotency key."""
+    with transaction() as conn:
+        check_access(conn, project_id, user)
+        row = conn.execute(
+            'SELECT * FROM jobs WHERE project_id=? AND idempotency_key=?',
+            (project_id, idempotency_key),
+        ).fetchone()
+        return public_job(row) if row else None
 
 
 def create_asset_job(

@@ -860,6 +860,98 @@ def test_batch_overwrite_rechecks_same_response_changed_during_generation(client
     assert client.get(f'/v1/bid-sections/{commercial["id"]}').json()['body_markdown'] == ''
 
 
+@pytest.mark.parametrize(
+    'change',
+    [
+        {'response_status': 'missing_material'},
+        {'clear_section': True},
+    ],
+)
+def test_batch_overwrite_blocks_when_planned_response_leaves_terminal_scope(client, change):
+    _project_id, _version_id, bid = _seed(client)
+    commercial = _section(bid, 'commercial')
+    rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuild.status_code == 200, rebuild.text
+    row = rebuild.json()['rows'][0]
+    responded = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'response_status': 'responded', 'section_id': commercial['id']},
+    )
+    assert responded.status_code == 200, responded.text
+    initial = responses.get_response(row['id'], USER)
+
+    created = _start_batch(
+        client,
+        bid['id'],
+        body={
+            'scope': 'all',
+            'overwrite': True,
+            'section_ids': [commercial['id']],
+        },
+    )
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+    assert job['options']['targets'][0]['planned_response_snapshots'] == [{
+        'id': row['id'],
+        'response_status': 'responded',
+        'updated_at': initial['updated_at'],
+    }]
+
+    changed = client.patch(f'/v1/requirement-responses/{row["id"]}', json=change)
+    assert changed.status_code == 200, changed.text
+
+    result = _run_job(job['id'])
+    assert result['summary'] == {'planned': 1, 'total': 1, 'generated': 0, 'skipped': 1, 'failed': 0}
+    assert result['skipped'][0]['reason'] == 'human_finalized'
+    assert client.get(f'/v1/bid-sections/{commercial["id"]}').json()['body_markdown'] == ''
+
+
+@pytest.mark.parametrize(
+    'change',
+    [
+        {'response_status': 'missing_material'},
+        {'clear_section': True},
+    ],
+)
+def test_batch_overwrite_rechecks_response_leaving_terminal_during_generation(
+    client, monkeypatch, change,
+):
+    _project_id, _version_id, bid = _seed(client)
+    commercial = _section(bid, 'commercial')
+    rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuild.status_code == 200, rebuild.text
+    row = rebuild.json()['rows'][0]
+    responded = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'response_status': 'responded', 'section_id': commercial['id']},
+    )
+    assert responded.status_code == 200, responded.text
+    created = _start_batch(
+        client,
+        bid['id'],
+        body={
+            'scope': 'all',
+            'overwrite': True,
+            'section_ids': [commercial['id']],
+        },
+    )
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+
+    original_collect = evidence_section.collect_evidence
+
+    def collect_then_change_response(project_id, user, *, bid, section):
+        updated = responses.update_response(row['id'], user, **change)
+        assert updated is not None
+        return original_collect(project_id, user, bid=bid, section=section)
+
+    monkeypatch.setattr(evidence_section, 'collect_evidence', collect_then_change_response)
+    result = _run_job(job['id'])
+    assert result['summary'] == {'planned': 1, 'total': 1, 'generated': 0, 'skipped': 1, 'failed': 0}
+    assert result['skipped'][0]['reason'] == 'human_finalized'
+    assert client.get(f'/v1/bid-sections/{commercial["id"]}').json()['body_markdown'] == ''
+
+
 def test_generate_from_evidence_conflicts_when_manual_edit_lands(client, monkeypatch):
     _project_id, _version_id, bid = _seed(client)
     cover = _section(bid, 'cover')

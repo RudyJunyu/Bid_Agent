@@ -22,16 +22,55 @@ SKIP_REASON_LABELS = {
 }
 
 
-def _human_finalized_response_snapshots(bid_version_id: str, user) -> dict[str, list[dict]]:
-    rows = responses.list_for_bid(bid_version_id, user)
+def _normalize_response_snapshots(items) -> list[dict]:
+    normalized = [
+        {
+            'id': str(item.get('id')),
+            'response_status': str(item.get('response_status') or ''),
+            'updated_at': str(item.get('updated_at') or ''),
+        }
+        for item in (items or [])
+        if isinstance(item, dict) and item.get('id')
+    ]
+    normalized.sort(key=lambda item: item['id'])
+    return normalized
+
+
+def _section_response_snapshots(bid_version_id: str, user) -> dict[str, list[dict]]:
     mapping: dict[str, list[dict]] = {}
-    for row in rows:
-        if row.get('section_id') and row.get('response_status') in HUMAN_FINAL_STATUSES:
-            mapping.setdefault(row['section_id'], []).append({
-                'id': str(row['id']),
-                'response_status': str(row.get('response_status') or ''),
-                'updated_at': str(row.get('updated_at') or ''),
-            })
+    for row in responses.list_for_bid(bid_version_id, user):
+        section_id = row.get('section_id')
+        if not section_id:
+            continue
+        mapping.setdefault(section_id, []).append({
+            'id': str(row['id']),
+            'response_status': str(row.get('response_status') or ''),
+            'updated_at': str(row.get('updated_at') or ''),
+        })
+    for items in mapping.values():
+        items.sort(key=lambda item: item['id'])
+    return mapping
+
+
+def _human_finalized_response_snapshots(
+    bid_version_id: str,
+    user,
+    *,
+    all_snapshots: dict[str, list[dict]] | None = None,
+) -> dict[str, list[dict]]:
+    snapshots = (
+        all_snapshots
+        if all_snapshots is not None
+        else _section_response_snapshots(bid_version_id, user)
+    )
+    mapping: dict[str, list[dict]] = {}
+    for section_id, items in snapshots.items():
+        finalized = [
+            item for item in items
+            if item['response_status'] in HUMAN_FINAL_STATUSES
+        ]
+        if finalized:
+            mapping[section_id] = finalized
     return mapping
 
 
@@ -71,7 +110,10 @@ def plan_targets(
     else:
         chosen = sections
 
-    human_finalized = _human_finalized_response_snapshots(bid_version_id, user)
+    all_response_snapshots = _section_response_snapshots(bid_version_id, user)
+    human_finalized = _human_finalized_response_snapshots(
+        bid_version_id, user, all_snapshots=all_response_snapshots,
+    )
     targets: list[dict] = []
     skipped: list[dict] = []
     for section in chosen:
@@ -104,6 +146,7 @@ def plan_targets(
             'allowed_human_finalized_snapshots': (
                 finalized_snapshots if overwrite and finalized_snapshots else []
             ),
+            'planned_response_snapshots': list(all_response_snapshots.get(section['id'], [])),
         })
     return {'bid': bid, 'targets': targets, 'skipped': skipped}
 
@@ -279,16 +322,36 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                     current = bids.get_section(section_id, user)
                     if current['bid_version_id'] != options['bid_version_id']:
                         raise ValueError('章节不属于当前标书版本')
-                    finalized_now = _human_finalized_response_snapshots(
+                    section_responses_now = _section_response_snapshots(
                         options['bid_version_id'], user,
                     ).get(section_id, [])
+                    finalized_now = [
+                        item for item in section_responses_now
+                        if item['response_status'] in HUMAN_FINAL_STATUSES
+                    ]
                     overwrite_allowed = bool(
                         target.get('overwrite') and target.get('human_finalized_at_plan')
                     )
                     plan_snapshots = target.get('allowed_human_finalized_snapshots')
-                    if overwrite_allowed and isinstance(plan_snapshots, list):
-                        # New jobs pin id + status + updated_at; any change to the
-                        # same human decision row invalidates the planned override.
+                    planned_response_snapshots = target.get('planned_response_snapshots')
+                    plan_full_snapshots = (
+                        _normalize_response_snapshots(planned_response_snapshots)
+                        if isinstance(planned_response_snapshots, list) else None
+                    )
+                    planned_for_write = None
+                    if target.get('overwrite') and plan_full_snapshots is not None:
+                        # New jobs pin every response row linked to the section
+                        # (including non-terminal rows). Any change after planning
+                        # — status transition, edit, unlink, delete, or new link —
+                        # invalidates the planned overwrite.
+                        blocked = section_responses_now != plan_full_snapshots
+                        allowed_all_snapshots = (
+                            tuple(plan_snapshots) if isinstance(plan_snapshots, list) else ()
+                        )
+                        legacy_allowed_ids: tuple[str, ...] = ()
+                        planned_for_write = tuple(plan_full_snapshots)
+                    elif overwrite_allowed and isinstance(plan_snapshots, list):
+                        # Jobs queued by the previous release stored terminal rows only.
                         snapshot_map = {
                             str(item.get('id')): (
                                 str(item.get('response_status') or ''),
@@ -344,6 +407,7 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                             protect_human_finalized=True,
                             allowed_human_finalized_ids=legacy_allowed_ids,
                             allowed_human_finalized_snapshots=allowed_all_snapshots,
+                            planned_response_snapshots=planned_for_write,
                             expected_version=(
                                 int(planned_version) if planned_version is not None else None
                             ),

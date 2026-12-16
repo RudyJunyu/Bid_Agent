@@ -159,6 +159,15 @@ def update_asset(
             and not _has_known_unexpired(next_expires)
         ):
             raise ValueError('过期资产恢复可用需要提供合法且未过期的到期日期')
+        if (
+            row['status'] == 'expired'
+            and not str(row['expires_on'] or '').strip()
+            and next_status != 'expired'
+            and not _has_known_unexpired(next_expires)
+        ):
+            # Without an expiry date the status column is the only marker that
+            # this asset was expired; changing status would erase that evidence.
+            raise ValueError('无有效到期日期的过期资产不能通过状态切换恢复可用；请提供合法且未过期的到期日期')
         next_status = _effective_status(next_status, next_expires)
         conn.execute(
             '''UPDATE enterprise_assets SET

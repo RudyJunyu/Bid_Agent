@@ -220,6 +220,7 @@ def update_section(
     protect_human_finalized: bool = False,
     allowed_human_finalized_ids: tuple[str, ...] = (),
     allowed_human_finalized_snapshots: tuple[dict, ...] = (),
+    planned_response_snapshots: tuple[dict, ...] | None = None,
 ) -> tuple[dict, dict]:
     if change_source not in CHANGE_SOURCES:
         raise ValueError(f'非法章节变更来源：{change_source}')
@@ -240,6 +241,7 @@ def update_section(
             section_id,
             allowed_ids=allowed_human_finalized_ids,
             allowed_snapshots=allowed_human_finalized_snapshots,
+            planned_response_snapshots=planned_response_snapshots,
         ):
             raise SectionHumanFinalizedConflict('章节已被人工标记为已响应或豁免，已放弃自动写入')
         new_title = title if title is not None else section['title']
@@ -399,7 +401,38 @@ def _section_is_human_finalized(
     *,
     allowed_ids: tuple[str, ...] = (),
     allowed_snapshots: tuple[dict, ...] = (),
+    planned_response_snapshots: tuple[dict, ...] | None = None,
 ) -> bool:
+    if planned_response_snapshots is not None:
+        rows = conn.execute(
+            '''SELECT id,response_status,updated_at FROM requirement_responses
+               WHERE bid_version_id=? AND section_id=?''',
+            (bid_version_id, section_id),
+        ).fetchall()
+        current = sorted(
+            (
+                {
+                    'id': str(row['id']),
+                    'response_status': str(row['response_status'] or ''),
+                    'updated_at': str(row['updated_at'] or ''),
+                }
+                for row in rows
+            ),
+            key=lambda item: item['id'],
+        )
+        planned = sorted(
+            (
+                {
+                    'id': str(item.get('id')),
+                    'response_status': str(item.get('response_status') or ''),
+                    'updated_at': str(item.get('updated_at') or ''),
+                }
+                for item in planned_response_snapshots
+                if isinstance(item, dict) and item.get('id')
+            ),
+            key=lambda item: item['id'],
+        )
+        return current != planned
     marks = ','.join('?' for _ in HUMAN_FINALIZED_RESPONSE_STATUSES)
     rows = conn.execute(
         f'''SELECT id,response_status,updated_at FROM requirement_responses

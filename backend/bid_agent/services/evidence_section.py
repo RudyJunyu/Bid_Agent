@@ -77,6 +77,7 @@ def generate_from_evidence(
     protect_human_finalized: bool = False,
     allowed_human_finalized_ids: tuple[str, ...] = (),
     allowed_human_finalized_snapshots: tuple[dict, ...] = (),
+    planned_response_snapshots: tuple[dict, ...] | None = None,
     expected_version: int | None = None,
 ) -> dict:
     current, snapshot_version = bids.get_section_state(section_id, user)
@@ -106,6 +107,7 @@ def generate_from_evidence(
         protect_human_finalized=protect_human_finalized,
         allowed_human_finalized_ids=allowed_human_finalized_ids,
         allowed_human_finalized_snapshots=allowed_human_finalized_snapshots,
+        planned_response_snapshots=planned_response_snapshots,
     )
     return {
         **saved,

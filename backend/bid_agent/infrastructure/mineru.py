@@ -1,12 +1,14 @@
 # 这个脚本负责调用 MinerU 把 PDF 等文件解析成可分析的文本。
 ''' MinerU PDF Parse Tool '''
 
+import json
 import os
+import re
 import time
 import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import requests
 from bid_agent.core import settings  # Load the project environment once.
@@ -48,6 +50,7 @@ def mineru_parse_document(
     page_ranges: Optional[str] = None,
     poll_interval: int = 5,
     timeout: int = 600,
+    page_number_offset: int = 0,
 ) -> str:
     """Parse a local document path or remote document URL with MinerU."""
     document = document.strip()
@@ -63,6 +66,7 @@ def mineru_parse_document(
             page_ranges=page_ranges,
             poll_interval=poll_interval,
             timeout=timeout,
+            page_number_offset=page_number_offset,
         )
 
     return mineru_parse_document_file(
@@ -76,6 +80,7 @@ def mineru_parse_document(
         page_ranges=page_ranges,
         poll_interval=poll_interval,
         timeout=timeout,
+        page_number_offset=page_number_offset,
     )
 
 
@@ -90,6 +95,7 @@ def mineru_parse_pdf(
     page_ranges: Optional[str] = None,
     poll_interval: int = 5,
     timeout: int = 600,
+    page_number_offset: int = 0,
 ) -> str:
     """Parse a local PDF path or remote PDF URL with MinerU and return Markdown."""
     return mineru_parse_document(
@@ -103,6 +109,7 @@ def mineru_parse_pdf(
         page_ranges=page_ranges,
         poll_interval=poll_interval,
         timeout=timeout,
+        page_number_offset=page_number_offset,
     )
 
 
@@ -117,6 +124,7 @@ def mineru_parse_document_url(
     page_ranges: Optional[str] = None,
     poll_interval: int = 5,
     timeout: int = 600,
+    page_number_offset: int = 0,
 ) -> str:
     """Submit a remote document URL to MinerU and return parsed Markdown."""
     payload: Dict[str, Any] = {
@@ -139,7 +147,11 @@ def mineru_parse_document_url(
     result = _json_response(response)
     task_id = result["data"]["task_id"]
     task_result = _poll_task(task_id, poll_interval=poll_interval, timeout=timeout)
-    return _download_markdown_from_zip(task_result["full_zip_url"], output_dir=output_dir)
+    return _download_markdown_from_zip(
+        task_result["full_zip_url"],
+        output_dir=output_dir,
+        page_number_offset=page_number_offset,
+    )
 
 
 def mineru_parse_pdf_url(pdf_url: str, **kwargs: Any) -> str:
@@ -158,6 +170,7 @@ def mineru_parse_document_file(
     page_ranges: Optional[str] = None,
     poll_interval: int = 5,
     timeout: int = 600,
+    page_number_offset: int = 0,
 ) -> str:
     """Upload a local document to MinerU by signed URL and return parsed Markdown."""
     path = Path(file_path).expanduser().resolve()
@@ -200,7 +213,11 @@ def mineru_parse_document_file(
         )
 
     batch_result = _poll_batch(batch_id, poll_interval=poll_interval, timeout=timeout)
-    return _download_markdown_from_zip(batch_result["full_zip_url"], output_dir=output_dir)
+    return _download_markdown_from_zip(
+        batch_result["full_zip_url"],
+        output_dir=output_dir,
+        page_number_offset=page_number_offset,
+    )
 
 
 def mineru_parse_pdf_file(file_path: str, **kwargs: Any) -> str:
@@ -284,7 +301,11 @@ def _download_bytes(full_zip_url: str) -> bytes:
     ) from last_error
 
 
-def _download_markdown_from_zip(full_zip_url: str, output_dir: Optional[str]) -> str:
+def _download_markdown_from_zip(
+    full_zip_url: str,
+    output_dir: Optional[str],
+    page_number_offset: int = 0,
+) -> str:
     content = _download_bytes(full_zip_url)
 
     if output_dir:
@@ -294,16 +315,250 @@ def _download_markdown_from_zip(full_zip_url: str, output_dir: Optional[str]) ->
         zip_path.write_bytes(content)
         with zipfile.ZipFile(zip_path) as archive:
             archive.extractall(target_dir)
-            markdown_name = _find_markdown_name(archive)
-            return (target_dir / markdown_name).read_text(encoding="utf-8")
+            return _read_markdown_with_page_markers(
+                archive,
+                target_dir,
+                page_number_offset=page_number_offset,
+            )
 
     with TemporaryDirectory() as temp_dir:
-        zip_path = Path(temp_dir) / "mineru_result.zip"
+        target_dir = Path(temp_dir)
+        zip_path = target_dir / "mineru_result.zip"
         zip_path.write_bytes(content)
         with zipfile.ZipFile(zip_path) as archive:
-            archive.extractall(temp_dir)
-            markdown_name = _find_markdown_name(archive)
-            return (Path(temp_dir) / markdown_name).read_text(encoding="utf-8")
+            archive.extractall(target_dir)
+            return _read_markdown_with_page_markers(
+                archive,
+                target_dir,
+                page_number_offset=page_number_offset,
+            )
+
+
+_MARKDOWN_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S")
+_PAGE_MARKER_PRESENT_RE = re.compile(r"<!--\s*page:\d+\s*-->", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _read_markdown_with_page_markers(
+    archive: zipfile.ZipFile,
+    root: Path,
+    *,
+    page_number_offset: int = 0,
+) -> str:
+    markdown_name = _find_markdown_name(archive)
+    markdown = (root / markdown_name).read_text(encoding="utf-8")
+    page_texts = _read_page_texts_from_archive(archive)
+    return _inject_mineru_page_markers(
+        markdown,
+        page_texts,
+        page_number_offset=page_number_offset,
+    )
+
+
+def _read_page_texts_from_archive(archive: zipfile.ZipFile) -> Dict[int, List[str]]:
+    """Read page-indexed text snippets from MinerU content_list JSON files."""
+    names = archive.namelist()
+    content_names: List[str] = []
+    for name in names:
+        basename = name.rsplit("/", 1)[-1].lower()
+        if basename.endswith("_content_list.json") or basename == "content_list.json":
+            content_names.append(name)
+    for name in names:
+        basename = name.rsplit("/", 1)[-1].lower()
+        if basename.endswith("_content_list_v2.json") or basename == "content_list_v2.json":
+            content_names.append(name)
+
+    for content_name in content_names:
+        try:
+            data = json.loads(archive.read(content_name).decode("utf-8"))
+        except (KeyError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        page_texts = _parse_page_texts(data)
+        if page_texts:
+            return page_texts
+    return {}
+
+
+def _parse_page_texts(data: Any) -> Dict[int, List[str]]:
+    if not isinstance(data, list):
+        return {}
+    page_texts: Dict[int, List[str]] = {}
+    has_flat_page_idx = any(
+        isinstance(item, dict) and isinstance(item.get("page_idx"), int)
+        for item in data[:20]
+    )
+    if has_flat_page_idx:
+        for item in data:
+            if not isinstance(item, dict) or not isinstance(item.get("page_idx"), int):
+                continue
+            text = _content_item_text(item)
+            if text:
+                page_texts.setdefault(item["page_idx"], []).append(text)
+        return page_texts
+
+    # MinerU content_list_v2.json stores one list of layout blocks per page.
+    for page_idx, page in enumerate(data):
+        texts = _collect_v2_texts(page)
+        if texts:
+            page_texts[page_idx] = texts
+    return page_texts
+
+
+def _flatten_content_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        parts: List[str] = []
+        for entry in value:
+            part = _flatten_content_text(entry)
+            if part:
+                parts.append(part)
+        return " ".join(parts).strip()
+    if isinstance(value, dict):
+        for key in ("content", "text", "caption"):
+            part = _flatten_content_text(value.get(key))
+            if part:
+                return part
+    return ""
+
+
+def _content_item_text(item: Dict[str, Any]) -> str:
+    for key in ("text", "table_caption", "image_caption", "code_body", "equation"):
+        text = _flatten_content_text(item.get(key))
+        if text:
+            return text
+    table_body = item.get("table_body")
+    if isinstance(table_body, str):
+        return re.sub(r"\s+", " ", _HTML_TAG_RE.sub(" ", table_body)).strip()
+    return ""
+
+
+def _collect_v2_texts(value: Any) -> List[str]:
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if isinstance(value, list):
+        texts: List[str] = []
+        for entry in value:
+            texts.extend(_collect_v2_texts(entry))
+        return texts
+    if not isinstance(value, dict):
+        return []
+    texts = []
+    text_keys = {
+        "content",
+        "text",
+        "title_content",
+        "paragraph_content",
+        "table_caption",
+        "image_caption",
+        "table_body",
+        "code_body",
+        "equation",
+    }
+    for key, entry in value.items():
+        if key in {"type", "bbox", "page_idx", "level", "sub_type"}:
+            continue
+        if key in text_keys and isinstance(entry, str):
+            text = _HTML_TAG_RE.sub(" ", entry) if key == "table_body" else entry
+            text = re.sub(r"\s+", " ", text).strip()
+            if text:
+                texts.append(text)
+        elif key in text_keys or isinstance(entry, (dict, list)):
+            texts.extend(_collect_v2_texts(entry))
+    return [text for text in texts if text]
+
+
+def _normalize_page_match(text: str) -> str:
+    text = _HTML_TAG_RE.sub("", str(text or ""))
+    text = re.sub(r"^\s*#{1,6}\s+", "", text)
+    text = re.sub(r"^\s*[>*+\-\u2022]\s+", "", text)
+    return re.sub(r"\s+", "", text)
+
+
+def _inject_mineru_page_markers(
+    markdown: str,
+    page_texts: Dict[int, List[str]],
+    *,
+    page_number_offset: int = 0,
+) -> str:
+    """Inject physical page comments into MinerU Markdown using content_list page_idx."""
+    if not markdown or not page_texts:
+        return markdown
+    if _PAGE_MARKER_PRESENT_RE.search(markdown):
+        return markdown
+    lines = markdown.splitlines()
+    if not lines:
+        return markdown
+
+    norm_lines = [_normalize_page_match(line) for line in lines]
+    insert_before: Dict[int, str] = {}
+    insert_after: Dict[int, str] = {}
+    cursor = 0
+
+    def add_marker(index: int, page_number: int) -> None:
+        marker = f"<!-- page:{page_number} -->"
+        if _MARKDOWN_HEADING_RE.match(lines[index]):
+            insert_after.setdefault(index, marker)
+        else:
+            insert_before.setdefault(index, marker)
+
+    for page_idx in sorted(page_texts):
+        page_number = page_idx + 1 + int(page_number_offset)
+        if page_idx == 0:
+            first_index = next((i for i, line in enumerate(lines) if line.strip()), 0)
+            add_marker(first_index, page_number)
+            cursor = max(cursor, first_index + 1)
+            continue
+        matched = False
+        probes = []
+        for raw_text in page_texts[page_idx]:
+            probe = _normalize_page_match(raw_text)
+            if len(probe) >= 2:
+                probes.append(probe)
+        # Prefer exact/prefix line matches so a heading on the next page is not
+        # mistaken for a body line that merely mentions the same phrase.
+        for allow_substring in (False, True):
+            for probe in probes:
+                needle = probe[:32]
+                for index in range(cursor, len(lines)):
+                    line_norm = norm_lines[index]
+                    if not line_norm:
+                        continue
+                    if allow_substring:
+                        hit = needle in line_norm or (
+                            len(line_norm) >= 4 and line_norm[:32] in probe
+                        )
+                    else:
+                        hit = (
+                            line_norm == probe
+                            or line_norm.startswith(probe)
+                            or (len(line_norm) >= 4 and probe.startswith(line_norm))
+                        )
+                    if hit:
+                        add_marker(index, page_number)
+                        cursor = index + 1
+                        matched = True
+                        break
+                if matched:
+                    break
+            if matched:
+                break
+
+    if not insert_before and not insert_after:
+        return markdown
+    output: List[str] = []
+    for index, line in enumerate(lines):
+        before = insert_before.get(index)
+        if before:
+            output.extend([before, ""])
+        output.append(line)
+        after = insert_after.get(index)
+        if after:
+            output.extend(["", after])
+    result = "\n".join(output)
+    if markdown.endswith("\n") and not result.endswith("\n"):
+        result += "\n"
+    return result
 
 
 def _find_markdown_name(archive: zipfile.ZipFile) -> str:

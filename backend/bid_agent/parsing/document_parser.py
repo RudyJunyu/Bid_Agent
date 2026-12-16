@@ -259,10 +259,10 @@ def _parse_with_parallel_mineru_pages(
             page_range = _format_page_range(pages)
             chunk_path = Path(chunk_dir) / f"pages_{page_range.replace('-', '_')}.pdf"
             _write_pdf_page_chunk(source_pdf=path, pages=pages, output_pdf=chunk_path)
-            chunk_jobs.append((index, page_range, chunk_path))
+            chunk_jobs.append((index, page_range, chunk_path, pages[0] - 1))
 
         if len(chunk_jobs) == 1:
-            _, page_range, chunk_path = chunk_jobs[0]
+            _, page_range, chunk_path, page_offset = chunk_jobs[0]
             try:
                 return mineru_parse_document(
                     document=str(chunk_path),
@@ -275,11 +275,12 @@ def _parse_with_parallel_mineru_pages(
                     page_ranges=None,
                     poll_interval=poll_interval,
                     timeout=timeout,
+                    page_number_offset=page_offset,
                 )
             except Exception as exc:
                 raise RuntimeError(f"MinerU parallel page chunk {page_range} failed: {exc}") from exc
 
-        def run_chunk(index: int, page_range: str, chunk_path: Path) -> tuple[int, str, str]:
+        def run_chunk(index: int, page_range: str, chunk_path: Path, page_offset: int) -> tuple[int, str, str]:
             try:
                 markdown = mineru_parse_document(
                     document=str(chunk_path),
@@ -292,6 +293,7 @@ def _parse_with_parallel_mineru_pages(
                     page_ranges=None,
                     poll_interval=poll_interval,
                     timeout=timeout,
+                    page_number_offset=page_offset,
                 )
                 return index, page_range, markdown
             except Exception as exc:
@@ -300,8 +302,8 @@ def _parse_with_parallel_mineru_pages(
         results: list[tuple[int, str, str]] = []
         with ThreadPoolExecutor(max_workers=min(max_workers, len(chunk_jobs))) as executor:
             futures = [
-                executor.submit(run_chunk, index, page_range, chunk_path)
-                for index, page_range, chunk_path in chunk_jobs
+                executor.submit(run_chunk, index, page_range, chunk_path, page_offset)
+                for index, page_range, chunk_path, page_offset in chunk_jobs
             ]
             for future in as_completed(futures):
                 results.append(future.result())
@@ -311,7 +313,10 @@ def _parse_with_parallel_mineru_pages(
         # HTML comments only — avoid false top-level "## MinerU 页段" sections.
         first_page = page_range.split("-", 1)[0].split(",", 1)[0].strip()
         prefix = f"<!-- page:{first_page} -->" if first_page.isdigit() else f"<!-- mineru_pages:{page_range} -->"
-        merged.append(f"{prefix}\n\n{markdown.strip()}")
+        if "<!-- page:" in markdown.lower():
+            merged.append(markdown.strip())
+        else:
+            merged.append(f"{prefix}\n\n{markdown.strip()}")
     return "\n\n".join(merged).strip()
 
 

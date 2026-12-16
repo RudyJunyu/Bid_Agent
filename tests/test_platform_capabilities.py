@@ -306,3 +306,82 @@ def test_mineru_download_does_not_retry_client_errors(monkeypatch):
     with pytest.raises(RuntimeError, match='status=404'):
         mineru._download_markdown_from_zip('https://example.invalid/result.zip', None)
     assert len(calls) == 1
+
+
+def test_mineru_zip_injects_page_markers_from_content_list(monkeypatch):
+    import io
+    import json
+    import zipfile
+    from bid_agent.infrastructure import mineru
+
+    markdown = (
+        '## 附件封面\n\n'
+        '认证说明：本附件为质量管理体系认证证书整理件。\n\n'
+        '## 质量管理体系认证证书\n\n'
+        '证书编号：CN-PAGE-002\n'
+    )
+    content_list = [
+        {'type': 'text', 'page_idx': 0, 'text': '附件封面'},
+        {'type': 'text', 'page_idx': 0, 'text': '认证说明：本附件为质量管理体系认证证书整理件。'},
+        {'type': 'text', 'page_idx': 1, 'text': '质量管理体系认证证书'},
+        {'type': 'text', 'page_idx': 1, 'text': '证书编号：CN-PAGE-002'},
+    ]
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w') as archive:
+        archive.writestr('result/full.md', markdown)
+        archive.writestr('result/abc_content_list.json', json.dumps(content_list, ensure_ascii=False))
+    monkeypatch.setattr(mineru, '_download_bytes', lambda _url: buffer.getvalue())
+
+    result = mineru._download_markdown_from_zip('https://example.invalid/result.zip', None)
+
+    assert '## 附件封面\n\n<!-- page:1 -->' in result
+    assert '认证说明：本附件为质量管理体系认证证书整理件。' in result.split('<!-- page:2 -->')[0]
+    assert '## 质量管理体系认证证书\n\n<!-- page:2 -->' in result
+    assert '证书编号：CN-PAGE-002' in result.split('<!-- page:2 -->')[1]
+
+
+def test_mineru_zip_reads_v2_content_list_and_applies_page_offset(monkeypatch, tmp_path):
+    import io
+    import json
+    import zipfile
+    from bid_agent.infrastructure import mineru
+
+    markdown = '## 封面\n\n第一页\n\n## 证书\n\n证书编号：CN-V2-001\n'
+    content_list_v2 = [
+        [{'type': 'title', 'content': {'title_content': [{'type': 'text', 'content': '封面'}], 'level': 2}}],
+        [{'type': 'paragraph', 'content': {'paragraph_content': [{'type': 'text', 'content': '证书编号：CN-V2-001'}]}}],
+    ]
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w') as archive:
+        archive.writestr('full.md', markdown)
+        archive.writestr(
+            'abc_content_list_v2.json',
+            json.dumps(content_list_v2, ensure_ascii=False),
+        )
+    monkeypatch.setattr(mineru, '_download_bytes', lambda _url: buffer.getvalue())
+
+    result = mineru._download_markdown_from_zip(
+        'https://example.invalid/result.zip',
+        str(tmp_path),
+        page_number_offset=2,
+    )
+
+    assert '## 封面\n\n<!-- page:3 -->' in result
+    assert '## 证书\n\n<!-- page:4 -->' in result
+    assert (tmp_path / 'mineru_result.zip').exists()
+
+
+def test_mineru_zip_with_malformed_content_list_keeps_markdown(monkeypatch):
+    import io
+    import zipfile
+    from bid_agent.infrastructure import mineru
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w') as archive:
+        archive.writestr('full.md', '## 封面\n\n原文内容\n')
+        archive.writestr('abc_content_list.json', '{bad json')
+    monkeypatch.setattr(mineru, '_download_bytes', lambda _url: buffer.getvalue())
+
+    result = mineru._download_markdown_from_zip('https://example.invalid/result.zip', None)
+
+    assert result == '## 封面\n\n原文内容\n'

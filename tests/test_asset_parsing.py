@@ -444,3 +444,41 @@ def test_asset_fields_and_chunks_resolve_inline_page_markers():
     assert [chunk['page'] for chunk in chunks] == [1, 2]
     assert '<!-- page:' not in chunks[1]['quote']
     assert '证书编号：CN-PAGE-002' in chunks[1]['quote']
+
+
+def test_mineru_heading_page_markers_flow_into_asset_pages():
+    from bid_agent.parsing.document_parser import consolidate_bid_sections, split_bid_markdown_sections
+    from bid_agent.parsing.normalize import normalize_bid_sections, preprocess_bid_markdown
+    from bid_agent.services.asset_parsing import build_asset_chunks, extract_asset_fields
+
+    markdown = (
+        '## 附件封面\n\n<!-- page:1 -->\n\n'
+        '本页仅包含证书使用说明。\n\n'
+        '## 质量管理体系认证证书\n\n<!-- page:2 -->\n\n'
+        '证书编号：CN-HEADING-003\n颁发机构：中国质量认证中心\n'
+    )
+    cleaned = preprocess_bid_markdown(markdown)
+    sections = normalize_bid_sections(consolidate_bid_sections(split_bid_markdown_sections(cleaned)))
+    parsed = {
+        'blocks': [
+            {
+                'id': f'block_{section.index}',
+                'type': 'section',
+                'page': section.metadata.get('page_start'),
+                'section_path': section.metadata.get('title_path') or [section.title],
+                'text': section.markdown,
+            }
+            for section in sections
+        ]
+    }
+    fields = {field['field_key']: field for field in extract_asset_fields(parsed)}
+    assert fields['certificate_no']['source_refs'][0]['page'] == 2
+    assert fields['issuer']['source_refs'][0]['page'] == 2
+
+    chunks = build_asset_chunks(
+        {'id': 'a_mineru', 'title': '扫描件证书', 'usable': True},
+        {'id': 'v_mineru', 'version': 1},
+        parsed,
+    )
+    assert {chunk['page'] for chunk in chunks} == {1, 2}
+    assert any('CN-HEADING-003' in chunk['quote'] and chunk['page'] == 2 for chunk in chunks)

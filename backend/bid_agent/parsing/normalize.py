@@ -9,6 +9,19 @@ if TYPE_CHECKING:
     from bid_agent.parsing.document_parser import BidDocumentSection
 
 PAGE_COMMENT_RE = re.compile(r"<!--\s*page:(\d+)\s*-->", re.IGNORECASE)
+_MARKDOWN_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S")
+
+
+def _attach_page_marker(page_no: int, body: str) -> str:
+    """Keep the page marker inside the page's leading section when it starts with a heading."""
+    marker = f"<!-- page:{page_no} -->"
+    lines = body.splitlines()
+    first_index = next((index for index, line in enumerate(lines) if line.strip()), None)
+    if first_index is not None and _MARKDOWN_HEADING_RE.match(lines[first_index]):
+        head = "\n".join(lines[: first_index + 1]).strip()
+        tail = "\n".join(lines[first_index + 1 :]).strip()
+        return f"{head}\n\n{marker}" + (f"\n\n{tail}" if tail else "")
+    return f"{marker}\n\n{body}".strip()
 PAGE_FOOTER_RE = re.compile(
     r"^(?:"
     r"第\s*\d+\s*页\s*/\s*共\s*\d+\s*页"
@@ -64,7 +77,7 @@ def preprocess_bid_markdown(markdown: str) -> str:
             if page_no is None:
                 cleaned_pages.append(cleaned)
             else:
-                cleaned_pages.append(f"<!-- page:{page_no} -->\n\n{cleaned}".strip())
+                cleaned_pages.append(_attach_page_marker(page_no, cleaned).strip())
         text = "\n\n".join(part for part in cleaned_pages if part).strip()
     else:
         lines = []

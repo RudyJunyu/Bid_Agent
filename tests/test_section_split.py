@@ -261,6 +261,30 @@ def test_preprocess_strips_recurring_footers():
     assert '<!-- page:1 -->' in cleaned
 
 
+def test_preprocess_keeps_page_marker_inside_leading_heading_section():
+    markdown = '''<!-- page:1 -->
+
+## 附件封面
+
+本页仅包含使用说明。
+
+<!-- page:2 -->
+
+## 质量管理体系认证证书
+
+证书编号：CN-PAGE-002
+'''
+    cleaned = preprocess_bid_markdown(markdown)
+    assert '## 附件封面\n\n<!-- page:1 -->' in cleaned
+    assert '## 质量管理体系认证证书\n\n<!-- page:2 -->' in cleaned
+
+    sections = normalize_bid_sections(consolidate_bid_sections(split_bid_markdown_sections(cleaned)))
+    assert [(section.title, section.metadata.get('page_start'), section.metadata.get('page_end')) for section in sections] == [
+        ('附件封面', 1, 1),
+        ('质量管理体系认证证书', 2, 2),
+    ]
+
+
 def test_table_meta_comment_roundtrip():
     markdown = '''<!-- table page=3 bbox=10.5,20.0,100.25,200.5 -->
 | 条款 | 内容 |

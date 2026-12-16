@@ -662,6 +662,22 @@ def test_list_repairs_legacy_expired_status_projection(client):
     )
     assert created.status_code == 201, created.text
     asset_id = created.json()['id']
+    # Make the test self-contained: if the q filter is ignored, these rows make
+    # both list assertions fail even when this test runs alone.
+    for distractor_title, distractor_status in (
+        ('查询参数干扰启用资产', 'active'),
+        ('查询参数干扰过期资产', 'expired'),
+    ):
+        distractor = client.post(
+            '/v1/enterprise-assets',
+            json={
+                'category': 'qualification',
+                'title': distractor_title,
+                'status': distractor_status,
+                'expires_on': '2030-01-01',
+            },
+        )
+        assert distractor.status_code == 201, distractor.text
     with transaction(immediate=True) as conn:
         conn.execute(
             "UPDATE enterprise_assets SET status='active' WHERE id=?",

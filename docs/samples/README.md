@@ -41,8 +41,8 @@
 # 规则抽取：
 curl -sS -X POST "http://127.0.0.1:8080/api/v1/document-versions/<version_id>/requirements/extract" \
   -H 'Content-Type: application/json' -d '{}'
-# LLM 精抽（需 LLM_API_KEY；可能 1–2 分钟）：
-curl -sS --max-time 300 -X POST "http://127.0.0.1:8080/api/v1/document-versions/<version_id>/requirements/extract" \
+# LLM 精抽（需 LLM_API_KEY；返回 202 与数据库任务 queued/running，完成后在任务中心跟踪或重新查询要求清单）：
+curl -sS -X POST "http://127.0.0.1:8080/api/v1/document-versions/<version_id>/requirements/extract" \
   -H 'Content-Type: application/json' \
   -d '{"use_llm":true,"llm_vendor":"siliconflow","llm_model":"DeepSeek V4.1 Flash"}'
 python scripts/eval_requirement_recall.py \

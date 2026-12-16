@@ -120,7 +120,7 @@ Nginx 请求体上限是 52 MiB，为默认 50 MiB 文件预留 multipart 开销
 | 原生 PDF／DOCX 本地解析 | 支持 | 支持 |
 | 远程 MinerU／LLM | 配置密钥后支持 | 配置密钥后支持 |
 | 知识库、SQLite、FTS | 支持 | 支持 |
-| 本地 OCR／Tesseract | 不含相关依赖 | 包含依赖，真实样本需验证 |
+| 本地 OCR／Tesseract | 不含相关依赖 | 包含依赖；宿主机按 full.lock 安装后 RapidOCR 已验证，full 镜像内未实测 |
 | Docling | 不含 | 包含，可能首次下载模型 |
 | Chroma、本地 Embedding／Reranker | 不含 | 包含，需启用和下载模型 |
 

@@ -2,7 +2,7 @@
 
 Bid Agent 面向招投标文档的整理、解析与辅助编写，将项目、招标原件、修订版本和解析任务集中到浏览器工作台。上传后由后台处理，刷新页面或重启容器后，仍可查看原件、任务历史和已保存的解析结果。
 
-在文档工作台之外，项目保留了条款抽取、知识库、证据检索、目录及章节草稿工具。模板默认使用 DeepSeek 官方接口上的 V4.1 Flash；填入自己的 API 密钥后可做智能分析。扫描件可再配置自己的 MinerU 令牌。
+在文档工作台之外，项目保留了条款抽取、知识库、证据检索、目录及章节草稿工具。模板默认使用硅基流动上的 `DeepSeek V4.1 Flash`（`deepseek-ai/DeepSeek-V4.1-Flash`）；填入自己的 API 密钥后可做智能分析，旧分析页仍可改选 DeepSeek 官方接口。扫描件可再配置自己的 MinerU 令牌。
 
 > **当前版本：0.3.0。** 文档与后台解析、B07 要求清单及投标闭环骨架已落地。支持 SQLite／PostgreSQL，具备 Alembic、离线迁库和备份恢复路径；生产切流须按 [B08 手册](docs/implementation/b08-postgres.md) 验收。完整标书协同与独立 PDF Worker 仍属后续。
 
@@ -108,6 +108,12 @@ Bid_Agent/
 按章节核对解析正文，查看来源版本、提示信息和统一结构，并下载 Markdown 或进入原工具继续分析。
 
 ![解析结果：章节正文、来源版本与 Markdown 下载](docs/images/workspace-result.png)
+
+### 要求清单
+
+查看六类要求、证据定位与人工确认；可选 LLM 精抽在任务中心跟踪进度。
+
+![要求清单：六类筛选、证据定位与人工确认](docs/images/workspace-requirements.png)
 
 ## 技术架构
 
@@ -411,9 +417,9 @@ Electron 默认连接 `http://127.0.0.1:8080`，使用其他端口时通过 `BID
 | 闭环骨架  | 闸门、目录、章节、矩阵、资产、检索、审查、DOCX   | 骨架已落地 |
 | B14–B16   | 正式排版与 PDF、生产恢复和容量验收                | 未签字 |
 
-当前验证记录中，SQLite 全量 pytest 为 **104 passed、4 skipped**（2026-12-14 重构后）；跳过项为 PostgreSQL 集成测试，PostgreSQL 全量最近一次仍为改造前的 69 passed。已完成隔离浏览器上传解析、要求审核、目录、审查审批和异步导出任务验收；真实 MinerU／LLM、真实 PDF 转换、Docker 重建与容器级 Worker 强杀恢复仍待验证。范围见[验证记录](docs/verification.md)。
+当前验证记录中，SQLite 全量 pytest 为 **108 passed、4 skipped**（2026-12-16），跳过项为需要外部测试库的 PostgreSQL 集成测试；PostgreSQL 全量在本机隔离栈为 **108 passed**（2026-12-15），GitHub Actions 最近一次运行全绿（之后新增 4 条回归已在本地通过）。已完成隔离浏览器上传解析、要求审核、目录、审查审批和异步导出任务验收，以及真实 MinerU／LLM／OCR 基础联调和「解析→精抽→目录→成章→审查→导出」全链路验收；真实 LibreOffice PDF 转换、容器级 Worker 强杀恢复、生产容量／RTO 与人工视觉签字仍待验证。范围见[验证记录](docs/verification.md)。
 
-当前解析结构以章节为主要粒度；未提供真实页码或坐标的解析器会保留空值并提示。扫描件、复杂表格和真实 LLM／MinerU 的质量仍需业务样本评测；full 镜像的完整推理能力尚未实测验收。
+当前解析结构以章节为主要粒度；未提供真实页码或坐标的解析器会保留空值并提示。扫描件 OCR 模式、复杂跨页表格与 LLM 抽取质量仍需业务样本评测；full 镜像的完整推理能力尚未实测验收（宿主机按 `requirements/full.lock` 安装依赖后已验证 RapidOCR 基础识别）。
 
 ## 常见问题
 

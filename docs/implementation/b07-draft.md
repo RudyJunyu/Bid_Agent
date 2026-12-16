@@ -87,4 +87,4 @@ Content-Type: application/json
 ## 7. 下一步
 
 1. 技术类草稿降噪与复杂评分抽取评测。
-2. 真实 PostgreSQL、LLM 与更多业务样例的回归验收。
+2. 真实 PostgreSQL 与 LLM 基础联调已于 2026-12-15 完成（见 [verification](../verification.md)）；下一步补充更多业务样本，重点覆盖技术类密集条款与复杂评分。

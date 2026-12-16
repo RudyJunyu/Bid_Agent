@@ -669,17 +669,17 @@ def test_list_repairs_legacy_expired_status_projection(client):
         )
 
     active_list = client.get(
-        '/v1/enterprise-assets', params={'status': 'active', 'query': title}
+        '/v1/enterprise-assets', params={'status': 'active', 'q': title}
     )
     assert active_list.status_code == 200, active_list.text
-    assert asset_id not in {item['id'] for item in active_list.json()['assets']}
+    assert active_list.json()['assets'] == []
 
     expired_list = client.get(
-        '/v1/enterprise-assets', params={'status': 'expired', 'query': title}
+        '/v1/enterprise-assets', params={'status': 'expired', 'q': title}
     )
     assert expired_list.status_code == 200, expired_list.text
     items = {item['id']: item for item in expired_list.json()['assets']}
-    assert asset_id in items
+    assert set(items) == {asset_id}
     assert items[asset_id]['status'] == 'expired'
     assert items[asset_id]['validity_status'] == 'expired'
     assert items[asset_id]['usable'] is False

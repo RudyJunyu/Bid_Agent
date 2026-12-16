@@ -162,3 +162,147 @@ def test_oidc_disabled_by_default(client):
 def test_backup_tries_windows_pipes():
     assert 'npipe:////./pipe/docker_engine' in backup_data.WINDOWS_PIPES
     assert backup_data.WINDOWS_PIPES[0] == ''
+
+
+def test_llm_usage_is_recorded_for_json_and_async_calls(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from bid_agent.infrastructure.llm_client import LLM_Invoke
+
+    def _response(content):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        )
+
+    class _SyncCompletions:
+        def create(self, **_kwargs):
+            return _response('{}')
+
+    class _AsyncCompletions:
+        async def create(self, **_kwargs):
+            return _response('{"ok": true}')
+
+    monkeypatch.delenv('LLM_FALLBACK_MODELS', raising=False)
+    llm = LLM_Invoke(model='test-model', api_key='test-key', base_url='http://127.0.0.1:9/v1')
+    llm.client = SimpleNamespace(chat=SimpleNamespace(completions=_SyncCompletions()))
+    llm.async_client = SimpleNamespace(chat=SimpleNamespace(completions=_AsyncCompletions()))
+
+    schema = {'title': 'demo', 'type': 'object'}
+    prompt = [{'role': 'user', 'content': 'hi'}]
+    assert llm.think_json(prompt, schema=schema) == '{}'
+    assert asyncio.run(llm.athink(prompt)) == '{"ok": true}'
+    assert asyncio.run(llm.athink_json(prompt, schema=schema)) == '{"ok": true}'
+    assert llm.get_token_summary() == {
+        'prompt_tokens': 30,
+        'completion_tokens': 15,
+        'total_tokens': 45,
+        'calls': 3,
+    }
+
+
+def test_llm_async_stream_tolerates_usage_only_chunk(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from bid_agent.infrastructure.llm_client import LLM_Invoke
+
+    class _Stream:
+        def __init__(self):
+            self._chunks = [
+                SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content='你'))],
+                    usage=None,
+                ),
+                SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content='好'))],
+                    usage=None,
+                ),
+                SimpleNamespace(
+                    choices=[],
+                    usage=SimpleNamespace(prompt_tokens=4, completion_tokens=2, total_tokens=6),
+                ),
+            ]
+
+        def __aiter__(self):
+            self._iter = iter(self._chunks)
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._iter)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+    class _AsyncCompletions:
+        async def create(self, **_kwargs):
+            return _Stream()
+
+    monkeypatch.delenv('LLM_FALLBACK_MODELS', raising=False)
+    llm = LLM_Invoke(model='test-model', api_key='test-key', base_url='http://127.0.0.1:9/v1')
+    llm.async_client = SimpleNamespace(chat=SimpleNamespace(completions=_AsyncCompletions()))
+
+    async def _run():
+        return await llm.athink([{'role': 'user', 'content': 'hi'}], stream=True)
+
+    assert asyncio.run(_run()) == '你好'
+    assert llm.get_token_summary()['total_tokens'] == 6
+    assert llm.get_token_summary()['calls'] == 1
+
+
+def test_mineru_download_retries_transient_failures(monkeypatch):
+    import io
+    import zipfile
+    import requests
+    from bid_agent.infrastructure import mineru
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w') as archive:
+        archive.writestr('result/full.md', '# 解析结果')
+    payload = buffer.getvalue()
+    calls = []
+
+    class _Response:
+        def __init__(self, status_code, content=b'', text=''):
+            self.status_code = status_code
+            self.content = content
+            self.text = text
+
+    def fake_get(_url, timeout=None):
+        assert timeout == 5
+        calls.append(_url)
+        if len(calls) == 1:
+            raise requests.exceptions.SSLError('EOF occurred in violation of protocol')
+        if len(calls) == 2:
+            return _Response(502, text='bad gateway')
+        return _Response(200, content=payload)
+
+    monkeypatch.setattr(mineru.requests, 'get', fake_get)
+    monkeypatch.setattr(mineru, '_request_timeout', lambda: 5)
+    monkeypatch.setattr(mineru.time, 'sleep', lambda *_args: None)
+
+    markdown = mineru._download_markdown_from_zip('https://example.invalid/result.zip', None)
+    assert markdown == '# 解析结果'
+    assert len(calls) == 3
+
+
+def test_mineru_download_does_not_retry_client_errors(monkeypatch):
+    from bid_agent.infrastructure import mineru
+
+    calls = []
+
+    class _Response:
+        status_code = 404
+        content = b''
+        text = 'not found'
+
+    def fake_get(_url, timeout=None):
+        calls.append(_url)
+        return _Response()
+
+    monkeypatch.setattr(mineru.requests, 'get', fake_get)
+    monkeypatch.setattr(mineru, '_request_timeout', lambda: 5)
+    monkeypatch.setattr(mineru.time, 'sleep', lambda *_args: None)
+
+    with pytest.raises(RuntimeError, match='status=404'):
+        mineru._download_markdown_from_zip('https://example.invalid/result.zip', None)
+    assert len(calls) == 1

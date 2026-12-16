@@ -253,19 +253,45 @@ def _poll_batch(batch_id: str, poll_interval: int, timeout: int) -> Dict[str, An
     raise TimeoutError(f"MinerU parse timed out after {timeout}s, batch_id={batch_id}")
 
 
+DOWNLOAD_ATTEMPTS = 3
+DOWNLOAD_BACKOFF_SECONDS = 1.0
+DOWNLOAD_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+def _download_bytes(full_zip_url: str) -> bytes:
+    """Download the MinerU result archive, retrying transient network and 5xx errors."""
+    last_error: Optional[Exception] = None
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            response = requests.get(full_zip_url, timeout=_request_timeout())
+            if response.status_code == 200:
+                return response.content
+            if response.status_code not in DOWNLOAD_RETRYABLE_STATUS:
+                raise RuntimeError(
+                    f"MinerU result download failed: status={response.status_code}, "
+                    f"body={response.text[:500]}"
+                )
+            last_error = RuntimeError(
+                f"MinerU result download failed: status={response.status_code}, "
+                f"body={response.text[:500]}"
+            )
+        except requests.RequestException as exc:
+            last_error = exc
+        if attempt < DOWNLOAD_ATTEMPTS:
+            time.sleep(DOWNLOAD_BACKOFF_SECONDS * (2 ** (attempt - 1)))
+    raise RuntimeError(
+        f"MinerU result download failed after {DOWNLOAD_ATTEMPTS} attempts: {last_error}"
+    ) from last_error
+
+
 def _download_markdown_from_zip(full_zip_url: str, output_dir: Optional[str]) -> str:
-    response = requests.get(full_zip_url, timeout=_request_timeout())
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"MinerU result download failed: status={response.status_code}, "
-            f"body={response.text[:500]}"
-        )
+    content = _download_bytes(full_zip_url)
 
     if output_dir:
         target_dir = Path(output_dir).expanduser().resolve()
         target_dir.mkdir(parents=True, exist_ok=True)
         zip_path = target_dir / "mineru_result.zip"
-        zip_path.write_bytes(response.content)
+        zip_path.write_bytes(content)
         with zipfile.ZipFile(zip_path) as archive:
             archive.extractall(target_dir)
             markdown_name = _find_markdown_name(archive)
@@ -273,7 +299,7 @@ def _download_markdown_from_zip(full_zip_url: str, output_dir: Optional[str]) ->
 
     with TemporaryDirectory() as temp_dir:
         zip_path = Path(temp_dir) / "mineru_result.zip"
-        zip_path.write_bytes(response.content)
+        zip_path.write_bytes(content)
         with zipfile.ZipFile(zip_path) as archive:
             archive.extractall(temp_dir)
             markdown_name = _find_markdown_name(archive)

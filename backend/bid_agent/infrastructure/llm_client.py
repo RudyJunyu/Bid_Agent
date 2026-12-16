@@ -107,7 +107,11 @@ class LLM_Invoke:
         response = self._create_with_fallback(messages, temperature, stream=True)
         chunks: List[str] = []
         for chunk in response:
-            content = chunk.choices[0].delta.content or ""
+            self._record_usage(chunk)
+            choices = getattr(chunk, 'choices', None) or []
+            if not choices:
+                continue
+            content = choices[0].delta.content or ""
             _log_model_content(content, end="", flush=True)
             chunks.append(content)
         _log_model_content("")
@@ -150,6 +154,7 @@ class LLM_Invoke:
         kwargs = self._completion_kwargs(messages, temperature)
         kwargs["response_format"] = _json_schema_response_format(schema)
         response = self.client.chat.completions.create(**kwargs)
+        self._record_usage(response)
         return response.choices[0].message.content or ""
 
     async def athink(
@@ -169,7 +174,11 @@ class LLM_Invoke:
 
             chunks: List[str] = []
             async for chunk in response:
-                content = chunk.choices[0].delta.content or ""
+                self._record_usage(chunk)
+                choices = getattr(chunk, 'choices', None) or []
+                if not choices:
+                    continue
+                content = choices[0].delta.content or ""
                 _log_model_content(content, end="", flush=True)
                 chunks.append(content)
             _log_model_content("")
@@ -178,6 +187,7 @@ class LLM_Invoke:
         response = await self.async_client.chat.completions.create(
             **self._completion_kwargs(messages, temperature),
         )
+        self._record_usage(response)
         return response.choices[0].message.content or ""
 
     async def athink_json(
@@ -191,6 +201,7 @@ class LLM_Invoke:
         kwargs = self._completion_kwargs(messages, temperature)
         kwargs["response_format"] = _json_schema_response_format(schema)
         response = await self.async_client.chat.completions.create(**kwargs)
+        self._record_usage(response)
         return response.choices[0].message.content or ""
 
     async def astream(
@@ -205,7 +216,11 @@ class LLM_Invoke:
             stream=True,
         )
         async for chunk in response:
-            content = chunk.choices[0].delta.content or ""
+            self._record_usage(chunk)
+            choices = getattr(chunk, 'choices', None) or []
+            if not choices:
+                continue
+            content = choices[0].delta.content or ""
             if content:
                 _log_model_content(content, end="", flush=True)
                 yield content

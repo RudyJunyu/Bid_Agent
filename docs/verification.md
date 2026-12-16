@@ -1,5 +1,13 @@
 # 0.3.0 验证记录
 
+## 2026-12-16 14:56：LLM 用量统计补齐与 MinerU 下载重试
+
+- `LLM_Invoke` 的 `think_json`、`athink`、`athink_json` 现调用 `_record_usage`；流式路径（`think`／`athink`／`astream`）逐块取 `usage` 并跳过 `choices` 为空的尾块。
+- `mineru._download_markdown_from_zip` 改为通过 `_download_bytes` 下载：`requests.RequestException` 与 429／500／502／503／504 退避重试，最多 3 次；404 等客户端错误立即失败。
+- 新增测试：`test_llm_usage_is_recorded_for_json_and_async_calls`、`test_llm_async_stream_tolerates_usage_only_chunk`、`test_mineru_download_retries_transient_failures`、`test_mineru_download_does_not_retry_client_errors`。
+- 结果：SQLite 全量 **108 passed、4 skipped**；`ruff check backend tests scripts` 通过。
+- 未覆盖：未重跑真实 MinerU 下载（本机代理 fake-ip DNS 阻断），未单独验证流式调用在真实供应商下返回 usage 的行为。
+
 ## 2026-12-15 01:00：真实全链路走通（解析→精抽→目录→成章→审查→导出）
 
 - 环境：本机隔离 SQLite（`BID_STORAGE_DIR=.tmp-e2e`）、`uvicorn` 单进程 API + 数据库轮询 Worker，`BID_AUTH_ENABLED=false`，使用 `.env` 真实模型凭据。

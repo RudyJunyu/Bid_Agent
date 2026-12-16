@@ -22,13 +22,17 @@ SKIP_REASON_LABELS = {
 }
 
 
-def _human_finalized_section_ids(bid_version_id: str, user) -> set[str]:
+def _human_finalized_response_ids(bid_version_id: str, user) -> dict[str, list[str]]:
     rows = responses.list_for_bid(bid_version_id, user)
-    return {
-        row['section_id']
-        for row in rows
-        if row.get('section_id') and row.get('response_status') in HUMAN_FINAL_STATUSES
-    }
+    mapping: dict[str, list[str]] = {}
+    for row in rows:
+        if row.get('section_id') and row.get('response_status') in HUMAN_FINAL_STATUSES:
+            mapping.setdefault(row['section_id'], []).append(row['id'])
+    return mapping
+
+
+def _human_finalized_section_ids(bid_version_id: str, user) -> set[str]:
+    return set(_human_finalized_response_ids(bid_version_id, user))
 
 
 def plan_targets(
@@ -54,13 +58,14 @@ def plan_targets(
     else:
         chosen = sections
 
-    human_finalized = _human_finalized_section_ids(bid_version_id, user)
+    human_finalized = _human_finalized_response_ids(bid_version_id, user)
     targets: list[dict] = []
     skipped: list[dict] = []
     for section in chosen:
         title = section.get('title') or '章节'
         has_body = _substantive_body(section.get('body_markdown') or '')
-        if section['id'] in human_finalized and not overwrite:
+        finalized_ids = human_finalized.get(section['id'], [])
+        if finalized_ids and not overwrite:
             skipped.append({
                 'section_id': section['id'], 'title': title, 'reason': 'human_finalized',
             })
@@ -74,7 +79,9 @@ def plan_targets(
             'section_id': section['id'],
             'title': title,
             'overwrite': bool(overwrite),
-            'human_finalized_at_plan': section['id'] in human_finalized,
+            'planned_version': int(section.get('version_no') or 0),
+            'human_finalized_at_plan': bool(finalized_ids),
+            'allowed_human_finalized_ids': sorted(finalized_ids) if overwrite and finalized_ids else [],
         })
     return {'bid': bid, 'targets': targets, 'skipped': skipped}
 
@@ -250,13 +257,18 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                     current = bids.get_section(section_id, user)
                     if current['bid_version_id'] != options['bid_version_id']:
                         raise ValueError('章节不属于当前标书版本')
-                    human_finalized = _human_finalized_section_ids(
+                    finalized_now = _human_finalized_response_ids(
                         options['bid_version_id'], user,
-                    )
+                    ).get(section_id, [])
                     overwrite_allowed = bool(
                         target.get('overwrite') and target.get('human_finalized_at_plan')
                     )
-                    if section_id in human_finalized and not overwrite_allowed:
+                    allowed_ids = (
+                        {str(item) for item in (target.get('allowed_human_finalized_ids') or [])}
+                        if overwrite_allowed else set()
+                    )
+                    new_finalized = [rid for rid in finalized_now if rid not in allowed_ids]
+                    if finalized_now and (not overwrite_allowed or new_finalized):
                         skipped.append({
                             'section_id': section_id,
                             'title': title,
@@ -272,6 +284,7 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                             'reason': 'has_body_changed',
                         })
                         continue
+                    planned_version = target.get('planned_version')
                     try:
                         saved = evidence_section.generate_from_evidence(
                             section_id,
@@ -281,6 +294,10 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                             use_llm=bool(options.get('use_llm')),
                             job_id=job_id,
                             protect_human_finalized=True,
+                            allowed_human_finalized_ids=tuple(sorted(allowed_ids)),
+                            expected_version=(
+                                int(planned_version) if planned_version is not None else None
+                            ),
                         )
                     except bids.SectionHumanFinalizedConflict:
                         skipped.append({

@@ -9,6 +9,8 @@ if TYPE_CHECKING:
     from bid_agent.parsing.document_parser import BidDocumentSection
 
 PAGE_COMMENT_RE = re.compile(r"<!--\s*page:(\d+)\s*-->", re.IGNORECASE)
+PAGE_UNKNOWN_RE = re.compile(r"<!--\s*page:unknown\s*-->", re.IGNORECASE)
+PAGE_ANY_COMMENT_RE = re.compile(r"<!--\s*page:(?:(\d+)|unknown)\s*-->", re.IGNORECASE)
 _MARKDOWN_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S")
 
 
@@ -105,13 +107,17 @@ def normalize_bid_sections(sections: list[BidDocumentSection]) -> list[BidDocume
         metadata = dict(section.metadata or {})
         markdown = section.markdown or ""
         content = section.content or ""
-        page_start, page_end = _page_span(markdown) or _page_span(content) or (None, None)
-        if page_start:
-            metadata["page_start"] = metadata.get("page_start") or page_start
-        if page_end:
-            metadata["page_end"] = page_end
-        elif page_start:
-            metadata["page_end"] = metadata.get("page_end") or page_start
+        span = _page_span(markdown) or _page_span(content)
+        if span is not None:
+            page_start, page_end = span
+            if page_start:
+                metadata["page_start"] = metadata.get("page_start") or page_start
+            else:
+                metadata["page_start"] = None
+            if page_end:
+                metadata["page_end"] = page_end
+            elif page_start:
+                metadata["page_end"] = metadata.get("page_end") or page_start
         metadata["tables"] = _extract_markdown_tables_json(markdown)
         metadata["title_path"] = metadata.get("title_path") or [section.title]
         refreshed.append(
@@ -147,7 +153,7 @@ def find_mid_toc_chapter_lines(lines: list[str], detect_heading) -> set[int]:
         cursor = index + 1
         while cursor < len(lines):
             stripped = lines[cursor].strip()
-            if not stripped or PAGE_COMMENT_RE.search(stripped):
+            if not stripped or PAGE_ANY_COMMENT_RE.search(stripped):
                 cursor += 1
                 continue
             later = detect_heading(lines[cursor])
@@ -165,7 +171,7 @@ def find_mid_toc_chapter_lines(lines: list[str], detect_heading) -> set[int]:
             cursor = stack[-1] + 1
             while cursor < len(lines):
                 stripped = lines[cursor].strip()
-                if not stripped or PAGE_COMMENT_RE.search(stripped):
+                if not stripped or PAGE_ANY_COMMENT_RE.search(stripped):
                     cursor += 1
                     continue
                 later = detect_heading(lines[cursor])
@@ -210,7 +216,7 @@ def find_toc_suppressed_lines(lines: list[str], detect_heading) -> set[int]:
     suppressed: set[int] = set()
     for index in range(toc_start + 1, min(len(lines), toc_start + 200)):
         stripped = lines[index].strip()
-        if not stripped or PAGE_COMMENT_RE.search(stripped):
+        if not stripped or PAGE_ANY_COMMENT_RE.search(stripped):
             continue
         if _is_toc_entry_line(stripped):
             suppressed.add(index)
@@ -307,7 +313,7 @@ def _recurring_margin_lines(pages: list[tuple[int | None, str]]) -> set[str]:
             stripped = line.strip()
             if not stripped or len(stripped) > 40:
                 continue
-            if PAGE_COMMENT_RE.search(stripped):
+            if PAGE_ANY_COMMENT_RE.search(stripped):
                 continue
             if stripped.startswith("|"):
                 continue
@@ -411,7 +417,7 @@ def _is_toc_reprint_chapter(sections: list[BidDocumentSection], index: int) -> b
     """True only for chapter shells without subsections or meaningful prose."""
     if _chapter_child_count(sections, index) != 0:
         return False
-    content = PAGE_COMMENT_RE.sub("", sections[index].content or "")
+    content = PAGE_ANY_COMMENT_RE.sub("", sections[index].content or "")
     # Page numbers and dotted leaders are TOC residue, not body prose. Any other
     # text is real content and must survive even when several short chapters align.
     meaningful = re.sub(r"[\s\d.．…·_—–-]+", "", content)
@@ -487,15 +493,22 @@ def _merge_empty_stub_sections(sections: list[BidDocumentSection]) -> list[BidDo
     return merged
 
 
-def _page_span(text: str) -> tuple[int, int] | None:
-    pages = [int(match.group(1)) for match in PAGE_COMMENT_RE.finditer(text or "")]
-    if not pages:
+def _page_span(text: str) -> tuple[int | None, int | None] | None:
+    events = [
+        int(match.group(1)) if match.group(1) else None
+        for match in PAGE_ANY_COMMENT_RE.finditer(text or "")
+    ]
+    if not events:
         match = re.search(r"第\s*(\d+)\s*页", text or "")
         if not match:
             return None
         page = int(match.group(1))
         return page, page
-    return min(pages), max(pages)
+    pages = [page for page in events if page is not None]
+    if not pages:
+        return None, None
+    page_start = None if events[0] is None else min(pages)
+    return page_start, max(pages)
 
 
 def _following_prose_chars(lines: list[str], start: int, limit: int = 8) -> int:
@@ -508,7 +521,7 @@ def _following_body_signal(lines: list[str], start: int, limit: int = 8) -> int:
     scanned = 0
     for line in lines[start:]:
         stripped = line.strip()
-        if not stripped or PAGE_COMMENT_RE.search(stripped):
+        if not stripped or PAGE_ANY_COMMENT_RE.search(stripped):
             continue
         if TOC_TITLE_RE.fullmatch(stripped.replace(" ", "")):
             break

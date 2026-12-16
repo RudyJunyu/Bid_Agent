@@ -141,6 +141,53 @@ def test_asset_expiry_dates_are_strictly_validated(client):
     assert legacy['usable'] is False
 
 
+def test_expired_asset_combination_patch_requires_valid_future_expiry(client):
+    created = client.post(
+        '/v1/enterprise-assets',
+        json={
+            'category': 'qualification',
+            'title': '过期证书组合更新样例',
+            'status': 'active',
+            'expires_on': '2020-01-01',
+        },
+    )
+    assert created.status_code == 201, created.text
+    asset = created.json()
+    assert asset['status'] == 'expired'
+    assert asset['usable'] is False
+
+    for payload in (
+        {'clear_expires_on': True, 'status': 'active'},
+        {'status': 'active'},
+        {'status': 'active', 'expires_on': '2021-01-01'},
+    ):
+        blocked = client.patch(f'/v1/enterprise-assets/{asset["id"]}', json=payload)
+        assert blocked.status_code == 400, blocked.text
+        assert '合法且未过期' in blocked.json()['detail']
+    still = client.get(f'/v1/enterprise-assets/{asset["id"]}').json()
+    assert still['status'] == 'expired'
+    assert still['usable'] is False
+    assert still['expires_on'] == '2020-01-01'
+
+    restored = client.patch(
+        f'/v1/enterprise-assets/{asset["id"]}',
+        json={'status': 'active', 'expires_on': '2030-01-01'},
+    )
+    assert restored.status_code == 200, restored.text
+    assert restored.json()['status'] == 'active'
+    assert restored.json()['usable'] is True
+
+    # Non-expired assets may still clear a future expiry while staying active.
+    cleared = client.patch(
+        f'/v1/enterprise-assets/{asset["id"]}',
+        json={'clear_expires_on': True, 'status': 'active'},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()['expires_on'] is None
+    assert cleared.json()['status'] == 'active'
+    assert cleared.json()['usable'] is True
+
+
 def test_usable_only_list_excludes_draft_and_disabled(client):
     client.post(
         '/v1/enterprise-assets',

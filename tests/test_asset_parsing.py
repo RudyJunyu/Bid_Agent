@@ -481,6 +481,81 @@ def test_sqlite_v10_jobs_table_migrates_to_v11_preserving_rows(tmp_path, monkeyp
         assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
 
 
+def test_unknown_page_marker_stops_asset_page_inheritance():
+    from bid_agent.services.asset_parsing import build_asset_chunks, extract_asset_fields
+
+    parsed = {
+        'blocks': [
+            {
+                'id': 'block_unknown',
+                'type': 'section',
+                'page': 1,
+                'section_path': ['全文'],
+                'text': (
+                    '<!-- page:1 -->\n\n附件封面\n\n'
+                    '<!-- page:2 -->\n\n证书编号：CN-UNKNOWN-001\n\n'
+                    '<!-- page:unknown -->\n\n颁发机构：未知页码机构'
+                ),
+            }
+        ]
+    }
+    fields = {field['field_key']: field for field in extract_asset_fields(parsed)}
+    assert fields['certificate_no']['source_refs'][0]['page'] == 2
+    assert fields['issuer']['source_refs'][0]['page'] is None
+    chunks = build_asset_chunks(
+        {'id': 'a_unknown_page', 'title': '未知页证书', 'usable': True},
+        {'id': 'v_unknown_page', 'version': 1},
+        parsed,
+    )
+    assert [chunk['page'] for chunk in chunks] == [1, 2, None]
+
+
+def test_mineru_unmatched_page_flows_to_unknown_asset_page():
+    from bid_agent.infrastructure.mineru import _inject_mineru_page_markers
+    from bid_agent.parsing.document_parser import consolidate_bid_sections, split_bid_markdown_sections
+    from bid_agent.parsing.normalize import normalize_bid_sections, preprocess_bid_markdown
+    from bid_agent.services.asset_parsing import build_asset_chunks, extract_asset_fields
+
+    markdown = '封面\n\n说明文字\n\n# 证书信息\n\n证书编号：ABC-123\n'
+    injected = _inject_mineru_page_markers(
+        markdown,
+        {
+            0: ['封面', '说明文字'],
+            1: ['证书信息', '与正文无关的页脚文本'],
+        },
+    )
+    assert '<!-- page:unknown -->' in injected
+    cleaned = preprocess_bid_markdown(injected)
+    assert '<!-- page:unknown -->' in cleaned
+    sections = normalize_bid_sections(consolidate_bid_sections(split_bid_markdown_sections(cleaned)))
+    parsed = {
+        'blocks': [
+            {
+                'id': f'block_{section.index}',
+                'type': 'section',
+                'page': section.metadata.get('page_start'),
+                'section_path': section.metadata.get('title_path') or [section.title],
+                'text': section.markdown,
+            }
+            for section in sections
+        ]
+    }
+    cert_blocks = [block for block in parsed['blocks'] if '证书编号：ABC-123' in block['text']]
+    assert cert_blocks
+    assert all(block['page'] is None for block in cert_blocks)
+    fields = {field['field_key']: field for field in extract_asset_fields(parsed)}
+    assert fields['certificate_no']['value'] == 'ABC-123'
+    assert fields['certificate_no']['source_refs'][0]['page'] is None
+    chunks = build_asset_chunks(
+        {'id': 'a_mineru_unknown', 'title': '未知页扫描件', 'usable': True},
+        {'id': 'v_mineru_unknown', 'version': 1},
+        parsed,
+    )
+    matching = [chunk for chunk in chunks if 'ABC-123' in chunk['quote']]
+    assert matching
+    assert all(chunk['page'] is None for chunk in matching)
+
+
 def test_asset_fields_and_chunks_resolve_inline_page_markers():
     from bid_agent.services.asset_parsing import build_asset_chunks, extract_asset_fields
 

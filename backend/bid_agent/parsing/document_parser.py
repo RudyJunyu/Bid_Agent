@@ -52,6 +52,8 @@ NUMBERED_HEADING_RE = re.compile(r"^\s*((?:\d+[.．、]){1,5}\s*.+?)\s*$")
 PAREN_HEADING_RE = re.compile(r"^\s*([（(][一二三四五六七八九十百千万零〇\d]+[）)]\s*.+?)\s*$")
 PAGE_MARKER_RE = re.compile(r"^第\s*\d+\s*页$")
 PAGE_COMMENT_RE = re.compile(r"<!--\s*page:(\d+)\s*-->", re.IGNORECASE)
+PAGE_UNKNOWN_RE = re.compile(r"<!--\s*page:unknown\s*-->", re.IGNORECASE)
+PAGE_EVENT_RE = re.compile(r"<!--\s*page:(?:(\d+)|unknown)\s*-->", re.IGNORECASE)
 NUMBERED_WITH_VALUE_RE = re.compile(
     r"^\s*\d+(?:[.．、]\d+)*[.．、]?\s*.*[：:]\s*\S"
 )
@@ -635,10 +637,17 @@ def consolidate_bid_sections(sections: List[BidDocumentSection]) -> List[BidDocu
     current_page: int | None = None
     for index, section in enumerate(merged, start=1):
         metadata = dict(section.metadata or {})
-        page_hint = _guess_page_number(section.markdown or "") or _guess_page_number(section.content or "")
-        if page_hint:
-            current_page = page_hint
-        if current_page:
+        events = _page_events(section.markdown or "") or _page_events(section.content or "")
+        if events:
+            current_page = events[-1]
+            first_event = events[0]
+            if first_event is None:
+                metadata["page_start"] = None
+                metadata["page_end"] = current_page
+            else:
+                metadata["page_start"] = metadata.get("page_start") or first_event
+                metadata["page_end"] = current_page if current_page is not None else first_event
+        elif current_page is not None:
             metadata["page_start"] = metadata.get("page_start") or current_page
             metadata["page_end"] = current_page
         merged[index - 1] = section.model_copy(update={"index": index, "metadata": metadata})
@@ -785,11 +794,18 @@ def _normalize_openpyxl_merged_cells(ws: Any) -> None:
                 ws.cell(row=row, column=col).value = value
 
 
+def _page_events(markdown: str) -> list[int | None]:
+    return [
+        int(match.group(1)) if match.group(1) else None
+        for match in PAGE_EVENT_RE.finditer(str(markdown or ""))
+    ]
+
+
 def _guess_page_number(markdown: str) -> int | None:
     text = str(markdown or "")
-    comment = PAGE_COMMENT_RE.search(text)
-    if comment:
-        return int(comment.group(1))
+    events = _page_events(text)
+    if events:
+        return events[0]
     match = re.search(r"第\s*(\d+)\s*页", text)
     return int(match.group(1)) if match else None
 

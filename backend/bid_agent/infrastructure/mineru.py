@@ -336,6 +336,7 @@ def _download_markdown_from_zip(
 
 _MARKDOWN_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S")
 _PAGE_MARKER_PRESENT_RE = re.compile(r"<!--\s*page:\d+\s*-->", re.IGNORECASE)
+_UNKNOWN_PAGE_MARKER = "<!-- page:unknown -->"
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _SKIPPABLE_MARKDOWN_LINE_RE = re.compile(
     r"^\s*(?:!\[[^\]]*\]\([^)]*\)|<!--.*-->|<[^>]+>|[-*_]{3,}|\|(?:\s*:?-+:?\s*\|)+)\s*$"
@@ -615,15 +616,27 @@ def _inject_mineru_page_markers(
     norm_lines = [_normalize_page_match(line) for line in lines]
     insert_before: Dict[int, str] = {}
     insert_after: Dict[int, str] = {}
+    anchored_starts: set[int] = set()
+    unknown_positions: set[int] = set()
     cursor = 0
 
     def add_marker(index: int, page_number: int) -> None:
         marker = f"<!-- page:{page_number} -->"
+        anchored_starts.add(index)
         if _MARKDOWN_HEADING_RE.match(lines[index]):
             insert_after.setdefault(index, marker)
         else:
             insert_before.setdefault(index, marker)
 
+    def mark_unknown_gap(next_anchor: Optional[int]) -> None:
+        target = next((i for i in range(cursor, len(lines)) if lines[i].strip()), None)
+        if target is None:
+            return
+        if next_anchor is not None and target >= next_anchor:
+            return
+        unknown_positions.add(target)
+
+    pending_unknown = False
     for page_idx in sorted(page_texts):
         page_number = page_idx + 1 + int(page_number_offset)
         probes = _page_probes(page_texts[page_idx])
@@ -636,10 +649,24 @@ def _inject_mineru_page_markers(
             continue
         anchor = _select_page_anchor(lines, norm_lines, cursor, probes)
         if anchor is None:
+            pending_unknown = True
             continue
         start_index, last_index = anchor
+        if pending_unknown:
+            mark_unknown_gap(start_index)
+            pending_unknown = False
         add_marker(start_index, page_number)
         cursor = max(cursor, last_index + 1)
+    if pending_unknown:
+        mark_unknown_gap(None)
+
+    for index in sorted(unknown_positions):
+        if index in anchored_starts:
+            continue
+        if _MARKDOWN_HEADING_RE.match(lines[index]):
+            insert_after.setdefault(index, _UNKNOWN_PAGE_MARKER)
+        else:
+            insert_before.setdefault(index, _UNKNOWN_PAGE_MARKER)
 
     if not insert_before and not insert_after:
         return markdown

@@ -607,6 +607,50 @@ def test_postgres_alembic_heads_match_schema_revision():
     assert revisions['b08_0003'] == 'b08_0002'
 
 
+def test_get_section_state_reads_body_and_version_in_one_statement(client, monkeypatch):
+    from contextlib import contextmanager
+
+    from bid_agent.infrastructure import db_connection
+
+    _project_id, _version_id, bid = _seed(client)
+    cover = _section(bid, 'cover')
+    saved = client.patch(
+        f'/v1/bid-sections/{cover["id"]}',
+        json={'body_markdown': '第一版人工正文。'},
+    )
+    assert saved.status_code == 200, saved.text
+
+    def fail_version_lookup(*_args, **_kwargs):
+        raise AssertionError('get_section_state must not issue a separate version query')
+
+    monkeypatch.setattr(bids, '_section_version_number', fail_version_lookup)
+    statements: list[str] = []
+    if not db_connection.is_postgres():
+        original_transaction = bids.transaction
+
+        @contextmanager
+        def traced_transaction(*args, **kwargs):
+            with original_transaction(*args, **kwargs) as conn:
+                conn.set_trace_callback(statements.append)
+                yield conn
+
+        monkeypatch.setattr(bids, 'transaction', traced_transaction)
+
+    section, version = bids.get_section_state(cover['id'], USER)
+    assert section['body_markdown'] == '第一版人工正文。'
+    assert version == 1
+    if not db_connection.is_postgres():
+        snapshot_queries = [
+            statement for statement in statements
+            if 'bid_sections' in statement and 'bid_section_versions' in statement
+        ]
+        assert len(snapshot_queries) == 1
+        assert not [
+            statement for statement in statements
+            if statement.lstrip().upper().startswith('SELECT COALESCE(MAX(VERSION),0)')
+        ]
+
+
 def test_batch_generation_does_not_overwrite_manual_save_during_generation(client, monkeypatch):
     _project_id, _version_id, bid = _seed(client)
     cover = _section(bid, 'cover')
@@ -635,6 +679,95 @@ def test_batch_generation_does_not_overwrite_manual_save_during_generation(clien
     versions = client.get(f'/v1/bid-sections/{cover["id"]}/versions').json()['versions']
     assert len(versions) == 1
     assert versions[0]['change_source'] == 'manual'
+
+
+def test_batch_overwrite_protects_manual_edit_after_queue(client):
+    _project_id, _version_id, bid = _seed(client)
+    cover = _section(bid, 'cover')
+    created = _start_batch(
+        client,
+        bid['id'],
+        body={'scope': 'all', 'overwrite': True, 'section_ids': [cover['id']]},
+    )
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+    target = job['options']['targets'][0]
+    assert target['planned_version'] == 0
+
+    saved = client.patch(
+        f'/v1/bid-sections/{cover["id"]}',
+        json={'body_markdown': '任务排队期间人工保存的正文。'},
+    )
+    assert saved.status_code == 200, saved.text
+
+    result = _run_job(job['id'])
+    assert result['summary'] == {'planned': 1, 'total': 1, 'generated': 0, 'skipped': 1, 'failed': 0}
+    assert result['skipped'][0]['reason'] == 'section_changed'
+    refreshed = client.get(f'/v1/bid-sections/{cover["id"]}').json()
+    assert refreshed['body_markdown'] == '任务排队期间人工保存的正文。'
+
+
+def test_batch_overwrite_allows_planned_human_finalized_but_blocks_new_ones(client, monkeypatch):
+    _project_id, _version_id, bid = _seed(client)
+    commercial = _section(bid, 'commercial')
+    cover = _section(bid, 'cover')
+    rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuild.status_code == 200, rebuild.text
+    row_a, row_b = rebuild.json()['rows'][:2]
+
+    responded = client.patch(
+        f'/v1/requirement-responses/{row_a["id"]}',
+        json={
+            'response_status': 'responded',
+            'section_id': commercial['id'],
+            'response_summary': '排队前已响应',
+        },
+    )
+    assert responded.status_code == 200, responded.text
+
+    created = _start_batch(
+        client,
+        bid['id'],
+        body={
+            'scope': 'all',
+            'overwrite': True,
+            'section_ids': [commercial['id'], cover['id']],
+        },
+    )
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+    targets = {item['section_id']: item for item in job['options']['targets']}
+    assert targets[commercial['id']]['human_finalized_at_plan'] is True
+    assert targets[commercial['id']]['allowed_human_finalized_ids'] == [row_a['id']]
+    assert targets[cover['id']]['human_finalized_at_plan'] is False
+    assert targets[cover['id']]['allowed_human_finalized_ids'] == []
+
+    original_collect = evidence_section.collect_evidence
+
+    def collect_then_human_finalize(project_id, user, *, bid, section):
+        if section['id'] == cover['id']:
+            updated = responses.update_response(
+                row_b['id'], user, response_status='responded', section_id=cover['id'],
+            )
+            assert updated['response_status'] == 'responded'
+        return original_collect(project_id, user, bid=bid, section=section)
+
+    monkeypatch.setattr(evidence_section, 'collect_evidence', collect_then_human_finalize)
+    result = _run_job(job['id'])
+    assert result['summary'] == {'planned': 2, 'total': 2, 'generated': 1, 'skipped': 1, 'failed': 0}
+    assert result['generated'][0]['section_id'] == commercial['id']
+    assert result['skipped'][0]['section_id'] == cover['id']
+    assert result['skipped'][0]['reason'] == 'human_finalized'
+
+    refreshed = client.get(f'/v1/bid-versions/{bid["id"]}').json()
+    commercial_body = next(
+        item for item in refreshed['sections'] if item['id'] == commercial['id']
+    )['body_markdown']
+    cover_body = next(
+        item for item in refreshed['sections'] if item['id'] == cover['id']
+    )['body_markdown']
+    assert commercial_body.strip()
+    assert cover_body == ''
 
 
 def test_generate_from_evidence_conflicts_when_manual_edit_lands(client, monkeypatch):

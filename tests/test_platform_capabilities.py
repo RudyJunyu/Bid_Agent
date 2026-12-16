@@ -412,6 +412,25 @@ def test_mineru_ambiguous_single_block_page_stays_unmarked():
     assert '第二页正文' in tail
 
 
+def test_mineru_unmatched_page_emits_unknown_page_barrier():
+    from bid_agent.infrastructure import mineru
+
+    markdown = '封面\n\n说明文字\n\n# 证书信息\n\n证书编号：ABC-123\n'
+    result = mineru._inject_mineru_page_markers(
+        markdown,
+        {
+            0: ['封面', '说明文字'],
+            1: ['证书信息', '与正文无关的页脚文本'],
+        },
+    )
+    assert '<!-- page:1 -->' in result
+    assert '<!-- page:2 -->' not in result
+    assert '<!-- page:unknown -->' in result
+    head, tail = result.split('<!-- page:unknown -->', 1)
+    assert '证书编号：ABC-123' in tail
+    assert '证书编号：ABC-123' not in head
+
+
 def test_mineru_zip_with_malformed_content_list_keeps_markdown(monkeypatch):
     import io
     import zipfile

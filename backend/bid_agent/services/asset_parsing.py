@@ -17,6 +17,7 @@ FIELD_DEFS: tuple[tuple[str, str, re.Pattern], ...] = (
 )
 DATE_FIELDS = {'issued_on', 'expires_on'}
 _PAGE_MARKER = re.compile(r'<!--\s*page:(\d+)\s*-->', re.IGNORECASE)
+_UNKNOWN_PAGE_MARKER = re.compile(r'<!--\s*page:unknown\s*-->', re.IGNORECASE)
 _LINE_PREFIX = re.compile(r'^\s*(?:[-*+]\s+|\d+[.、)]\s*)?')
 _BOLD = re.compile(r'\*\*(.+?)\*\*')
 _NEXT_LABEL = re.compile(r'\s+(?=[\u4e00-\u9fffA-Za-z]{2,10}\s*[:：])')
@@ -57,6 +58,9 @@ def extract_asset_fields(parsed: dict | object) -> list[dict]:
         for raw_line in text.splitlines():
             line = raw_line.strip()
             if not line:
+                continue
+            if _UNKNOWN_PAGE_MARKER.fullmatch(line):
+                current_page = None
                 continue
             marker = _PAGE_MARKER.fullmatch(line)
             if marker:
@@ -114,6 +118,12 @@ def _split_block_with_pages(text: str, default_page, limit: int = 800) -> list[t
     for raw_line in str(text or '').splitlines():
         line = raw_line.strip()
         if not line:
+            continue
+        if _UNKNOWN_PAGE_MARKER.fullmatch(line):
+            if current:
+                parts.append((current, part_page))
+                current = ''
+            current_page = None
             continue
         marker = _PAGE_MARKER.fullmatch(line)
         if marker:

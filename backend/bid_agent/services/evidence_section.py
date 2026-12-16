@@ -75,8 +75,13 @@ def generate_from_evidence(
     use_llm: bool = False,
     job_id: str | None = None,
     protect_human_finalized: bool = False,
+    allowed_human_finalized_ids: tuple[str, ...] = (),
+    expected_version: int | None = None,
 ) -> dict:
-    current, base_version = bids.get_section_state(section_id, user)
+    current, snapshot_version = bids.get_section_state(section_id, user)
+    if expected_version is not None and snapshot_version != int(expected_version):
+        raise bids.SectionVersionConflict('章节在排队或生成期间已被修改，已放弃自动写入')
+    base_version = snapshot_version if expected_version is None else int(expected_version)
     existing = str(current.get('body_markdown') or '').strip()
     if existing and _substantive_body(existing) and not overwrite:
         raise ValueError('章节已有正文；如需覆盖请传 overwrite=true')
@@ -98,6 +103,7 @@ def generate_from_evidence(
         job_id=job_id,
         expected_version=base_version,
         protect_human_finalized=protect_human_finalized,
+        allowed_human_finalized_ids=allowed_human_finalized_ids,
     )
     return {
         **saved,

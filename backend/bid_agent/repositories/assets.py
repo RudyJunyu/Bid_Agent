@@ -142,6 +142,17 @@ def update_asset(
             normalize_date_field(issued_on, label='发证日期')
             if issued_on is not None else row['issued_on']
         )
+        was_expired = (
+            row['status'] == 'expired'
+            or _has_invalid_expiry(row['expires_on'])
+            or _is_past(row['expires_on'])
+        )
+        if (
+            was_expired
+            and next_status == 'active'
+            and not _has_known_unexpired(next_expires)
+        ):
+            raise ValueError('过期资产恢复可用需要提供合法且未过期的到期日期')
         next_status = _effective_status(next_status, next_expires)
         conn.execute(
             '''UPDATE enterprise_assets SET
@@ -461,6 +472,13 @@ def _parse_expiry_date(expires_on: str | None) -> date | None:
 def _has_invalid_expiry(expires_on: str | None) -> bool:
     text = str(expires_on or '').strip()
     return bool(text) and _parse_expiry_date(text) is None
+
+
+def _has_known_unexpired(expires_on: str | None) -> bool:
+    day = _parse_expiry_date(expires_on)
+    if day is None:
+        return False
+    return day >= _business_today()
 
 
 def _is_past(expires_on: str | None) -> bool:

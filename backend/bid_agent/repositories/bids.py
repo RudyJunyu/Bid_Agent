@@ -159,9 +159,12 @@ def get_bid_version(bid_version_id: str, user: Principal) -> dict:
         sections = [
             dict(item)
             for item in conn.execute(
-                '''SELECT id,section_key,title,level,sort_order,body_markdown,
-                          updated_at,updated_by
-                   FROM bid_sections WHERE bid_version_id=? ORDER BY sort_order,title''',
+                '''SELECT bs.id,bs.section_key,bs.title,bs.level,bs.sort_order,bs.body_markdown,
+                          bs.updated_at,bs.updated_by,
+                          (SELECT COALESCE(MAX(v.version),0) FROM bid_section_versions v
+                            WHERE v.section_id=bs.id) AS version_no
+                   FROM bid_sections bs
+                   WHERE bs.bid_version_id=? ORDER BY bs.sort_order,bs.title''',
                 (bid_version_id,),
             ).fetchall()
         ]
@@ -179,10 +182,29 @@ def get_section(section_id: str, user: Principal) -> dict:
 
 
 def get_section_state(section_id: str, user: Principal) -> tuple[dict, int]:
-    """Return the section row and its current history version number (0 when none)."""
+    """Return the section row and its history version from one statement/snapshot.
+
+    Reading the body and the version in separate statements leaves a race window:
+    a manual save between the two reads would make the captured version already
+    reflect the new body, allowing a later generated write to overwrite it.
+    """
     with transaction() as conn:
-        section = _load_section(conn, section_id, user, write=False)
-        return section, _section_version_number(conn, section_id)
+        row = conn.execute(
+            '''SELECT s.id,s.bid_version_id,s.section_key,s.title,s.level,s.sort_order,
+                      s.body_markdown,s.updated_at,s.updated_by,b.project_id,b.title AS bid_title,
+                      (SELECT COALESCE(MAX(v.version),0) FROM bid_section_versions v
+                        WHERE v.section_id=s.id) AS version_no
+               FROM bid_sections s
+               JOIN bid_versions b ON b.id=s.bid_version_id
+               WHERE s.id=?''',
+            (section_id,),
+        ).fetchone()
+        if not row:
+            raise NotFoundError('章节不存在')
+        check_access(conn, row['project_id'], user, write=False)
+        section = dict(row)
+        version = int(section.pop('version_no') or 0)
+        return section, version
 
 
 def update_section(
@@ -196,6 +218,7 @@ def update_section(
     restored_from_version_id: str | None = None,
     expected_version: int | None = None,
     protect_human_finalized: bool = False,
+    allowed_human_finalized_ids: tuple[str, ...] = (),
 ) -> tuple[dict, dict]:
     if change_source not in CHANGE_SOURCES:
         raise ValueError(f'非法章节变更来源：{change_source}')
@@ -211,7 +234,10 @@ def update_section(
         if expected_version is not None and _section_version_number(conn, section_id) != int(expected_version):
             raise SectionVersionConflict('章节在生成期间已被修改，已放弃自动写入')
         if protect_human_finalized and _section_is_human_finalized(
-            conn, section['bid_version_id'], section_id,
+            conn,
+            section['bid_version_id'],
+            section_id,
+            allowed_ids=allowed_human_finalized_ids,
         ):
             raise SectionHumanFinalizedConflict('章节已被人工标记为已响应或豁免，已放弃自动写入')
         new_title = title if title is not None else section['title']
@@ -364,13 +390,26 @@ def _section_version_number(conn, section_id: str) -> int:
     return int(row[0] or 0)
 
 
-def _section_is_human_finalized(conn, bid_version_id: str, section_id: str) -> bool:
+def _section_is_human_finalized(
+    conn,
+    bid_version_id: str,
+    section_id: str,
+    *,
+    allowed_ids: tuple[str, ...] = (),
+) -> bool:
     marks = ','.join('?' for _ in HUMAN_FINALIZED_RESPONSE_STATUSES)
+    allowed = [str(item) for item in (allowed_ids or ()) if item]
+    allow_clause = ''
+    params: list = [bid_version_id, section_id, *HUMAN_FINALIZED_RESPONSE_STATUSES]
+    if allowed:
+        allow_marks = ','.join('?' for _ in allowed)
+        allow_clause = f' AND id NOT IN ({allow_marks})'
+        params.extend(allowed)
     row = conn.execute(
         f'''SELECT 1 FROM requirement_responses
-            WHERE bid_version_id=? AND section_id=? AND response_status IN ({marks})
+            WHERE bid_version_id=? AND section_id=? AND response_status IN ({marks}){allow_clause}
             LIMIT 1''',
-        (bid_version_id, section_id, *HUMAN_FINALIZED_RESPONSE_STATUSES),
+        tuple(params),
     ).fetchone()
     return row is not None
 

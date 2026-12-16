@@ -16,6 +16,8 @@ CATEGORIES = {
     'qualification', 'personnel', 'financial', 'performance', 'case', 'template', 'other',
 }
 STATUSES = {'draft', 'pending_review', 'active', 'expired', 'disabled'}
+REVIEW_STATUSES = {'draft', 'pending_review', 'approved'}
+VALIDITY_STATUSES = {'valid', 'expired'}
 USABLE_STATUSES = {'active'}
 _DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 
@@ -88,20 +90,23 @@ def create_asset(
     ensure_writer(user)
     asset_id = new_id('ea')
     timestamp = now()
-    status = _effective_status(status, expires_on)
+    review_status, enabled, validity_status = _initial_asset_state(status, expires_on)
+    status = _project_status(review_status, enabled, validity_status, expires_on)
     with transaction(immediate=True) as conn:
         conn.execute(
             '''INSERT INTO enterprise_assets(
                 id,organization_key,category,title,subject_name,certificate_no,issuer,
                 issued_on,expires_on,status,review_notes,tags_json,metadata_json,
-                created_by,created_at,updated_by,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                created_by,created_at,updated_by,updated_at,
+                review_status,enabled,validity_status)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
             (
                 asset_id, organization_key, category, title, subject_name or '',
                 certificate_no or '', issuer or '', issued_on, expires_on, status,
                 review_notes or '', json.dumps(tags or [], ensure_ascii=False),
                 json.dumps(metadata or {}, ensure_ascii=False),
                 user.id, timestamp, user.id, timestamp,
+                review_status, 1 if enabled else 0, validity_status,
             ),
         )
     return get_asset(asset_id, user)
@@ -129,9 +134,10 @@ def update_asset(
         row = conn.execute('SELECT * FROM enterprise_assets WHERE id=?', (asset_id,)).fetchone()
         if not row:
             raise NotFoundError('企业资产不存在')
-        next_status = status if status is not None else row['status']
-        if next_status not in STATUSES:
-            raise ValueError(f'不支持的资产状态：{next_status}')
+        requested_status = status if status is not None else None
+        next_status_input = requested_status if requested_status is not None else row['status']
+        if next_status_input not in STATUSES:
+            raise ValueError(f'不支持的资产状态：{next_status_input}')
         if clear_expires_on:
             next_expires = None
         elif expires_on is not None:
@@ -144,6 +150,7 @@ def update_asset(
         )
         was_expired = (
             row['status'] == 'expired'
+            or row['validity_status'] == 'expired'
             or _has_invalid_expiry(row['expires_on'])
             or _is_past(row['expires_on'])
         )
@@ -154,26 +161,20 @@ def update_asset(
         ):
             raise ValueError('过期或到期日无效的资产不能清除原有到期日期；请提供合法且未过期的到期日期')
         if (
-            was_expired
-            and next_status == 'active'
+            next_status_input == 'active'
+            and was_expired
             and not _has_known_unexpired(next_expires)
         ):
             raise ValueError('过期资产恢复可用需要提供合法且未过期的到期日期')
-        if (
-            row['status'] == 'expired'
-            and not str(row['expires_on'] or '').strip()
-            and next_status != 'expired'
-            and not _has_known_unexpired(next_expires)
-        ):
-            # Without an expiry date the status column is the only marker that
-            # this asset was expired; changing status would erase that evidence.
-            raise ValueError('无有效到期日期的过期资产不能通过状态切换恢复可用；请提供合法且未过期的到期日期')
-        next_status = _effective_status(next_status, next_expires)
+        next_review, next_enabled, next_validity, next_status = _resolve_asset_state(
+            row, requested_status=requested_status, next_expires=next_expires,
+        )
         conn.execute(
             '''UPDATE enterprise_assets SET
                  title=?, subject_name=?, certificate_no=?, issuer=?,
                  issued_on=?, expires_on=?, status=?, review_notes=?,
-                 tags_json=?, metadata_json=?, updated_by=?, updated_at=?
+                 tags_json=?, metadata_json=?, updated_by=?, updated_at=?,
+                 review_status=?, enabled=?, validity_status=?
                WHERE id=?''',
             (
                 (title if title is not None else row['title']).strip() or row['title'],
@@ -188,6 +189,9 @@ def update_asset(
                 json.dumps(metadata, ensure_ascii=False) if metadata is not None else row['metadata_json'],
                 user.id,
                 timestamp,
+                next_review,
+                1 if next_enabled else 0,
+                next_validity,
                 asset_id,
             ),
         )
@@ -444,12 +448,22 @@ def _public_asset(row) -> dict:
     item = dict(row)
     item['tags'] = json.loads(item.pop('tags_json') or '[]')
     item['metadata'] = json.loads(item.pop('metadata_json') or '{}')
-    item['expired'] = _is_past(item.get('expires_on')) or _has_invalid_expiry(item.get('expires_on'))
+    item['enabled'] = bool(item.get('enabled'))
+    item['review_status'] = item.get('review_status') or 'approved'
+    item['validity_status'] = item.get('validity_status') or 'valid'
+    item['expired'] = (
+        item.get('status') == 'expired'
+        or item.get('validity_status') == 'expired'
+        or _is_past(item.get('expires_on'))
+        or _has_invalid_expiry(item.get('expires_on'))
+    )
     return item
 
 
 def _is_usable(asset: dict) -> bool:
     if asset.get('status') not in USABLE_STATUSES:
+        return False
+    if asset.get('validity_status') == 'expired':
         return False
     if _has_invalid_expiry(asset.get('expires_on')):
         return False
@@ -458,16 +472,79 @@ def _is_usable(asset: dict) -> bool:
     return True
 
 
-def _effective_status(status: str, expires_on: str | None) -> str:
-    if status == 'disabled':
-        return status
-    if _has_invalid_expiry(expires_on) or _is_past(expires_on):
+def _expiry_marks_expired(expires_on: str | None) -> bool:
+    return _has_invalid_expiry(expires_on) or _is_past(expires_on)
+
+
+def _project_status(
+    review_status: str,
+    enabled: bool,
+    validity_status: str,
+    expires_on: str | None,
+) -> str:
+    """Project separate review/enabled/validity dimensions to the legacy status."""
+    expiry_expired = _expiry_marks_expired(expires_on)
+    if review_status == 'draft':
+        return 'expired' if expiry_expired else 'draft'
+    if review_status == 'pending_review':
+        return 'expired' if expiry_expired else 'pending_review'
+    if not enabled:
+        return 'disabled'
+    if validity_status == 'expired' or expiry_expired:
         return 'expired'
+    return 'active'
+
+
+def _initial_asset_state(status: str, expires_on: str | None) -> tuple[str, bool, str]:
+    validity = 'expired' if _expiry_marks_expired(expires_on) else 'valid'
+    if status == 'draft':
+        return 'draft', False, validity
+    if status == 'pending_review':
+        return 'pending_review', False, validity
+    if status == 'disabled':
+        return 'approved', False, validity
     if status == 'expired':
-        # Only a known, unexpired date can restore an expired asset; missing or
-        # unreadable expiry dates must never flip it back to active.
-        return 'active' if _parse_expiry_date(expires_on) is not None else 'expired'
-    return status
+        if _has_known_unexpired(expires_on):
+            return 'approved', True, 'valid'
+        return 'approved', True, 'expired'
+    return 'approved', True, validity
+
+
+def _resolve_asset_state(
+    row,
+    *,
+    requested_status: str | None,
+    next_expires: str | None,
+) -> tuple[str, bool, str, str]:
+    current_review = row['review_status']
+    if current_review not in REVIEW_STATUSES:
+        current_review = 'approved'
+    current_enabled = bool(row['enabled'])
+    current_validity = row['validity_status']
+    if current_validity not in VALIDITY_STATUSES:
+        current_validity = 'valid'
+    if _expiry_marks_expired(next_expires):
+        validity = 'expired'
+    elif _parse_expiry_date(next_expires) is not None:
+        validity = 'valid'
+    else:
+        validity = current_validity
+    if requested_status is None:
+        review, enabled = current_review, current_enabled
+    elif requested_status == 'active':
+        review, enabled = 'approved', True
+    elif requested_status == 'disabled':
+        review, enabled = 'approved', False
+    elif requested_status == 'expired':
+        review, enabled, validity = 'approved', True, 'expired'
+    elif requested_status == 'draft':
+        review, enabled = 'draft', False
+    elif requested_status == 'pending_review':
+        review, enabled = 'pending_review', False
+    else:
+        raise ValueError(f'不支持的资产状态：{requested_status}')
+    status = _project_status(review, enabled, validity, next_expires)
+    return review, enabled, validity, status
 
 
 def _business_today() -> date:
@@ -507,10 +584,14 @@ def _is_past(expires_on: str | None) -> bool:
 def _refresh_expired(conn, row) -> None:
     if row['status'] in {'disabled', 'draft', 'pending_review'}:
         return
-    if _is_past(row['expires_on']) and row['status'] != 'expired':
+    if _is_past(row['expires_on']) and (
+        row['status'] != 'expired' or row['validity_status'] != 'expired'
+    ):
         conn.execute(
-            'UPDATE enterprise_assets SET status=?, updated_at=? WHERE id=?',
-            ('expired', now(), row['id']),
+            '''UPDATE enterprise_assets
+               SET status='expired', validity_status='expired', updated_at=?
+               WHERE id=?''',
+            (now(), row['id']),
         )
 
 
@@ -518,7 +599,7 @@ def _refresh_all_expired(conn, organization_key: str) -> None:
     today = _business_today().isoformat()
     conn.execute(
         '''UPDATE enterprise_assets
-           SET status='expired', updated_at=?
+           SET status='expired', validity_status='expired', updated_at=?
            WHERE organization_key=? AND status='active'
              AND expires_on IS NOT NULL AND expires_on < ?''',
         (now(), organization_key, today),

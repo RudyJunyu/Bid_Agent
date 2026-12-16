@@ -188,6 +188,47 @@ def test_expired_asset_combination_patch_requires_valid_future_expiry(client):
     assert cleared.json()['usable'] is True
 
 
+def test_sqlite_v11_asset_state_migration_backfills_dimensions(tmp_path, monkeypatch):
+    import sqlite3
+
+    from bid_agent.infrastructure import db_connection
+    from bid_agent.infrastructure.database import init_database
+    from bid_agent.repositories.platform import init_platform_schema
+
+    monkeypatch.setattr(db_connection, 'DATABASE_URL', '')
+    path = tmp_path / 'v12.db'
+    init_database(path)
+    init_platform_schema(path)
+    with sqlite3.connect(path) as conn:
+        conn.execute('ALTER TABLE enterprise_assets DROP COLUMN review_status')
+        conn.execute('ALTER TABLE enterprise_assets DROP COLUMN enabled')
+        conn.execute('ALTER TABLE enterprise_assets DROP COLUMN validity_status')
+        conn.execute('DELETE FROM platform_migrations WHERE version=12')
+        conn.execute(
+            "INSERT OR IGNORE INTO users(id,username,password_hash,is_admin,created_at) "
+            "VALUES('local','local','x',1,'2026-12-16')"
+        )
+        conn.execute(
+            '''INSERT INTO enterprise_assets(
+                 id,organization_key,category,title,subject_name,certificate_no,issuer,
+                 issued_on,expires_on,status,review_notes,tags_json,metadata_json,
+                 created_by,created_at,updated_by,updated_at)
+               VALUES('ea_old','default','qualification','旧过期证书','','','','',
+                      NULL,'expired','','[]','{}','local','2026-12-16','local','2026-12-16')'''
+        )
+    init_platform_schema(path)
+    init_platform_schema(path)
+    with sqlite3.connect(path) as conn:
+        columns = [row[1] for row in conn.execute('PRAGMA table_info(enterprise_assets)').fetchall()]
+        assert {'review_status', 'enabled', 'validity_status'} <= set(columns)
+        row = conn.execute(
+            'SELECT status,review_status,enabled,validity_status FROM enterprise_assets WHERE id=?',
+            ('ea_old',),
+        ).fetchone()
+        assert row == ('expired', 'approved', 1, 'expired')
+        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 12
+
+
 def test_expired_asset_without_expiry_cannot_reactivate_via_status_switch(client):
     created = client.post(
         '/v1/enterprise-assets',
@@ -201,6 +242,9 @@ def test_expired_asset_without_expiry_cannot_reactivate_via_status_switch(client
     asset = created.json()
     assert asset['status'] == 'expired'
     assert asset['expires_on'] is None
+    assert asset['review_status'] == 'approved'
+    assert asset['enabled'] is True
+    assert asset['validity_status'] == 'expired'
     assert asset['usable'] is False
 
     direct_active = client.patch(
@@ -210,34 +254,53 @@ def test_expired_asset_without_expiry_cannot_reactivate_via_status_switch(client
     assert direct_active.status_code == 400, direct_active.text
     assert '合法且未过期' in direct_active.json()['detail']
 
+    # The split enabled/validity dimensions let the asset be disabled while
+    # preserving the expired marker, so re-activation is still rejected.
     disable = client.patch(
         f'/v1/enterprise-assets/{asset["id"]}',
         json={'status': 'disabled'},
     )
-    assert disable.status_code == 400, disable.text
-    assert '状态切换' in disable.json()['detail']
+    assert disable.status_code == 200, disable.text
+    disabled = disable.json()
+    assert disabled['status'] == 'disabled'
+    assert disabled['review_status'] == 'approved'
+    assert disabled['enabled'] is False
+    assert disabled['validity_status'] == 'expired'
+    assert disabled['expires_on'] is None
+    assert disabled['usable'] is False
+    assert disabled['expired'] is True
 
-    # Editing other fields or keeping expired status does not erase the marker.
+    reactivate = client.patch(
+        f'/v1/enterprise-assets/{asset["id"]}',
+        json={'status': 'active'},
+    )
+    assert reactivate.status_code == 400, reactivate.text
+    assert '合法且未过期' in reactivate.json()['detail']
+
+    # Editing another field keeps disabled + expired, never silently restores.
     edited = client.patch(
         f'/v1/enterprise-assets/{asset["id"]}',
         json={'title': '无到期日期过期证书样例（已核对）'},
     )
     assert edited.status_code == 200, edited.text
-    assert edited.json()['status'] == 'expired'
+    assert edited.json()['status'] == 'disabled'
+    assert edited.json()['validity_status'] == 'expired'
     assert edited.json()['usable'] is False
 
     still = client.get(f'/v1/enterprise-assets/{asset["id"]}').json()
-    assert still['status'] == 'expired'
+    assert still['status'] == 'disabled'
     assert still['expires_on'] is None
+    assert still['validity_status'] == 'expired'
     assert still['usable'] is False
 
-    # A known unexpired date is still required before any status transition.
+    # A known unexpired date clears the stored expired validity flag.
     disabled_with_date = client.patch(
         f'/v1/enterprise-assets/{asset["id"]}',
         json={'status': 'disabled', 'expires_on': '2030-01-01'},
     )
     assert disabled_with_date.status_code == 200, disabled_with_date.text
     assert disabled_with_date.json()['status'] == 'disabled'
+    assert disabled_with_date.json()['validity_status'] == 'valid'
     assert disabled_with_date.json()['usable'] is False
     restored = client.patch(
         f'/v1/enterprise-assets/{asset["id"]}',
@@ -245,6 +308,9 @@ def test_expired_asset_without_expiry_cannot_reactivate_via_status_switch(client
     )
     assert restored.status_code == 200, restored.text
     assert restored.json()['status'] == 'active'
+    assert restored.json()['review_status'] == 'approved'
+    assert restored.json()['enabled'] is True
+    assert restored.json()['validity_status'] == 'valid'
     assert restored.json()['usable'] is True
 
 

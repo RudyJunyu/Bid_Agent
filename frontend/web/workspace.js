@@ -30,6 +30,15 @@ const assetParseStatusLabels = {
 };
 const labels = { queued: "排队中", running: "执行中", retry_wait: "等待重试", succeeded: "已完成", failed: "失败", cancelling: "取消中", cancelled: "已取消" };
 const jobKindLabels = { parse: "文档解析", requirement_refine: "要求精抽", export: "文件导出", section_generation: "章节生成", asset_parse: "资产附件解析" };
+const sectionSkipReasonLabels = {
+  has_body: "已有实质正文",
+  human_finalized: "人工已响应或豁免",
+  response_changed: "人工响应记录已变化",
+  response_unlinked: "人工响应已解除关联",
+  response_added: "新增人工响应关联",
+  has_body_changed: "排队期间被写入正文",
+  section_changed: "排队或生成期间章节被修改",
+};
 const stages = { queued: "等待 Worker 领取", starting: "开始处理", verifying_source: "校验原件", parsing: "解析文档", normalizing: "统一结构", requirement_refine: "规则与模型精抽", export_docx: "生成 DOCX / PDF", section_generating: "逐章生成正文", asset_verifying: "校验附件原件", asset_parsing: "解析附件正文", asset_normalizing: "整理附件结构", asset_extracting: "抽取结构化字段", asset_saving: "保存解析结果", succeeded: "完成", failed: "失败", cancelled: "已取消", cancelling: "等待当前步骤结束", retry_wait: "等待自动重试" };
 const categoryLabels = {
   overview: "概览", qualification: "资格", rejection: "废标",
@@ -43,6 +52,17 @@ const matrixStatusLabels = {
 let noticeTimer;
 const unsavedSections = new Map();
 let matrixDirty = false;
+
+function sectionSkipReasonSummary(result) {
+  const items = (result && result.skipped) || [];
+  if (!items.length) return "";
+  const counts = new Map();
+  for (const item of items) {
+    const label = sectionSkipReasonLabels[item.reason] || item.reason || "已跳过";
+    counts.set(label, (counts.get(label) || 0) + 1);
+  }
+  return Array.from(counts.entries()).map(([label, count]) => `${label} ${count} 章`).join("，");
+}
 
 function element(tag, text = "", className = "") {
   const node = document.createElement(tag);
@@ -312,6 +332,8 @@ function renderJobs() {
     if (sectionResult && !sectionResult.loading && !sectionResult.error && sectionResult.summary) {
       const summary = sectionResult.summary;
       let summaryText = `成功 ${summary.generated} 章，跳过 ${summary.skipped} 章，失败 ${summary.failed} 章`;
+      const skipDetail = sectionSkipReasonSummary(sectionResult);
+      if (skipDetail) summaryText += `；跳过原因：${skipDetail}`;
       if (sectionResult.failed && sectionResult.failed.length) {
         summaryText += `（${sectionResult.failed.slice(0, 3).map((item) => `${item.title || item.section_id}：${item.error || "生成失败"}`).join("；")}）`;
       }
@@ -1295,6 +1317,8 @@ function renderSectionBatchStatus() {
   const result = state.sectionJobResults[job.id];
   if (result && !result.loading && !result.error && result.summary) {
     text += ` · 成功 ${result.summary.generated} 章，跳过 ${result.summary.skipped} 章，失败 ${result.summary.failed} 章`;
+    const skipDetail = sectionSkipReasonSummary(result);
+    if (skipDetail) text += `（跳过原因：${skipDetail}）`;
     if (result.failed && result.failed.length) {
       text += `（${result.failed.slice(0, 3).map((item) => `${item.title || item.section_id}：${item.error || "生成失败"}`).join("；")}）`;
     }

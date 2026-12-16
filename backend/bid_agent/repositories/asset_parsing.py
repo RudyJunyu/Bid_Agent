@@ -153,7 +153,7 @@ def write_parse_in_conn(
 
 def update_field(field_id: str, user, *, value: str | None = None, status: str | None = None) -> dict:
     from bid_agent.repositories.assets import (
-        _effective_status,
+        _resolve_asset_state,
         ensure_writer,
         normalize_date_field,
     )
@@ -205,7 +205,6 @@ def update_field(field_id: str, user, *, value: str | None = None, status: str |
             if field_key == 'expires_on':
                 next_expires = next_value or None
                 updates['expires_on'] = next_expires
-                updates['status'] = _effective_status(asset_row['status'], next_expires)
             if field_key in {'contract_amount', 'counterparty', 'performance_period'}:
                 metadata = json.loads(asset_row['metadata_json'] or '{}')
                 confirmed = dict(metadata.get('confirmed_fields') or {})
@@ -213,10 +212,16 @@ def update_field(field_id: str, user, *, value: str | None = None, status: str |
                 metadata['confirmed_fields'] = confirmed
                 updates['metadata_json'] = json.dumps(metadata, ensure_ascii=False)
             if updates:
-                if 'expires_on' not in updates:
-                    updates.setdefault('expires_on', asset_row['expires_on'])
-                if 'status' not in updates:
-                    updates['status'] = _effective_status(asset_row['status'], updates.get('expires_on'))
+                next_expires = updates.get('expires_on', asset_row['expires_on'])
+                review, enabled, validity, status = _resolve_asset_state(
+                    asset_row, requested_status=None, next_expires=next_expires,
+                )
+                updates.update({
+                    'review_status': review,
+                    'enabled': 1 if enabled else 0,
+                    'validity_status': validity,
+                    'status': status,
+                })
                 assignments = ', '.join(f'{column}=?' for column in updates)
                 params = list(updates.values()) + [user.id, stamp, asset_row['id']]
                 conn.execute(

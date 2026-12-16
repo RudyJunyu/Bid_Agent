@@ -414,8 +414,29 @@ def init_platform_schema(db_path: Path = DB_PATH) -> None:
         CREATE INDEX IF NOT EXISTS ix_enterprise_asset_fields_asset
             ON enterprise_asset_fields(asset_id, status);
         ''')
+        # B09+/B12+ draft: split asset review/enabled/validity state dimensions.
+        _ensure_asset_state_columns(conn)
+        conn.execute('INSERT OR IGNORE INTO platform_migrations(version,applied_at) VALUES(12,?)', (now(),))
     # SQLite cannot drop NOT NULL in place; rebuild jobs outside the transaction with FKs off.
     _upgrade_jobs_for_asset_parse(db_path)
+
+
+def _ensure_asset_state_columns(conn) -> None:
+    """SQLite platform v12: preserve expired evidence across disable/enable states."""
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(enterprise_assets)').fetchall()}
+    if {'review_status', 'enabled', 'validity_status'} <= columns:
+        return
+    _ensure_column(conn, 'enterprise_assets', 'review_status', "TEXT NOT NULL DEFAULT 'draft'")
+    _ensure_column(conn, 'enterprise_assets', 'enabled', 'INTEGER NOT NULL DEFAULT 0')
+    _ensure_column(conn, 'enterprise_assets', 'validity_status', "TEXT NOT NULL DEFAULT 'valid'")
+    conn.execute(
+        '''UPDATE enterprise_assets SET
+             review_status=CASE WHEN status='draft' THEN 'draft'
+                                WHEN status='pending_review' THEN 'pending_review'
+                                ELSE 'approved' END,
+             enabled=CASE WHEN status IN ('active','expired') THEN 1 ELSE 0 END,
+             validity_status=CASE WHEN status='expired' THEN 'expired' ELSE 'valid' END'''
+    )
 
 
 def _upgrade_jobs_for_asset_parse(db_path: Path) -> None:

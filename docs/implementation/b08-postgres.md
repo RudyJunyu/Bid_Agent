@@ -7,7 +7,7 @@
 - `DATABASE_URL` 为空时使用 SQLite（`BID_DB_PATH`）；配置 PostgreSQL 后，新工作台、旧分析、知识库、检索、认证、API／Worker 全部使用 PostgreSQL。连接或 schema 错误直接失败，不回退 SQLite。
 - `infrastructure/db_connection.py` 统一 SQLAlchemy／psycopg 事务、连接池和参数绑定；Worker 每次解析尝试都在独立子进程里创建连接池，不复用父进程连接。普通语句超时 60 秒，锁等待 30 秒，连接 5 秒，每进程最多 10 个池连接。
 - 首版保留整数布尔值、TEXT JSON 和 ISO 时间字符串，避免同时改变 API 类型；REAL 映射 DOUBLE PRECISION，事件序号为 BIGINT identity。类型优化须另建 revision。
-- `deploy/postgres/versions/b08_0001.py` 覆盖旧业务表和 SQLite platform v9；`b08_0002.py` 追加 `bid_section_versions` 章节历史版本表并对有正文章节回填 `migration_backfill` 快照（SQLite v10）；`b08_0003.py` 使 `jobs.document_version_id` 可空并在末尾新增 `asset_version_id`（FK 指向 `enterprise_asset_versions`），新增 `enterprise_asset_parses` 与 `enterprise_asset_fields` 表及索引，对应 SQLite platform v11。当前 `SCHEMA_REVISION=b08_0003`。`schema_v1.sql` 是固定基线，不能手工执行或对旧草稿库直接 stamp。基线拒绝非空 schema；API 仅核验 Alembic revision，不自行建表。
+- `deploy/postgres/versions/b08_0001.py` 覆盖旧业务表和 SQLite platform v9；`b08_0002.py` 追加 `bid_section_versions` 章节历史版本表并对有正文章节回填 `migration_backfill` 快照（SQLite v10）；`b08_0003.py` 使 `jobs.document_version_id` 可空并在末尾新增 `asset_version_id`（FK 指向 `enterprise_asset_versions`），新增 `enterprise_asset_parses` 与 `enterprise_asset_fields` 表及索引，对应 SQLite platform v11；`b08_0004.py` 为 `enterprise_assets` 追加 `review_status`／`enabled`／`validity_status` 并回填，对应 SQLite platform v12。当前 `SCHEMA_REVISION=b08_0004`。`schema_v1.sql` 是固定基线，不能手工执行或对旧草稿库直接 stamp。基线拒绝非空 schema；API 仅核验 Alembic revision，不自行建表。
 - PostgreSQL 写事务使用事务级 advisory lock 保持现有串行写语义，跨 API／Worker 生效。本版不宣称高并发扩容已经完成。
 - PostgreSQL 旧分片检索使用 `pg_trgm` 子串候选与既有关键词评分；SQLite 继续 FTS5。迁库重建派生检索表，不复制 FTS 内部表。工作台检索仍是关键词实现；Chroma 向量索引需另行重建。
 - 原件和导出仍存于本地 `bid-data` 对象目录；本次为单主机 Compose，不因换库就获得跨主机对象共享。
@@ -50,7 +50,7 @@ API 在 migrate 成功后启动，Worker 等待 API healthy。ready 返回 `data
 
 本版采用**停写后全量导入**，不提供双写或在线增量。先在独立项目和卷上演练，正式执行需维护窗口。
 
-1. 保存旧提交、镜像 digest 和受保护的环境配置，源库升级至 SQLite platform v11。停止 web 入口，等待 running／cancelling 任务结束，再停止 worker、api。迁移器拒绝仍在执行或取消中的任务；queued／retry_wait 和 outbox 可保留。
+1. 保存旧提交、镜像 digest 和受保护的环境配置，源库升级至 SQLite platform v12。停止 web 入口，等待 running／cancelling 任务结束，再停止 worker、api。迁移器拒绝仍在执行或取消中的任务；queued／retry_wait 和 outbox 可保留。
 2. 保持旧 SQLite 配置，执行 `python scripts/backup_data.py`。业务服务已停时脚本不会重新启动它们。用 `python scripts/drill_recovery.py --backup-dir <cold-backup> --expect-db` 校验；备份必须包含整个 storage，不能只复制 `.db`。
 3. 更新 `.env` 为 PostgreSQL 配置，构建新镜像，仅启动 PostgreSQL 和 migration，暂不启动业务服务：
 

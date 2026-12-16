@@ -170,6 +170,36 @@ def list_for_bid(bid_version_id: str, user: Principal) -> list[dict]:
         return result
 
 
+def list_response_snapshots(
+    bid_version_id: str,
+    user: Principal,
+    *,
+    section_id: str | None = None,
+) -> list[dict]:
+    """Lightweight linked-response snapshots, optionally scoped to one section."""
+    with transaction() as conn:
+        bid = conn.execute(
+            'SELECT project_id FROM bid_versions WHERE id=?',
+            (bid_version_id,),
+        ).fetchone()
+        if not bid:
+            raise NotFoundError('标书版本不存在')
+        check_access(conn, bid['project_id'], user)
+        clauses = ['bid_version_id=?', 'section_id IS NOT NULL']
+        params: list[object] = [bid_version_id]
+        if section_id is not None:
+            clauses.append('section_id=?')
+            params.append(section_id)
+        rows = conn.execute(
+            f'''SELECT id,section_id,response_status,updated_at
+                FROM requirement_responses
+                WHERE {' AND '.join(clauses)}
+                ORDER BY section_id,id''',
+            params,
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
 def get_response(response_id: str, user: Principal) -> dict:
     with transaction() as conn:
         row = conn.execute(

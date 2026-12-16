@@ -32,6 +32,10 @@ class SectionVersionConflict(ConflictError):
 class SectionHumanFinalizedConflict(ConflictError):
     """The section is linked to a requirement already marked responded or waived."""
 
+    def __init__(self, message: str, *, reason: str = 'human_finalized'):
+        super().__init__(message)
+        self.reason = reason
+
 
 def create_bid_version(
     project_id: str,
@@ -235,15 +239,19 @@ def update_section(
         section = _load_section(conn, section_id, user, write=True)
         if expected_version is not None and _section_version_number(conn, section_id) != int(expected_version):
             raise SectionVersionConflict('章节在生成期间已被修改，已放弃自动写入')
-        if protect_human_finalized and _section_is_human_finalized(
-            conn,
-            section['bid_version_id'],
-            section_id,
-            allowed_ids=allowed_human_finalized_ids,
-            allowed_snapshots=allowed_human_finalized_snapshots,
-            planned_response_snapshots=planned_response_snapshots,
-        ):
-            raise SectionHumanFinalizedConflict('章节已被人工标记为已响应或豁免，已放弃自动写入')
+        if protect_human_finalized:
+            conflict_reason = _section_human_finalized_conflict_reason(
+                conn,
+                section_id,
+                allowed_ids=allowed_human_finalized_ids,
+                allowed_snapshots=allowed_human_finalized_snapshots,
+                planned_response_snapshots=planned_response_snapshots,
+            )
+            if conflict_reason:
+                raise SectionHumanFinalizedConflict(
+                    '章节关联的人工响应或豁免状态已变化，已放弃自动写入',
+                    reason=conflict_reason,
+                )
         new_title = title if title is not None else section['title']
         if not str(new_title or '').strip():
             raise ValueError('章节标题不能为空')
@@ -394,53 +402,76 @@ def _section_version_number(conn, section_id: str) -> int:
     return int(row[0] or 0)
 
 
-def _section_is_human_finalized(
+def _response_snapshot_map(items) -> dict[str, tuple[str, str]]:
+    mapping: dict[str, tuple[str, str]] = {}
+    for item in items or ():
+        if isinstance(item, dict) and item.get('id'):
+            mapping[str(item['id'])] = (
+                str(item.get('response_status') or ''),
+                str(item.get('updated_at') or ''),
+            )
+    return mapping
+
+
+def response_snapshot_conflict_reason(planned, current) -> str | None:
+    """Explain why a planned complete response snapshot no longer matches."""
+    planned_map = _response_snapshot_map(planned)
+    current_map = _response_snapshot_map(current)
+    if any(
+        row_id in current_map and current_map[row_id] != revision
+        for row_id, revision in planned_map.items()
+    ):
+        return 'response_changed'
+    if any(row_id not in current_map for row_id in planned_map):
+        return 'response_unlinked'
+    new_rows = [revision for row_id, revision in current_map.items() if row_id not in planned_map]
+    if any(status in HUMAN_FINALIZED_RESPONSE_STATUSES for status, _ in new_rows):
+        return 'human_finalized'
+    if new_rows:
+        return 'response_added'
+    return None
+
+
+def _section_human_finalized_conflict_reason(
     conn,
-    bid_version_id: str,
     section_id: str,
     *,
     allowed_ids: tuple[str, ...] = (),
     allowed_snapshots: tuple[dict, ...] = (),
     planned_response_snapshots: tuple[dict, ...] | None = None,
-) -> bool:
+) -> str | None:
     if planned_response_snapshots is not None:
         rows = conn.execute(
             '''SELECT id,response_status,updated_at FROM requirement_responses
-               WHERE bid_version_id=? AND section_id=?''',
-            (bid_version_id, section_id),
+               WHERE section_id=?''',
+            (section_id,),
         ).fetchall()
-        current = sorted(
-            (
-                {
-                    'id': str(row['id']),
-                    'response_status': str(row['response_status'] or ''),
-                    'updated_at': str(row['updated_at'] or ''),
-                }
-                for row in rows
-            ),
-            key=lambda item: item['id'],
-        )
-        planned = sorted(
-            (
-                {
-                    'id': str(item.get('id')),
-                    'response_status': str(item.get('response_status') or ''),
-                    'updated_at': str(item.get('updated_at') or ''),
-                }
-                for item in planned_response_snapshots
-                if isinstance(item, dict) and item.get('id')
-            ),
-            key=lambda item: item['id'],
-        )
-        return current != planned
+        current = [
+            {
+                'id': str(row['id']),
+                'response_status': str(row['response_status'] or ''),
+                'updated_at': str(row['updated_at'] or ''),
+            }
+            for row in rows
+        ]
+        planned = [
+            {
+                'id': str(item.get('id')),
+                'response_status': str(item.get('response_status') or ''),
+                'updated_at': str(item.get('updated_at') or ''),
+            }
+            for item in planned_response_snapshots
+            if isinstance(item, dict) and item.get('id')
+        ]
+        return response_snapshot_conflict_reason(planned, current)
     marks = ','.join('?' for _ in HUMAN_FINALIZED_RESPONSE_STATUSES)
     rows = conn.execute(
         f'''SELECT id,response_status,updated_at FROM requirement_responses
-            WHERE bid_version_id=? AND section_id=? AND response_status IN ({marks})''',
-        (bid_version_id, section_id, *HUMAN_FINALIZED_RESPONSE_STATUSES),
+            WHERE section_id=? AND response_status IN ({marks})''',
+        (section_id, *HUMAN_FINALIZED_RESPONSE_STATUSES),
     ).fetchall()
     if not rows:
-        return False
+        return None
     allowed_id_set = {str(item) for item in (allowed_ids or ()) if item}
     snapshot_map = {
         str(item.get('id')): (
@@ -459,11 +490,11 @@ def _section_is_human_finalized(
         if row_id in snapshot_map:
             if snapshot_map[row_id] == revision:
                 continue
-            return True
+            return 'response_changed'
         if row_id in allowed_id_set:
             continue
-        return True
-    return False
+        return 'human_finalized'
+    return None
 
 
 def _content_stats(sections: list[dict]) -> dict:

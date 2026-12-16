@@ -17,6 +17,9 @@ HUMAN_FINAL_STATUSES = {'responded', 'waived'}
 SKIP_REASON_LABELS = {
     'has_body': '已有实质正文',
     'human_finalized': '人工已响应或豁免',
+    'response_changed': '人工响应记录已变化',
+    'response_unlinked': '人工响应已解除关联',
+    'response_added': '新增人工响应关联',
     'has_body_changed': '任务排队期间被写入正文',
     'section_changed': '排队或生成期间章节被修改',
 }
@@ -36,13 +39,21 @@ def _normalize_response_snapshots(items) -> list[dict]:
     return normalized
 
 
-def _section_response_snapshots(bid_version_id: str, user) -> dict[str, list[dict]]:
+def _section_response_snapshots(
+    bid_version_id: str,
+    user,
+    *,
+    section_id: str | None = None,
+) -> dict[str, list[dict]]:
     mapping: dict[str, list[dict]] = {}
-    for row in responses.list_for_bid(bid_version_id, user):
-        section_id = row.get('section_id')
-        if not section_id:
+    rows = responses.list_response_snapshots(
+        bid_version_id, user, section_id=section_id,
+    )
+    for row in rows:
+        linked_section_id = row.get('section_id')
+        if not linked_section_id:
             continue
-        mapping.setdefault(section_id, []).append({
+        mapping.setdefault(linked_section_id, []).append({
             'id': str(row['id']),
             'response_status': str(row.get('response_status') or ''),
             'updated_at': str(row.get('updated_at') or ''),
@@ -323,7 +334,7 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                     if current['bid_version_id'] != options['bid_version_id']:
                         raise ValueError('章节不属于当前标书版本')
                     section_responses_now = _section_response_snapshots(
-                        options['bid_version_id'], user,
+                        options['bid_version_id'], user, section_id=section_id,
                     ).get(section_id, [])
                     finalized_now = [
                         item for item in section_responses_now
@@ -339,12 +350,15 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                         if isinstance(planned_response_snapshots, list) else None
                     )
                     planned_for_write = None
+                    skip_reason = None
                     if target.get('overwrite') and plan_full_snapshots is not None:
                         # New jobs pin every response row linked to the section
                         # (including non-terminal rows). Any change after planning
                         # — status transition, edit, unlink, delete, or new link —
                         # invalidates the planned overwrite.
-                        blocked = section_responses_now != plan_full_snapshots
+                        skip_reason = bids.response_snapshot_conflict_reason(
+                            plan_full_snapshots, section_responses_now,
+                        )
                         allowed_all_snapshots = (
                             tuple(plan_snapshots) if isinstance(plan_snapshots, list) else ()
                         )
@@ -360,11 +374,21 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                             for item in plan_snapshots
                             if isinstance(item, dict) and item.get('id')
                         }
-                        blocked = bool(finalized_now) and not all(
+                        if bool(finalized_now) and not all(
                             snapshot_map.get(item['id'])
                             == (item['response_status'], item['updated_at'])
                             for item in finalized_now
-                        )
+                        ):
+                            skip_reason = (
+                                'response_changed'
+                                if any(
+                                    item['id'] in snapshot_map
+                                    and snapshot_map[item['id']]
+                                    != (item['response_status'], item['updated_at'])
+                                    for item in finalized_now
+                                )
+                                else 'human_finalized'
+                            )
                         allowed_all_snapshots = tuple(plan_snapshots)
                         legacy_allowed_ids: tuple[str, ...] = ()
                     else:
@@ -373,17 +397,18 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                             {str(item) for item in (target.get('allowed_human_finalized_ids') or [])}
                             if overwrite_allowed else set()
                         )
-                        blocked = bool(finalized_now) and (
+                        if bool(finalized_now) and (
                             not overwrite_allowed
                             or any(item['id'] not in allowed_ids for item in finalized_now)
-                        )
+                        ):
+                            skip_reason = 'human_finalized'
                         allowed_all_snapshots = ()
                         legacy_allowed_ids = tuple(sorted(allowed_ids))
-                    if blocked:
+                    if skip_reason:
                         skipped.append({
                             'section_id': section_id,
                             'title': title,
-                            'reason': 'human_finalized',
+                            'reason': skip_reason,
                         })
                         continue
                     if not target.get('overwrite') and _substantive_body(
@@ -412,11 +437,11 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                                 int(planned_version) if planned_version is not None else None
                             ),
                         )
-                    except bids.SectionHumanFinalizedConflict:
+                    except bids.SectionHumanFinalizedConflict as exc:
                         skipped.append({
                             'section_id': section_id,
                             'title': title,
-                            'reason': 'human_finalized',
+                            'reason': getattr(exc, 'reason', None) or 'human_finalized',
                         })
                         continue
                     except bids.SectionVersionConflict:

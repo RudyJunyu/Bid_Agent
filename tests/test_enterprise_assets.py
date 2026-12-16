@@ -354,6 +354,20 @@ def test_natural_expiry_updates_validity_dimension_for_all_statuses(client, monk
         )
         assert response.status_code == 201, response.text
         created[status_value] = response.json()
+    future_kept = client.post(
+        '/v1/enterprise-assets',
+        json={
+            'category': 'qualification',
+            'title': '远期有效-保持',
+            'expires_on': (date.today() + timedelta(days=3650)).isoformat(),
+            'status': 'active',
+        },
+    )
+    assert future_kept.status_code == 201, future_kept.text
+    created['future'] = future_kept.json()
+    assert created['future']['status'] == 'active'
+    assert created['future']['validity_status'] == 'valid'
+
     disabled = client.patch(
         f'/v1/enterprise-assets/{created["active"]["id"]}',
         json={'status': 'disabled'},
@@ -390,6 +404,94 @@ def test_natural_expiry_updates_validity_dimension_for_all_statuses(client, monk
     assert pending['enabled'] is False
     assert pending['validity_status'] == 'expired'
     assert pending['expired'] is True
+    future = by_id[created['future']['id']]
+    assert future['status'] == 'active'
+    assert future['review_status'] == 'approved'
+    assert future['enabled'] is True
+    assert future['validity_status'] == 'valid'
+    assert future['usable'] is True
+
+
+def test_marking_expired_preserves_review_and_enabled_state(client):
+    created = client.post(
+        '/v1/enterprise-assets',
+        json={
+            'category': 'qualification',
+            'title': '草稿标记过期样例',
+            'expires_on': '2030-01-01',
+            'status': 'draft',
+        },
+    )
+    assert created.status_code == 201, created.text
+    asset_id = created.json()['id']
+    assert created.json()['review_status'] == 'draft'
+    assert created.json()['enabled'] is False
+
+    marked = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'status': 'expired'},
+    )
+    assert marked.status_code == 200, marked.text
+    marked_body = marked.json()
+    assert marked_body['status'] == 'draft'
+    assert marked_body['review_status'] == 'draft'
+    assert marked_body['enabled'] is False
+    assert marked_body['validity_status'] == 'expired'
+    assert marked_body['usable'] is False
+
+    # Updating only the expiry recalculates validity but must not implicitly
+    # approve or enable the draft asset.
+    revalidated = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'expires_on': '2030-06-30'},
+    )
+    assert revalidated.status_code == 200, revalidated.text
+    revalidated_body = revalidated.json()
+    assert revalidated_body['status'] == 'draft'
+    assert revalidated_body['review_status'] == 'draft'
+    assert revalidated_body['enabled'] is False
+    assert revalidated_body['validity_status'] == 'valid'
+    assert revalidated_body['usable'] is False
+
+    approved = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'status': 'active'},
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()['review_status'] == 'approved'
+    assert approved.json()['enabled'] is True
+    assert approved.json()['validity_status'] == 'valid'
+    assert approved.json()['usable'] is True
+
+
+def test_created_and_updated_expired_assets_share_semantics(client):
+    created = client.post(
+        '/v1/enterprise-assets',
+        json={
+            'category': 'qualification',
+            'title': '直接创建过期样例',
+            'expires_on': '2030-01-01',
+            'status': 'expired',
+        },
+    )
+    assert created.status_code == 201, created.text
+    asset = created.json()
+    assert asset['status'] == 'expired'
+    assert asset['review_status'] == 'approved'
+    assert asset['enabled'] is True
+    assert asset['validity_status'] == 'expired'
+    assert asset['usable'] is False
+
+    updated = client.patch(
+        f'/v1/enterprise-assets/{asset["id"]}',
+        json={'status': 'expired', 'expires_on': '2030-01-01'},
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()['status'] == 'expired'
+    assert updated.json()['review_status'] == 'approved'
+    assert updated.json()['enabled'] is True
+    assert updated.json()['validity_status'] == 'expired'
+    assert updated.json()['usable'] is False
 
 
 def test_expired_asset_without_expiry_cannot_reactivate_via_status_switch(client):

@@ -18,7 +18,6 @@ CATEGORIES = {
 STATUSES = {'draft', 'pending_review', 'active', 'expired', 'disabled'}
 REVIEW_STATUSES = {'draft', 'pending_review', 'approved'}
 VALIDITY_STATUSES = {'valid', 'expired'}
-USABLE_STATUSES = {'active'}
 _DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 
 
@@ -461,9 +460,11 @@ def _public_asset(row) -> dict:
 
 
 def _is_usable(asset: dict) -> bool:
-    if asset.get('status') not in USABLE_STATUSES:
+    if asset.get('review_status') != 'approved':
         return False
-    if asset.get('validity_status') == 'expired':
+    if not asset.get('enabled'):
+        return False
+    if asset.get('validity_status') != 'valid':
         return False
     if _has_invalid_expiry(asset.get('expires_on')):
         return False
@@ -503,8 +504,8 @@ def _initial_asset_state(status: str, expires_on: str | None) -> tuple[str, bool
     if status == 'disabled':
         return 'approved', False, validity
     if status == 'expired':
-        if _has_known_unexpired(expires_on):
-            return 'approved', True, 'valid'
+        # Explicit creation as expired keeps the manual expired mark regardless
+        # of the supplied expiry date, matching the update path.
         return 'approved', True, 'expired'
     return 'approved', True, validity
 
@@ -552,13 +553,14 @@ def _resolve_asset_state(
     elif requested_status == 'active':
         review, enabled = 'approved', True
     elif requested_status == 'disabled':
-        review, enabled = 'approved', False
+        review, enabled = current_review, False
     elif requested_status == 'expired':
-        review, enabled = 'approved', True
+        # Marking expired only changes validity; review/enabled stay untouched.
+        review, enabled = current_review, current_enabled
     elif requested_status == 'draft':
-        review, enabled = 'draft', False
+        review, enabled = 'draft', current_enabled
     elif requested_status == 'pending_review':
-        review, enabled = 'pending_review', False
+        review, enabled = 'pending_review', current_enabled
     else:
         raise ValueError(f'不支持的资产状态：{requested_status}')
     status = _project_status(review, enabled, validity, next_expires)
@@ -616,24 +618,19 @@ def _refresh_expired(conn, row) -> None:
 
 
 def _refresh_all_expired(conn, organization_key: str) -> None:
-    rows = conn.execute(
-        '''SELECT id,status,review_status,enabled,expires_on,validity_status
-           FROM enterprise_assets
-           WHERE organization_key=? AND expires_on IS NOT NULL
-             AND TRIM(expires_on) != '' ''',
-        (organization_key,),
-    ).fetchall()
-    for row in rows:
-        if not _expiry_marks_expired(row['expires_on']):
-            continue
-        next_status = _project_status(
-            row['review_status'], bool(row['enabled']), 'expired', row['expires_on'],
-        )
-        if row['validity_status'] == 'expired' and row['status'] == next_status:
-            continue
-        conn.execute(
-            '''UPDATE enterprise_assets
-               SET status=?, validity_status='expired', updated_at=?
-               WHERE id=?''',
-            (next_status, now(), row['id']),
-        )
+    today = _business_today().isoformat()
+    conn.execute(
+        '''UPDATE enterprise_assets
+           SET validity_status='expired',
+               status=CASE
+                   WHEN review_status='draft' THEN 'draft'
+                   WHEN review_status='pending_review' THEN 'pending_review'
+                   WHEN enabled=0 THEN 'disabled'
+                   ELSE 'expired'
+               END,
+               updated_at=?
+           WHERE organization_key=? AND validity_status!='expired'
+             AND expires_on IS NOT NULL AND TRIM(expires_on)!=''
+             AND expires_on < ?''',
+        (now(), organization_key, today),
+    )

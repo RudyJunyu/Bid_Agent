@@ -634,3 +634,23 @@ def _refresh_all_expired(conn, organization_key: str) -> None:
              AND expires_on < ?''',
         (now(), organization_key, today),
     )
+    # Repair already-upgraded rows whose validity dimension was backfilled
+    # without synchronizing the legacy status projection.
+    conn.execute(
+        '''UPDATE enterprise_assets
+           SET status=CASE
+               WHEN review_status='draft' THEN 'draft'
+               WHEN review_status='pending_review' THEN 'pending_review'
+               WHEN enabled=0 THEN 'disabled'
+               WHEN validity_status='expired' THEN 'expired'
+               ELSE 'active'
+           END
+           WHERE organization_key=? AND status != CASE
+               WHEN review_status='draft' THEN 'draft'
+               WHEN review_status='pending_review' THEN 'pending_review'
+               WHEN enabled=0 THEN 'disabled'
+               WHEN validity_status='expired' THEN 'expired'
+               ELSE 'active'
+           END''',
+        (organization_key,),
+    )

@@ -221,6 +221,7 @@ def test_sqlite_v11_asset_state_migration_backfills_dimensions(tmp_path, monkeyp
             ('ea_old_disabled', 'disabled', '2020-01-01'),
             ('ea_old_draft', 'draft', '2020-01-01'),
             ('ea_old_pending', 'pending_review', '2020-01-01'),
+            ('ea_old_active_expired', 'active', '2020-01-01'),
             ('ea_old_bad', 'active', '未知'),
         ]
         for row_id, status, expires_on in legacy_rows:
@@ -237,6 +238,12 @@ def test_sqlite_v11_asset_state_migration_backfills_dimensions(tmp_path, monkeyp
                 ),
             )
     init_platform_schema(path)
+    # Simulate a database upgraded by the previous buggy v12 backfill: the
+    # validity dimension is expired while the compat status is still active.
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE enterprise_assets SET status='active' WHERE id='ea_old_active_expired'"
+        )
     init_platform_schema(path)
     with sqlite3.connect(path) as conn:
         columns = [row[1] for row in conn.execute('PRAGMA table_info(enterprise_assets)').fetchall()]
@@ -257,7 +264,8 @@ def test_sqlite_v11_asset_state_migration_backfills_dimensions(tmp_path, monkeyp
             'ea_old_disabled': ('disabled', 'approved', 0, 'expired'),
             'ea_old_draft': ('draft', 'draft', 0, 'expired'),
             'ea_old_pending': ('pending_review', 'pending_review', 0, 'expired'),
-            'ea_old_bad': ('active', 'approved', 1, 'expired'),
+            'ea_old_active_expired': ('expired', 'approved', 1, 'expired'),
+            'ea_old_bad': ('expired', 'approved', 1, 'expired'),
         }
         assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 12
 
@@ -637,6 +645,44 @@ def test_expired_asset_cannot_clear_expiry_via_disabled_status(client):
     assert restored.status_code == 200, restored.text
     assert restored.json()['status'] == 'active'
     assert restored.json()['usable'] is True
+
+
+def test_list_repairs_legacy_expired_status_projection(client):
+    from bid_agent.repositories.platform import transaction
+
+    title = '旧库过期状态投影修复样例'
+    created = client.post(
+        '/v1/enterprise-assets',
+        json={
+            'category': 'qualification',
+            'title': title,
+            'status': 'expired',
+            'expires_on': '2030-01-01',
+        },
+    )
+    assert created.status_code == 201, created.text
+    asset_id = created.json()['id']
+    with transaction(immediate=True) as conn:
+        conn.execute(
+            "UPDATE enterprise_assets SET status='active' WHERE id=?",
+            (asset_id,),
+        )
+
+    active_list = client.get(
+        '/v1/enterprise-assets', params={'status': 'active', 'query': title}
+    )
+    assert active_list.status_code == 200, active_list.text
+    assert asset_id not in {item['id'] for item in active_list.json()['assets']}
+
+    expired_list = client.get(
+        '/v1/enterprise-assets', params={'status': 'expired', 'query': title}
+    )
+    assert expired_list.status_code == 200, expired_list.text
+    items = {item['id']: item for item in expired_list.json()['assets']}
+    assert asset_id in items
+    assert items[asset_id]['status'] == 'expired'
+    assert items[asset_id]['validity_status'] == 'expired'
+    assert items[asset_id]['usable'] is False
 
 
 def test_usable_only_list_excludes_draft_and_disabled(client):

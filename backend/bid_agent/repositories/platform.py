@@ -426,6 +426,7 @@ def _ensure_asset_state_columns(conn) -> None:
     """SQLite platform v12: preserve expired evidence across disable/enable states."""
     columns = {row[1] for row in conn.execute('PRAGMA table_info(enterprise_assets)').fetchall()}
     if {'review_status', 'enabled', 'validity_status'} <= columns:
+        _sync_asset_status_projection(conn)
         return
     _ensure_column(conn, 'enterprise_assets', 'review_status', "TEXT NOT NULL DEFAULT 'draft'")
     _ensure_column(conn, 'enterprise_assets', 'enabled', 'INTEGER NOT NULL DEFAULT 0')
@@ -447,12 +448,43 @@ def _ensure_asset_state_columns(conn) -> None:
             if status == 'expired' or _asset_expiry_is_expired(row['expires_on'], today)
             else 'valid'
         )
+        if review == 'draft':
+            projected = 'draft'
+        elif review == 'pending_review':
+            projected = 'pending_review'
+        elif not enabled:
+            projected = 'disabled'
+        elif validity == 'expired':
+            projected = 'expired'
+        else:
+            projected = 'active'
         conn.execute(
             '''UPDATE enterprise_assets
-               SET review_status=?, enabled=?, validity_status=?
+               SET review_status=?, enabled=?, validity_status=?, status=?
                WHERE id=?''',
-            (review, enabled, validity, row['id']),
+            (review, enabled, validity, projected, row['id']),
         )
+
+
+def _sync_asset_status_projection(conn) -> None:
+    """Idempotently repair legacy v12 rows whose compat status skipped projection."""
+    conn.execute(
+        '''UPDATE enterprise_assets
+           SET status=CASE
+               WHEN review_status='draft' THEN 'draft'
+               WHEN review_status='pending_review' THEN 'pending_review'
+               WHEN enabled=0 THEN 'disabled'
+               WHEN validity_status='expired' THEN 'expired'
+               ELSE 'active'
+           END
+           WHERE status != CASE
+               WHEN review_status='draft' THEN 'draft'
+               WHEN review_status='pending_review' THEN 'pending_review'
+               WHEN enabled=0 THEN 'disabled'
+               WHEN validity_status='expired' THEN 'expired'
+               ELSE 'active'
+           END'''
+    )
 
 
 def _asset_expiry_is_expired(expires_on: str | None, today: date) -> bool:

@@ -51,11 +51,21 @@ def upgrade():
             if status == 'expired' or _expiry_is_expired(row[2], today)
             else 'valid'
         )
+        if review == 'draft':
+            projected = 'draft'
+        elif review == 'pending_review':
+            projected = 'pending_review'
+        elif not enabled:
+            projected = 'disabled'
+        elif validity == 'expired':
+            projected = 'expired'
+        else:
+            projected = 'active'
         conn.exec_driver_sql(
             '''UPDATE enterprise_assets
-               SET review_status=%s, enabled=%s, validity_status=%s
+               SET review_status=%s, enabled=%s, validity_status=%s, status=%s
                WHERE id=%s''',
-            (review, enabled, validity, row[0]),
+            (review, enabled, validity, projected, row[0]),
         )
 
 

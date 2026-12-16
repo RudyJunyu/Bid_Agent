@@ -483,14 +483,13 @@ def _project_status(
     expires_on: str | None,
 ) -> str:
     """Project separate review/enabled/validity dimensions to the legacy status."""
-    expiry_expired = _expiry_marks_expired(expires_on)
     if review_status == 'draft':
-        return 'expired' if expiry_expired else 'draft'
+        return 'draft'
     if review_status == 'pending_review':
-        return 'expired' if expiry_expired else 'pending_review'
+        return 'pending_review'
     if not enabled:
         return 'disabled'
-    if validity_status == 'expired' or expiry_expired:
+    if validity_status == 'expired' or _expiry_marks_expired(expires_on):
         return 'expired'
     return 'active'
 
@@ -523,11 +522,30 @@ def _resolve_asset_state(
     current_validity = row['validity_status']
     if current_validity not in VALIDITY_STATUSES:
         current_validity = 'valid'
-    if _expiry_marks_expired(next_expires):
+    expiry_changed = (
+        str(next_expires or '').strip() != str(row['expires_on'] or '').strip()
+    )
+    if requested_status == 'expired':
         validity = 'expired'
-    elif _parse_expiry_date(next_expires) is not None:
-        validity = 'valid'
+    elif requested_status == 'active':
+        # Explicit activation is the recovery action: a known future date clears
+        # a manual expired mark, while other inputs never silently reactivate.
+        if _expiry_marks_expired(next_expires):
+            validity = 'expired'
+        elif _parse_expiry_date(next_expires) is not None:
+            validity = 'valid'
+        else:
+            validity = current_validity
+    elif expiry_changed or _expiry_marks_expired(next_expires):
+        if _expiry_marks_expired(next_expires):
+            validity = 'expired'
+        elif _parse_expiry_date(next_expires) is not None:
+            validity = 'valid'
+        else:
+            validity = current_validity
     else:
+        # Ordinary edits or review/enabled transitions must preserve a manual
+        # expired mark even when expires_on is still a future date.
         validity = current_validity
     if requested_status is None:
         review, enabled = current_review, current_enabled
@@ -536,7 +554,7 @@ def _resolve_asset_state(
     elif requested_status == 'disabled':
         review, enabled = 'approved', False
     elif requested_status == 'expired':
-        review, enabled, validity = 'approved', True, 'expired'
+        review, enabled = 'approved', True
     elif requested_status == 'draft':
         review, enabled = 'draft', False
     elif requested_status == 'pending_review':
@@ -582,25 +600,40 @@ def _is_past(expires_on: str | None) -> bool:
 
 
 def _refresh_expired(conn, row) -> None:
-    if row['status'] in {'disabled', 'draft', 'pending_review'}:
+    if not _expiry_marks_expired(row['expires_on']):
         return
-    if _is_past(row['expires_on']) and (
-        row['status'] != 'expired' or row['validity_status'] != 'expired'
-    ):
-        conn.execute(
-            '''UPDATE enterprise_assets
-               SET status='expired', validity_status='expired', updated_at=?
-               WHERE id=?''',
-            (now(), row['id']),
-        )
+    next_status = _project_status(
+        row['review_status'], bool(row['enabled']), 'expired', row['expires_on'],
+    )
+    if row['validity_status'] == 'expired' and row['status'] == next_status:
+        return
+    conn.execute(
+        '''UPDATE enterprise_assets
+           SET status=?, validity_status='expired', updated_at=?
+           WHERE id=?''',
+        (next_status, now(), row['id']),
+    )
 
 
 def _refresh_all_expired(conn, organization_key: str) -> None:
-    today = _business_today().isoformat()
-    conn.execute(
-        '''UPDATE enterprise_assets
-           SET status='expired', validity_status='expired', updated_at=?
-           WHERE organization_key=? AND status='active'
-             AND expires_on IS NOT NULL AND expires_on < ?''',
-        (now(), organization_key, today),
-    )
+    rows = conn.execute(
+        '''SELECT id,status,review_status,enabled,expires_on,validity_status
+           FROM enterprise_assets
+           WHERE organization_key=? AND expires_on IS NOT NULL
+             AND TRIM(expires_on) != '' ''',
+        (organization_key,),
+    ).fetchall()
+    for row in rows:
+        if not _expiry_marks_expired(row['expires_on']):
+            continue
+        next_status = _project_status(
+            row['review_status'], bool(row['enabled']), 'expired', row['expires_on'],
+        )
+        if row['validity_status'] == 'expired' and row['status'] == next_status:
+            continue
+        conn.execute(
+            '''UPDATE enterprise_assets
+               SET status=?, validity_status='expired', updated_at=?
+               WHERE id=?''',
+            (next_status, now(), row['id']),
+        )

@@ -1002,17 +1002,32 @@ def test_batch_generation_queries_response_snapshots_per_section(client, monkeyp
     assert created.status_code == 202, created.text
     job = created.json()['job']
     calls: list[str | None] = []
+    section_calls: list[str] = []
     original = responses.list_response_snapshots
+    original_section = responses.list_for_section
 
     def tracked(bid_version_id, user, *, section_id=None):
         calls.append(section_id)
         return original(bid_version_id, user, section_id=section_id)
 
+    def tracked_section(bid_version_id, user, *, section_id, section_key=None, title=''):
+        section_calls.append(section_id)
+        return original_section(
+            bid_version_id, user,
+            section_id=section_id, section_key=section_key, title=title,
+        )
+
+    def fail_full_matrix(*_args, **_kwargs):
+        raise AssertionError('collect_evidence must not query the full response matrix')
+
     monkeypatch.setattr(responses, 'list_response_snapshots', tracked)
+    monkeypatch.setattr(responses, 'list_for_section', tracked_section)
+    monkeypatch.setattr(responses, 'list_for_bid', fail_full_matrix)
     result = _run_job(job['id'])
     assert result['summary'] == {'planned': 2, 'total': 2, 'generated': 2, 'skipped': 0, 'failed': 0}
     assert None not in calls
     assert set(calls) == {commercial['id'], cover['id']}
+    assert set(section_calls) == {commercial['id'], cover['id']}
 
 
 def test_generate_from_evidence_conflicts_when_manual_edit_lands(client, monkeypatch):

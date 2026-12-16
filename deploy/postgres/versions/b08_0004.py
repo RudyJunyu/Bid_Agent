@@ -1,10 +1,26 @@
 """Split enterprise asset review/enabled/validity state dimensions; SQLite platform v12."""
+import re
+from datetime import date, datetime, timedelta, timezone
+
 from alembic import op
 
 revision = 'b08_0004'
 down_revision = 'b08_0003'
 branch_labels = None
 depends_on = None
+
+
+def _expiry_is_expired(expires_on, today: date) -> bool:
+    text = str(expires_on or '').strip()
+    if not text:
+        return False
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', text):
+        return True
+    try:
+        day = date.fromisoformat(text)
+    except ValueError:
+        return True
+    return day < today
 
 
 def upgrade():
@@ -18,14 +34,29 @@ def upgrade():
     conn.exec_driver_sql(
         "ALTER TABLE enterprise_assets ADD COLUMN validity_status TEXT NOT NULL DEFAULT 'valid'"
     )
-    conn.exec_driver_sql(
-        '''UPDATE enterprise_assets SET
-             review_status=CASE WHEN status='draft' THEN 'draft'
-                                WHEN status='pending_review' THEN 'pending_review'
-                                ELSE 'approved' END,
-             enabled=CASE WHEN status IN ('active','expired') THEN 1 ELSE 0 END,
-             validity_status=CASE WHEN status='expired' THEN 'expired' ELSE 'valid' END'''
-    )
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    rows = conn.exec_driver_sql(
+        'SELECT id,status,expires_on FROM enterprise_assets'
+    ).fetchall()
+    for row in rows:
+        status = row[1]
+        review = (
+            'draft' if status == 'draft'
+            else 'pending_review' if status == 'pending_review'
+            else 'approved'
+        )
+        enabled = 1 if status in {'active', 'expired'} else 0
+        validity = (
+            'expired'
+            if status == 'expired' or _expiry_is_expired(row[2], today)
+            else 'valid'
+        )
+        conn.exec_driver_sql(
+            '''UPDATE enterprise_assets
+               SET review_status=%s, enabled=%s, validity_status=%s
+               WHERE id=%s''',
+            (review, enabled, validity, row[0]),
+        )
 
 
 def downgrade():

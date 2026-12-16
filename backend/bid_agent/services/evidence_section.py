@@ -128,13 +128,19 @@ def collect_evidence(project_id: str, user: Principal, *, bid: dict, section: di
     title = section.get('title') or ''
     matrix_rows = []
     try:
-        matrix_rows = responses.list_for_bid(bid['id'], user)
+        matrix_rows = responses.list_for_section(
+            bid['id'],
+            user,
+            section_id=section_id,
+            section_key=section_key,
+            title=title,
+        )
     except Exception:  # noqa: BLE001
         matrix_rows = []
     linked = [
         row for row in matrix_rows
         if row.get('section_id') == section_id
-        or row.get('section_key') == section_key
+        or (section_key and row.get('section_key') == section_key)
         or (title and title in (row.get('section_title') or ''))
     ]
     # Fallback: search requirements related to section title.

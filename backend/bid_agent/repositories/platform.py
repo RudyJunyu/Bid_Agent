@@ -1,6 +1,7 @@
 """Additive schema for project access, immutable documents and durable jobs."""
+import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -429,14 +430,42 @@ def _ensure_asset_state_columns(conn) -> None:
     _ensure_column(conn, 'enterprise_assets', 'review_status', "TEXT NOT NULL DEFAULT 'draft'")
     _ensure_column(conn, 'enterprise_assets', 'enabled', 'INTEGER NOT NULL DEFAULT 0')
     _ensure_column(conn, 'enterprise_assets', 'validity_status', "TEXT NOT NULL DEFAULT 'valid'")
-    conn.execute(
-        '''UPDATE enterprise_assets SET
-             review_status=CASE WHEN status='draft' THEN 'draft'
-                                WHEN status='pending_review' THEN 'pending_review'
-                                ELSE 'approved' END,
-             enabled=CASE WHEN status IN ('active','expired') THEN 1 ELSE 0 END,
-             validity_status=CASE WHEN status='expired' THEN 'expired' ELSE 'valid' END'''
-    )
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    rows = conn.execute(
+        'SELECT id,status,expires_on FROM enterprise_assets'
+    ).fetchall()
+    for row in rows:
+        status = row['status']
+        review = (
+            'draft' if status == 'draft'
+            else 'pending_review' if status == 'pending_review'
+            else 'approved'
+        )
+        enabled = 1 if status in {'active', 'expired'} else 0
+        validity = (
+            'expired'
+            if status == 'expired' or _asset_expiry_is_expired(row['expires_on'], today)
+            else 'valid'
+        )
+        conn.execute(
+            '''UPDATE enterprise_assets
+               SET review_status=?, enabled=?, validity_status=?
+               WHERE id=?''',
+            (review, enabled, validity, row['id']),
+        )
+
+
+def _asset_expiry_is_expired(expires_on: str | None, today: date) -> bool:
+    text = str(expires_on or '').strip()
+    if not text:
+        return False
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', text):
+        return True
+    try:
+        day = date.fromisoformat(text)
+    except ValueError:
+        return True
+    return day < today
 
 
 def _upgrade_jobs_for_asset_parse(db_path: Path) -> None:

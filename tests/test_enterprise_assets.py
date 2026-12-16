@@ -136,7 +136,8 @@ def test_asset_expiry_dates_are_strictly_validated(client):
             (asset_id,),
         )
     legacy = client.get(f'/v1/enterprise-assets/{asset_id}').json()
-    assert legacy['status'] == 'active'
+    assert legacy['status'] == 'expired'
+    assert legacy['validity_status'] == 'expired'
     assert legacy['expired'] is True
     assert legacy['usable'] is False
 
@@ -216,6 +217,25 @@ def test_sqlite_v11_asset_state_migration_backfills_dimensions(tmp_path, monkeyp
                VALUES('ea_old','default','qualification','旧过期证书','','','','',
                       NULL,'expired','','[]','{}','local','2026-12-16','local','2026-12-16')'''
         )
+        legacy_rows = [
+            ('ea_old_disabled', 'disabled', '2020-01-01'),
+            ('ea_old_draft', 'draft', '2020-01-01'),
+            ('ea_old_pending', 'pending_review', '2020-01-01'),
+            ('ea_old_bad', 'active', '未知'),
+        ]
+        for row_id, status, expires_on in legacy_rows:
+            conn.execute(
+                '''INSERT INTO enterprise_assets(
+                     id,organization_key,category,title,subject_name,certificate_no,issuer,
+                     issued_on,expires_on,status,review_notes,tags_json,metadata_json,
+                     created_by,created_at,updated_by,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (
+                    row_id, 'default', 'qualification', '旧状态样例', '', '', '', '',
+                    expires_on, status, '', '[]', '{}', 'local', '2026-12-16',
+                    'local', '2026-12-16',
+                ),
+            )
     init_platform_schema(path)
     init_platform_schema(path)
     with sqlite3.connect(path) as conn:
@@ -226,7 +246,150 @@ def test_sqlite_v11_asset_state_migration_backfills_dimensions(tmp_path, monkeyp
             ('ea_old',),
         ).fetchone()
         assert row == ('expired', 'approved', 1, 'expired')
+        backfilled = {
+            item[0]: item[1:]
+            for item in conn.execute(
+                '''SELECT id,status,review_status,enabled,validity_status
+                   FROM enterprise_assets WHERE id LIKE 'ea_old_%' '''
+            ).fetchall()
+        }
+        assert backfilled == {
+            'ea_old_disabled': ('disabled', 'approved', 0, 'expired'),
+            'ea_old_draft': ('draft', 'draft', 0, 'expired'),
+            'ea_old_pending': ('pending_review', 'pending_review', 0, 'expired'),
+            'ea_old_bad': ('active', 'approved', 1, 'expired'),
+        }
         assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 12
+
+
+def test_manual_expired_state_survives_unrelated_edits_and_disable(client):
+    created = client.post(
+        '/v1/enterprise-assets',
+        json={
+            'category': 'qualification',
+            'title': '人工标记过期证书',
+            'expires_on': '2030-06-30',
+            'status': 'active',
+        },
+    )
+    assert created.status_code == 201, created.text
+    asset_id = created.json()['id']
+    assert created.json()['status'] == 'active'
+
+    manual = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'status': 'expired'},
+    )
+    assert manual.status_code == 200, manual.text
+    assert manual.json()['status'] == 'expired'
+    assert manual.json()['validity_status'] == 'expired'
+    assert manual.json()['usable'] is False
+
+    # Both a title-only edit and resubmitting the unchanged expiry date must not
+    # clear the manual expired marker.
+    edited = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'title': '人工标记过期证书（已核对）', 'expires_on': '2030-06-30'},
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()['status'] == 'expired'
+    assert edited.json()['validity_status'] == 'expired'
+    assert edited.json()['usable'] is False
+
+    disabled = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'status': 'disabled'},
+    )
+    assert disabled.status_code == 200, disabled.text
+    assert disabled.json()['status'] == 'disabled'
+    assert disabled.json()['enabled'] is False
+    assert disabled.json()['validity_status'] == 'expired'
+    assert disabled.json()['usable'] is False
+
+    # Explicit recovery with a known future expiry is allowed.
+    restored = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'status': 'active'},
+    )
+    assert restored.status_code == 200, restored.text
+    assert restored.json()['status'] == 'active'
+    assert restored.json()['validity_status'] == 'valid'
+    assert restored.json()['usable'] is True
+
+    # An actual expiry-date change also clears the expired validity state.
+    manual_again = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'status': 'expired'},
+    )
+    assert manual_again.status_code == 200, manual_again.text
+    assert manual_again.json()['validity_status'] == 'expired'
+    renewed = client.patch(
+        f'/v1/enterprise-assets/{asset_id}',
+        json={'expires_on': '2031-01-01'},
+    )
+    assert renewed.status_code == 200, renewed.text
+    assert renewed.json()['status'] == 'active'
+    assert renewed.json()['validity_status'] == 'valid'
+    assert renewed.json()['usable'] is True
+
+
+def test_natural_expiry_updates_validity_dimension_for_all_statuses(client, monkeypatch):
+    from bid_agent.repositories import assets as assets_repo
+
+    future = (date.today() + timedelta(days=30)).isoformat()
+    created = {}
+    for status_value, title in (
+        ('active', '将自然过期-启用'),
+        ('draft', '将自然过期-草稿'),
+        ('pending_review', '将自然过期-待审核'),
+    ):
+        response = client.post(
+            '/v1/enterprise-assets',
+            json={
+                'category': 'qualification',
+                'title': title,
+                'expires_on': future,
+                'status': status_value,
+            },
+        )
+        assert response.status_code == 201, response.text
+        created[status_value] = response.json()
+    disabled = client.patch(
+        f'/v1/enterprise-assets/{created["active"]["id"]}',
+        json={'status': 'disabled'},
+    )
+    assert disabled.status_code == 200, disabled.text
+    created['disabled'] = disabled.json()
+
+    monkeypatch.setattr(
+        assets_repo, '_business_today',
+        lambda: date.today() + timedelta(days=60),
+    )
+
+    refreshed_disabled = client.get(
+        f'/v1/enterprise-assets/{created["disabled"]["id"]}'
+    ).json()
+    assert refreshed_disabled['status'] == 'disabled'
+    assert refreshed_disabled['review_status'] == 'approved'
+    assert refreshed_disabled['enabled'] is False
+    assert refreshed_disabled['validity_status'] == 'expired'
+    assert refreshed_disabled['expired'] is True
+    assert refreshed_disabled['usable'] is False
+
+    listed = client.get('/v1/enterprise-assets').json()['assets']
+    by_id = {item['id']: item for item in listed}
+    draft = by_id[created['draft']['id']]
+    pending = by_id[created['pending_review']['id']]
+    assert draft['status'] == 'draft'
+    assert draft['review_status'] == 'draft'
+    assert draft['enabled'] is False
+    assert draft['validity_status'] == 'expired'
+    assert draft['expired'] is True
+    assert pending['status'] == 'pending_review'
+    assert pending['review_status'] == 'pending_review'
+    assert pending['enabled'] is False
+    assert pending['validity_status'] == 'expired'
+    assert pending['expired'] is True
 
 
 def test_expired_asset_without_expiry_cannot_reactivate_via_status_switch(client):

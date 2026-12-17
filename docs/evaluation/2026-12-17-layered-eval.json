@@ -1,0 +1,1116 @@
+{
+  "run_dir": ".tmp-e2e\\baseline-20261217",
+  "goldens": [
+    "01-anyang-service",
+    "02-anhui-goods",
+    "03-customs-docx"
+  ],
+  "samples": [
+    {
+      "slug": "01-anyang-service",
+      "golden_sample": "01-anyang-zhengwu-yunwei.pdf",
+      "layers": {
+        "parse": {
+          "parse_method": "pdfplumber",
+          "parser_version": "bid-parser-v2",
+          "sections": 248,
+          "blocks": 278,
+          "table_blocks": 30,
+          "image_blocks": 0,
+          "markdown_chars": 102147,
+          "warnings": 1,
+          "fallback_used": false,
+          "seconds": 34.5
+        },
+        "extract": {
+          "extractor_version": "b07-hybrid-v1",
+          "item_count": 143,
+          "counts": {
+            "commercial": 10,
+            "overview": 14,
+            "qualification": 23,
+            "rejection": 22,
+            "scoring": 14,
+            "technical": 60
+          },
+          "evidence_coverage": 0.993,
+          "items_without_evidence": 1,
+          "golden": {
+            "overview": {
+              "total_required": 9,
+              "hits": 9,
+              "recall": 1.0,
+              "evidence_on_hits": 1.0,
+              "rows": [
+                {
+                  "id": "project_name",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "安阳市政务大数据中心安阳市第二批市本级政务信息化运维项目"
+                },
+                {
+                  "id": "project_code",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "安财招标采购-2026-23"
+                },
+                {
+                  "id": "buyer_name",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "安阳市政务大数据中心"
+                },
+                {
+                  "id": "agency_name",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "安阳市方正招标采购服务有限责任公司"
+                },
+                {
+                  "id": "budget",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "预算金额：7293656元"
+                },
+                {
+                  "id": "procurement_method",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "公开招标"
+                },
+                {
+                  "id": "joint_venture",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "否"
+                },
+                {
+                  "id": "bid_deadline",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "2026年8月10日09 时00分（北京时间）"
+                },
+                {
+                  "id": "open_time",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "2026年8月10日09 时00分（北京时间）"
+                },
+                {
+                  "id": "contract_term",
+                  "optional": true,
+                  "hit": false,
+                  "evidence": false,
+                  "value": null
+                }
+              ]
+            },
+            "qualification": {
+              "total": 4,
+              "hits": 4,
+              "recall": 1.0,
+              "evidence_on_hits": 1.0,
+              "pool_size": 23,
+              "rows": [
+                {
+                  "id": "gov_procurement_law_22",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "2.申请人的资格要求：",
+                  "category": "qualification",
+                  "search_categories": [
+                    "qualification"
+                  ]
+                },
+                {
+                  "id": "policy_qualification_none",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "2.申请人的资格要求：",
+                  "category": "qualification",
+                  "search_categories": [
+                    "qualification"
+                  ]
+                },
+                {
+                  "id": "credit_china_restriction",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "2.3.2对供应商的限制性规定",
+                  "category": "rejection",
+                  "search_categories": [
+                    "qualification",
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "specific_qualification",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "2.3本项目的特定资格要求：",
+                  "category": "qualification",
+                  "search_categories": [
+                    "qualification"
+                  ]
+                }
+              ]
+            },
+            "rejection": {
+              "total": 3,
+              "hits": 3,
+              "recall": 1.0,
+              "evidence_on_hits": 1.0,
+              "pool_size": 22,
+              "rows": [
+                {
+                  "id": "bad_credit_invalid_bid",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "2.3.2对供应商的限制性规定",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "false_materials",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "2.3.2对供应商的限制性规定",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "insufficient_suppliers_void",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "1.3 投标报价（价格构成）",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                }
+              ]
+            },
+            "scoring": {
+              "total": 0,
+              "hits": 0,
+              "recall": 0.0,
+              "evidence_on_hits": 0.0,
+              "pool_size": 14,
+              "rows": []
+            }
+          }
+        },
+        "match": {
+          "assets_usable": 6,
+          "assets_expired": 1,
+          "matrix_summary": {
+            "total": 129,
+            "by_status": {
+              "drafted": 129
+            },
+            "mandatory_total": 70,
+            "mandatory_open": 0,
+            "coverage_rate": 1.0
+          },
+          "missing_materials": 33
+        },
+        "generate": {
+          "total_sections": 20,
+          "sections_with_body": 20,
+          "completeness": 1.0,
+          "total_placeholders": 120,
+          "placeholder_per_1k_chars": 2.85,
+          "sections_zero_placeholder": 0,
+          "zero_placeholder_rate": 0.0,
+          "total_body_chars": 42057,
+          "avg_chars_per_section": 2102.8,
+          "job_summary": {
+            "planned": 20,
+            "total": 20,
+            "generated": 20,
+            "skipped": 0,
+            "failed": 0
+          },
+          "job_seconds": 313.4
+        },
+        "export": {
+          "exported": true,
+          "export_seconds": 6.1,
+          "bytes": 67944,
+          "sha256": "ed38413781937ac58a46dd80ade148a35596a07263fca1bab341ce3100d30371",
+          "paragraphs_nonempty": 1711,
+          "headings": 56,
+          "tables": 0,
+          "placeholders": 120,
+          "text_chars": 45999,
+          "has_toc_field": false
+        },
+        "review": {
+          "finding_count": 4,
+          "by_severity": {
+            "high": 1,
+            "medium": 3
+          },
+          "by_check": {
+            "expired_asset": 1,
+            "cross_section_consistency": 1,
+            "selfcheck_list": 2
+          }
+        },
+        "runtime": {
+          "ok": true,
+          "error": null,
+          "total_seconds": 455.1,
+          "stage_seconds": {
+            "parse": 34.6,
+            "requirements": 62.7,
+            "assets": 43.7,
+            "generate": 313.5,
+            "review": 0.1,
+            "export": 9.8
+          },
+          "llm": {
+            "prompt": 31249,
+            "completion": 64649,
+            "total": 95898,
+            "calls": 21,
+            "usage_lines": 21,
+            "models": [
+              "deepseek-ai/DeepSeek-V4.1-Flash"
+            ],
+            "note": "recomputed by summing per-call [llm usage] lines from worker.log"
+          }
+        }
+      }
+    },
+    {
+      "slug": "02-anhui-goods",
+      "golden_sample": "02-anhui-shuili-wenxianxitong.pdf",
+      "layers": {
+        "parse": {
+          "parse_method": "pdfplumber",
+          "parser_version": "bid-parser-v2",
+          "sections": 169,
+          "blocks": 231,
+          "table_blocks": 62,
+          "image_blocks": 0,
+          "markdown_chars": 92932,
+          "warnings": 1,
+          "fallback_used": false,
+          "seconds": 25.3
+        },
+        "extract": {
+          "extractor_version": "b07-hybrid-v1",
+          "item_count": 99,
+          "counts": {
+            "commercial": 15,
+            "overview": 15,
+            "qualification": 12,
+            "rejection": 16,
+            "scoring": 14,
+            "technical": 27
+          },
+          "evidence_coverage": 0.9798,
+          "items_without_evidence": 2,
+          "golden": {
+            "overview": {
+              "total_required": 7,
+              "hits": 6,
+              "recall": 0.8571428571428571,
+              "evidence_on_hits": 1.0,
+              "rows": [
+                {
+                  "id": "project_name",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "安徽水利水电职业技术学院文献管理系统升级和读者服务设备升级"
+                },
+                {
+                  "id": "project_code",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "2024BFAHZ01300"
+                },
+                {
+                  "id": "buyer_name",
+                  "optional": false,
+                  "hit": false,
+                  "evidence": false,
+                  "value": null
+                },
+                {
+                  "id": "agency_name",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "安徽省政府采购中心"
+                },
+                {
+                  "id": "budget",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "项目预算：第1包 50万元，第2包15万元"
+                },
+                {
+                  "id": "procurement_method",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "公开招标"
+                },
+                {
+                  "id": "joint_venture",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "是"
+                },
+                {
+                  "id": "project_category",
+                  "optional": true,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "政府采购货物"
+                }
+              ]
+            },
+            "qualification": {
+              "total": 3,
+              "hits": 2,
+              "recall": 0.6666666666666666,
+              "evidence_on_hits": 1.0,
+              "pool_size": 12,
+              "rows": [
+                {
+                  "id": "gov_procurement_law_22",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "3.采购人、采购代理机构及投标人",
+                  "category": "qualification",
+                  "search_categories": [
+                    "qualification"
+                  ]
+                },
+                {
+                  "id": "credit_china_restriction",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "19.资格审查及组建评标委员会",
+                  "category": "qualification",
+                  "search_categories": [
+                    "qualification",
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "no_major_violation_record",
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "category": null,
+                  "search_categories": [
+                    "qualification"
+                  ]
+                }
+              ]
+            },
+            "rejection": {
+              "total": 8,
+              "hits": 3,
+              "recall": 0.375,
+              "evidence_on_hits": 1.0,
+              "pool_size": 16,
+              "rows": [
+                {
+                  "id": "signature_seal_missing",
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "category": null,
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "qualification_not_met",
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "category": null,
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "price_over_cap",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "报价超过预算或最高限价投标无效",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "unacceptable_conditions",
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "category": null,
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "partial_package_response",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "9.投标范围及投标文件中标准和计量单位的使用",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "unmarked_params_fail",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "投标有效期不满足投标无效",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "insufficient_suppliers_void",
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "category": null,
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "price_over_budget_void",
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "category": null,
+                  "search_categories": [
+                    "rejection"
+                  ]
+                }
+              ]
+            },
+            "scoring": {
+              "total": 12,
+              "hits": 10,
+              "recall": 0.8333333333333334,
+              "evidence_on_hits": 1.0,
+              "pool_size": 14,
+              "rows": [
+                {
+                  "id": "tech_params_pkg1",
+                  "score": 30,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "2.3详细审查"
+                },
+                {
+                  "id": "security_integration_qualification",
+                  "score": 4,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "2.3详细审查"
+                },
+                {
+                  "id": "energy_saving",
+                  "score": 9,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "2.3详细审查"
+                },
+                {
+                  "id": "performance_pkg1",
+                  "score": 6,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "1.根据技术服务方案评分："
+                },
+                {
+                  "id": "staffing",
+                  "score": 6,
+                  "hit": false,
+                  "evidence": false,
+                  "title": null
+                },
+                {
+                  "id": "implementation_plan",
+                  "score": 10,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "3.根据施工保障措施及质量保障措施内容进"
+                },
+                {
+                  "id": "after_sales_pkg1",
+                  "score": 5,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "3.根据施工保障措施及质量保障措施内容进"
+                },
+                {
+                  "id": "star_clauses_pkg2",
+                  "score": 45,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "1.投标人具有中央知识库类系统计算机软件著作权登记"
+                },
+                {
+                  "id": "related_performance_capability",
+                  "score": 13,
+                  "hit": false,
+                  "evidence": false,
+                  "title": null
+                },
+                {
+                  "id": "performance_pkg2",
+                  "score": 6,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "1.根据技术服务方案评分："
+                },
+                {
+                  "id": "technical_and_after_sales_plan_pkg2",
+                  "score": 6,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "1.根据技术服务方案评分："
+                },
+                {
+                  "id": "price_score",
+                  "score": 30,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "2.3详细审查"
+                }
+              ]
+            }
+          }
+        },
+        "match": {
+          "assets_usable": 6,
+          "assets_expired": 1,
+          "matrix_summary": {
+            "total": 84,
+            "by_status": {
+              "drafted": 84
+            },
+            "mandatory_total": 61,
+            "mandatory_open": 0,
+            "coverage_rate": 1.0
+          },
+          "missing_materials": 26
+        },
+        "generate": {
+          "total_sections": 20,
+          "sections_with_body": 20,
+          "completeness": 1.0,
+          "total_placeholders": 119,
+          "placeholder_per_1k_chars": 2.9,
+          "sections_zero_placeholder": 0,
+          "zero_placeholder_rate": 0.0,
+          "total_body_chars": 41056,
+          "avg_chars_per_section": 2052.8,
+          "job_summary": {
+            "planned": 20,
+            "total": 20,
+            "generated": 20,
+            "skipped": 0,
+            "failed": 0
+          },
+          "job_seconds": 351.6
+        },
+        "export": {
+          "exported": true,
+          "export_seconds": 7.1,
+          "bytes": 66553,
+          "sha256": "31097f52599a3a8c2bf9fdc86c4bee1cafe7e3e45c1bf717410e8706c98aaba6",
+          "paragraphs_nonempty": 1671,
+          "headings": 49,
+          "tables": 0,
+          "placeholders": 119,
+          "text_chars": 44661,
+          "has_toc_field": false
+        },
+        "review": {
+          "finding_count": 4,
+          "by_severity": {
+            "high": 1,
+            "medium": 3
+          },
+          "by_check": {
+            "expired_asset": 1,
+            "pricing_check": 1,
+            "selfcheck_list": 2
+          }
+        },
+        "runtime": {
+          "ok": true,
+          "error": null,
+          "total_seconds": 448.1,
+          "stage_seconds": {
+            "parse": 25.4,
+            "requirements": 30.7,
+            "assets": 28.3,
+            "generate": 351.6,
+            "export": 11.6
+          },
+          "llm": {
+            "prompt": 27677,
+            "completion": 75989,
+            "total": 103666,
+            "calls": 21,
+            "usage_lines": 21,
+            "models": [
+              "deepseek-ai/DeepSeek-V4.1-Flash"
+            ],
+            "note": "recomputed by summing per-call [llm usage] lines from worker.log"
+          }
+        }
+      }
+    },
+    {
+      "slug": "03-customs-docx",
+      "golden_sample": "海关总署2025年数据治理咨询及实施服务采购项目(CG2025-BJ-GK-FW-017-包2)招标文件.docx",
+      "layers": {
+        "parse": {
+          "parse_method": "docx2python",
+          "parser_version": "bid-parser-v2",
+          "sections": 93,
+          "blocks": 93,
+          "table_blocks": 0,
+          "image_blocks": 0,
+          "markdown_chars": 37554,
+          "warnings": 2,
+          "fallback_used": false,
+          "seconds": 5.1
+        },
+        "extract": {
+          "extractor_version": "b07-hybrid-v1",
+          "item_count": 67,
+          "counts": {
+            "commercial": 11,
+            "overview": 16,
+            "qualification": 16,
+            "rejection": 14,
+            "scoring": 4,
+            "technical": 6
+          },
+          "evidence_coverage": 0.9701,
+          "items_without_evidence": 2,
+          "golden": {
+            "overview": {
+              "total_required": 9,
+              "hits": 9,
+              "recall": 1.0,
+              "evidence_on_hits": 1.0,
+              "rows": [
+                {
+                  "id": "project_name",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "海关总署2025年数据治理咨询及实施服务采购项目（包2）"
+                },
+                {
+                  "id": "project_code",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "CG2025-BJ-GK-FW-017"
+                },
+                {
+                  "id": "buyer_name",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "海关总署"
+                },
+                {
+                  "id": "agency_name",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "海关总署物资装备采购中心"
+                },
+                {
+                  "id": "budget",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "采购预算：本项目预算金额合计总金额人民币9,600,000.00元，其中包1人民币6,000,000.00元，包2人民币3,600,000.00元"
+                },
+                {
+                  "id": "procurement_method",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "国内公开招标采购"
+                },
+                {
+                  "id": "joint_venture",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "不接受联合体投标"
+                },
+                {
+                  "id": "bid_deadline",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "2025-11-10 08:45:00（北京时间）"
+                },
+                {
+                  "id": "open_time",
+                  "optional": false,
+                  "hit": true,
+                  "evidence": true,
+                  "value": "2025-11-10 08:45:00（北京时间）"
+                }
+              ]
+            },
+            "qualification": {
+              "total": 5,
+              "hits": 3,
+              "recall": 0.6,
+              "evidence_on_hits": 1.0,
+              "pool_size": 16,
+              "rows": [
+                {
+                  "id": "gov_procurement_law_22",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "五、投标人资格条件",
+                  "category": "qualification",
+                  "search_categories": [
+                    "qualification"
+                  ]
+                },
+                {
+                  "id": "credit_china_restriction",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "五、投标人资格条件",
+                  "category": "qualification",
+                  "search_categories": [
+                    "qualification",
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "joint_venture_not_accepted",
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "category": null,
+                  "search_categories": [
+                    "qualification"
+                  ]
+                },
+                {
+                  "id": "import_products_not_accepted",
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "category": null,
+                  "search_categories": [
+                    "qualification"
+                  ]
+                },
+                {
+                  "id": "independent_legal_financial",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "五、投标人资格条件",
+                  "category": "qualification",
+                  "search_categories": [
+                    "qualification"
+                  ]
+                }
+              ]
+            },
+            "rejection": {
+              "total": 9,
+              "hits": 9,
+              "recall": 1.0,
+              "evidence_on_hits": 1.0,
+              "pool_size": 14,
+              "rows": [
+                {
+                  "id": "price_over_budget_or_cap",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "23.投标偏离与非实质性响应",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "format_signature_seal",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "23.投标偏离与非实质性响应",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "qualification_or_compliance_failed",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "23.投标偏离与非实质性响应",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "unacceptable_conditions",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "23.投标偏离与非实质性响应",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "star_clause_not_met",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "22.投标文件的符合性审查与澄清",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "collusive_bidding",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "27.串标",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "incomplete_signature",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "（四）服务应答文件",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "abnormally_low_price",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "12.投标报价",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                },
+                {
+                  "id": "insufficient_suppliers_void",
+                  "hit": true,
+                  "evidence": true,
+                  "title": "19.开标",
+                  "category": "rejection",
+                  "search_categories": [
+                    "rejection"
+                  ]
+                }
+              ]
+            },
+            "scoring": {
+              "total": 9,
+              "hits": 4,
+              "recall": 0.4444444444444444,
+              "evidence_on_hits": 1.0,
+              "pool_size": 4,
+              "rows": [
+                {
+                  "id": "price_review",
+                  "score": 10,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "八、实施要求6个（第2、3、4、6、7、8项）"
+                },
+                {
+                  "id": "comprehensive_strength",
+                  "score": 1,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "八、实施要求6个（第2、3、4、6、7、8项）"
+                },
+                {
+                  "id": "bidder_performance",
+                  "score": 5,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "八、实施要求6个（第2、3、4、6、7、8项）"
+                },
+                {
+                  "id": "important_technical_indicators",
+                  "score": 46,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "八、实施要求6个（第2、3、4、6、7、8项）"
+                },
+                {
+                  "id": "general_technical_indicators",
+                  "score": 18,
+                  "hit": false,
+                  "evidence": false,
+                  "title": null
+                },
+                {
+                  "id": "technical_plan",
+                  "score": 5,
+                  "hit": false,
+                  "evidence": false,
+                  "title": null
+                },
+                {
+                  "id": "implementation_plan",
+                  "score": 5,
+                  "hit": false,
+                  "evidence": false,
+                  "title": null
+                },
+                {
+                  "id": "training_plan",
+                  "score": 5,
+                  "hit": false,
+                  "evidence": false,
+                  "title": null
+                },
+                {
+                  "id": "service_plan",
+                  "score": 5,
+                  "hit": false,
+                  "evidence": false,
+                  "title": null
+                }
+              ]
+            }
+          }
+        },
+        "match": {
+          "assets_usable": 6,
+          "assets_expired": 1,
+          "matrix_summary": {
+            "total": 51,
+            "by_status": {
+              "drafted": 51
+            },
+            "mandatory_total": 42,
+            "mandatory_open": 0,
+            "coverage_rate": 1.0
+          },
+          "missing_materials": 27
+        },
+        "generate": {
+          "total_sections": 10,
+          "sections_with_body": 10,
+          "completeness": 1.0,
+          "total_placeholders": 84,
+          "placeholder_per_1k_chars": 3.37,
+          "sections_zero_placeholder": 0,
+          "zero_placeholder_rate": 0.0,
+          "total_body_chars": 24911,
+          "avg_chars_per_section": 2491.1,
+          "job_summary": {
+            "planned": 10,
+            "total": 10,
+            "generated": 10,
+            "skipped": 0,
+            "failed": 0
+          },
+          "job_seconds": 154.5
+        },
+        "export": {
+          "exported": true,
+          "export_seconds": 5.0,
+          "bytes": 55850,
+          "sha256": "1ec16a87d96fd0c72fd7b18f6d19c9769d1530554f673284becae33eb687a45c",
+          "paragraphs_nonempty": 977,
+          "headings": 40,
+          "tables": 0,
+          "placeholders": 84,
+          "text_chars": 28299,
+          "has_toc_field": false
+        },
+        "review": {
+          "finding_count": 4,
+          "by_severity": {
+            "high": 1,
+            "medium": 3
+          },
+          "by_check": {
+            "expired_asset": 1,
+            "pricing_check": 1,
+            "selfcheck_list": 2
+          }
+        },
+        "runtime": {
+          "ok": true,
+          "error": null,
+          "total_seconds": 238.9,
+          "stage_seconds": {
+            "parse": 5.1,
+            "requirements": 44.6,
+            "assets": 26.9,
+            "generate": 154.5,
+            "export": 7.2
+          },
+          "llm": {
+            "prompt": 18188,
+            "completion": 36352,
+            "total": 54540,
+            "calls": 11,
+            "usage_lines": 11,
+            "models": [
+              "deepseek-ai/DeepSeek-V4.1-Flash"
+            ],
+            "note": "recomputed by summing per-call [llm usage] lines from worker.log"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -173,6 +173,94 @@ def selfcheck_list(ctx: CheckContext) -> list[CheckFinding]:
     return findings
 
 
+_CONSISTENCY_PATTERNS: tuple[tuple[str, str, str, str], ...] = (
+    # label, regex, severity, advice
+    (
+        '项目负责人',
+        r'(?:项目负责人|项目经理)\s*[：:为是]\s*([\u4e00-\u9fa5]{2,4})',
+        'high',
+        '请统一项目负责人在授权书、团队章节与技术方案中的姓名。',
+    ),
+    (
+        '投标总报价',
+        r'(?:投标总报价|投标总价|总报价|报价总额)\s*[：:为是]?\s*(?:人民币)?\s*([0-9]+(?:\.[0-9]+)?\s*万元)',
+        'high',
+        '请核对开标一览表、投标函与报价明细中的总价是否一致。',
+    ),
+    (
+        '投标人名称',
+        r'投标人(?:名称)?\s*[：:]\s*([\u4e00-\u9fa5A-Za-z0-9（）() ]{4,40}?)\s*(?=[。；;\n，,]|$)',
+        'medium',
+        '请统一各章节中的投标人全称，与营业执照保持一致。',
+    ),
+    (
+        '服务期限',
+        r'(?:服务期限|服务期|合同履行期限|工期)\s*[：:为是]\s*([0-9一二三四五六七八九十百]+\s*(?:个)?\s*(?:日历天|天|日|个月|月|年))',
+        'medium',
+        '请核对商务响应、技术方案与进度计划中的服务期限。',
+    ),
+    (
+        '项目名称',
+        r'项目名称\s*[：:]\s*([^。；;\n，,]{4,60}?)\s*(?=[。；;\n，,]|$)',
+        'medium',
+        '请核对封面、投标函与技术方案中的项目名称是否与招标文件一致。',
+    ),
+    (
+        '项目编号',
+        r'(?:项目编号|招标编号|采购编号)\s*[：:]\s*([A-Za-z0-9\-_（）()/]{4,40})',
+        'medium',
+        '请核对投标函、封面与偏离表中的项目编号。',
+    ),
+)
+
+
+def cross_section_consistency_check(ctx: CheckContext) -> list[CheckFinding]:
+    """Flag facts that disagree across drafted sections (names, totals, periods)."""
+    sections = [
+        section for section in (ctx.bid_sections or [])
+        if (section.get('body_markdown') or '').strip()
+    ]
+    if len(sections) < 2:
+        return []
+    blob_by_section = [
+        (section, f'{section.get("title") or ""}\n{section.get("body_markdown") or ""}')
+        for section in sections
+    ]
+    findings: list[CheckFinding] = []
+    for label, pattern, severity, advice in _CONSISTENCY_PATTERNS:
+        seen: dict[str, list[dict]] = {}
+        for section, blob in blob_by_section:
+            for match in re.finditer(pattern, blob):
+                value = re.sub(r'\s+', '', match.group(1) or '')
+                if not value:
+                    continue
+                quote = match.group(0).strip()[:120]
+                bucket = seen.setdefault(value, [])
+                if not any(item['section_id'] == section.get('id') for item in bucket):
+                    bucket.append({
+                        'section_id': section.get('id'),
+                        'section_key': section.get('section_key'),
+                        'title': section.get('title') or '',
+                        'quote': quote,
+                    })
+        if len(seen) < 2:
+            continue
+        variants = list(seen.items())[:5]
+        detail = '；'.join(
+            f'《{items[0]["title"]}》写“{value}”' for value, items in variants
+        ) + f'。{advice}'
+        findings.append(CheckFinding(
+            check_name='cross_section_consistency',
+            severity=severity,
+            title=f'跨章节不一致：{label}（{len(seen)} 种写法）',
+            detail=detail[:800],
+            evidence=[
+                item for _, items in variants for item in items[:2]
+            ],
+        ))
+    return findings
+
+
 def risk_score(findings: Iterable[CheckFinding]) -> dict:
     weights = {'critical': 40, 'high': 25, 'medium': 12, 'low': 5, 'info': 1}
     score = 0

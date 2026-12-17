@@ -33,9 +33,11 @@
 
 | 标注 | 说明 |
 |---|---|
-| [golden/01-anyang-zhengwu-yunwei.json](golden/01-anyang-zhengwu-yunwei.json) | 安阳样例概览／资格／废标黄金字段 |
+| [golden/01-anyang-zhengwu-yunwei.json](golden/01-anyang-zhengwu-yunwei.json) | 安阳样例概览／资格／废标黄金字段（`baseline_slug`: `01-anyang-service`；无 scoring_items） |
 | [golden/01-anyang-zhengwu-yunwei.recall.json](golden/01-anyang-zhengwu-yunwei.recall.json) | `b07-rule-v2` 召回快照（概览 9/9） |
 | [golden/01-anyang-zhengwu-yunwei.hybrid.recall.json](golden/01-anyang-zhengwu-yunwei.hybrid.recall.json) | `b07-hybrid-v1`（硅基流动）召回快照（概览 9/9） |
+| [golden/02-anhui-wenxianxitong.json](golden/02-anhui-wenxianxitong.json) | 安徽样例概览（8 含 optional `project_category`）／资格 3／废标 8／评分项 12（`baseline_slug`: `02-anhui-goods`，两包合并标注说明） |
+| [golden/03-customs-shujuzhili.json](golden/03-customs-shujuzhili.json) | 海关总署 DOCX 样例概览 9／资格 5／废标 9／评分项 9（`baseline_slug`: `03-customs-docx`） |
 
 ```bash
 # 规则抽取：
@@ -52,3 +54,16 @@ python scripts/eval_requirement_recall.py \
 ```
 
 下载日期：2026-11-02（PDF 样例）。DOCX 样例 2026-12-12 入库；页数随 Word 排版变化，故页数栏不填。
+
+## 分层评测（基线目录）
+
+`scripts/eval_layered_baseline.py` 读取一次完整基线运行目录，按 parse／extract（规则与 hybrid）／golden 召回（overview／qualification／rejection／scoring）／generate（章节数、占位、耗时）／review／export（表格、TOC、占位）／runtime 分层输出 JSON。三份 golden 通过 `baseline_slug` 与基线子目录对应：
+
+```bash
+python scripts/eval_layered_baseline.py \
+  --run-dir .tmp-e2e/baseline-20261217 \
+  --golden-dir docs/samples/golden \
+  --json-out docs/evaluation/2026-12-17-layered-eval.json
+```
+
+2026-12-17 基线结果与失败清单见 [2026-12-17 基线报告](../evaluation/2026-12-17-baseline.md)，原始指标见 [2026-12-17-layered-eval.json](../evaluation/2026-12-17-layered-eval.json)。`eval_requirement_recall.py` 同样支持 `scoring_items` 召回（按标题匹配）。

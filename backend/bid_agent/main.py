@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from bid_agent.core.settings import BUILD_VERSION, CORS_ORIGINS, ROOT_PATH
 from bid_agent.infrastructure.database import init_database
 from bid_agent.api.routes import (
+    analysis,
     assets,
     auth,
     bids,
@@ -50,6 +51,7 @@ def create_app() -> FastAPI:
     app.include_router(stages.router)
     app.include_router(bids.router)
     app.include_router(responses.router)
+    app.include_router(analysis.router)
     app.include_router(reviews.router)
     app.include_router(assets.router)
     app.include_router(retrieval.router)

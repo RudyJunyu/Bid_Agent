@@ -19,3 +19,21 @@ textarea{font:inherit}button:focus-visible,a:focus-visible,input:focus-visible,s
 .section-history{margin-top:18px;padding-top:16px;border-top:1px solid var(--line)}.section-history-list{display:grid;gap:10px;margin-top:12px}.section-history-item{border:1px solid var(--line);border-radius:8px;padding:12px 14px;background:#fbfcfe}.section-history-item.current{border-color:#c4d8ff;background:#edf3ff}.section-history-meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;color:#526277}.section-history-preview{margin:8px 0;font-size:12px;line-height:1.7;color:#344054;white-space:pre-wrap;overflow-wrap:anywhere}.section-diff{margin-top:14px;border:1px solid var(--line);border-radius:8px;overflow:hidden}.section-diff-head{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:10px 12px;background:#f3f6fa;font-size:12px;color:#526277}.section-diff-body{max-height:460px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.7}.diff-line{padding:1px 12px;white-space:pre-wrap;overflow-wrap:anywhere}.diff-same{color:#475467}.diff-add{background:#eaf7ef;color:#237445}.diff-del{background:#fff0ed;color:#a33423}
 
 .asset-fields{margin-top:10px;padding:10px 12px;border:1px dashed #cbd5e1;border-radius:8px;background:#fff;display:grid;gap:8px}.asset-field{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px}.asset-field input{flex:1 1 180px;min-width:140px;padding:6px 8px;border:1px solid #d8e0e9;border-radius:6px;font:inherit}.field-source{font-size:12px;flex-basis:100%}.asset-parse-button{margin-top:6px}
+
+/* Bid analysis views: scoring plan, risk checklist, material gaps. */
+.analysis-heading{font-size:14px;margin:20px 0 4px;padding-top:16px;border-top:1px solid var(--line)}
+.analysis-heading:first-of-type{margin-top:4px;padding-top:0;border-top:0}
+.analysis-list{display:grid;gap:10px;margin:10px 0 4px}
+.analysis-item{border:1px solid var(--line);border-radius:8px;padding:12px 14px;background:#fbfcfe;line-height:1.7}
+.analysis-item.gap-high{border-color:#f0b4a8;background:#fff5f2}
+.analysis-item.gap-medium{border-color:#f0d79a;background:#fffaf0}
+.analysis-item-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}
+.analysis-title{font-weight:600;overflow-wrap:anywhere}
+.analysis-meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px;color:#526277}
+.analysis-tag{font-size:11px;padding:3px 7px;border-radius:4px;background:#eef2f8;color:#526277;white-space:nowrap}
+.analysis-tag.ok{background:#eaf7ef;color:#237445}
+.analysis-tag.warn{background:#fff6e5;color:#896018}
+.analysis-tag.bad{background:#fff0ed;color:#a33423}
+.analysis-detail{font-size:12px;color:#344054;margin-top:6px;overflow-wrap:anywhere}
+.analysis-detail ul{margin:4px 0 0;padding-left:18px}
+.analysis-detail li{margin:2px 0}

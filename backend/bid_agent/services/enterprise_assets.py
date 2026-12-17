@@ -120,7 +120,9 @@ def match_assets_for_requirement(requirement: dict, candidate_assets: list[dict]
         'commercial': {'performance', 'financial', 'case'},
         'technical': {'case', 'template', 'other'},
         'rejection': set(),
-        'scoring': {'case', 'template'},
+        # Scoring rows span qualifications, personnel, performance and solutions;
+        # do not restrict them to case/template assets.
+        'scoring': set(assets.CATEGORIES),
     }
     allowed = category_map.get(category, set(assets.CATEGORIES))
     matches = []

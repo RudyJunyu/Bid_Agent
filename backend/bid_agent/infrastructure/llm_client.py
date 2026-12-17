@@ -89,6 +89,13 @@ class LLM_Invoke:
         self._token_usage['completion_tokens'] += int(getattr(usage, 'completion_tokens', 0) or 0)
         self._token_usage['total_tokens'] += int(getattr(usage, 'total_tokens', 0) or 0)
         self._token_usage['calls'] += 1
+        # Counts only (never prompt/content) so worker logs can be used for cost baselines.
+        _safe_print(
+            f"[llm usage] model={self.model} prompt={self._token_usage['prompt_tokens']} "
+            f"completion={self._token_usage['completion_tokens']} "
+            f"total={self._token_usage['total_tokens']} calls={self._token_usage['calls']}",
+            flush=True,
+        )
 
     def think(
         self,

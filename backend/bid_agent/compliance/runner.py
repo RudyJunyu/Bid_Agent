@@ -4,7 +4,7 @@ from __future__ import annotations
 from bid_agent.compliance import checks
 from bid_agent.compliance.types import CheckContext, CheckFinding, CheckFn
 
-CHECKER_VERSION = 'compliance-v3'
+CHECKER_VERSION = 'compliance-v4'
 
 RULE_CHECKS: list[tuple[str, CheckFn]] = [
     ('pricing_check', checks.pricing_check),
@@ -12,6 +12,7 @@ RULE_CHECKS: list[tuple[str, CheckFn]] = [
     ('mandatory_req_check', checks.mandatory_star_check),
     ('score_coverage', checks.scoring_coverage_check),
     ('response_matrix', checks.response_matrix_check),
+    ('cross_section_consistency', checks.cross_section_consistency_check),
     ('expired_asset', checks.expired_asset_check),
     ('selfcheck_list', checks.selfcheck_list),
 ]

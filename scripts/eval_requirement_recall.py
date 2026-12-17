@@ -123,6 +123,35 @@ def score_clauses(
     }
 
 
+def score_scoring(items: list[dict[str, Any]], specs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Score scoring-item recall (pool = category=scoring, no category override)."""
+    pool = [item for item in items if item.get('category') == 'scoring']
+    rows = []
+    for spec in specs:
+        hit_item = None
+        for item in pool:
+            if match_needles(item_text(item), list(spec.get('must_contain_any') or [])):
+                hit_item = item
+                break
+        rows.append({
+            'id': spec.get('id'),
+            'score': spec.get('score'),
+            'hit': hit_item is not None,
+            'evidence': has_evidence(hit_item) if hit_item else False,
+            'title': (hit_item or {}).get('title'),
+        })
+    hits = [row for row in rows if row['hit']]
+    evid = [row for row in hits if row['evidence']]
+    return {
+        'total': len(rows),
+        'hits': len(hits),
+        'recall': (len(hits) / len(rows)) if rows else 0.0,
+        'evidence_on_hits': (len(evid) / len(hits)) if hits else 0.0,
+        'pool_size': len(pool),
+        'rows': rows,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--golden', required=True, type=Path)
@@ -159,6 +188,7 @@ def main() -> int:
         'overview': score_overview(items, list(golden.get('overview') or [])),
         'qualification': score_clauses(items, 'qualification', list(golden.get('qualification_clauses') or [])),
         'rejection': score_clauses(items, 'rejection', list(golden.get('rejection_clauses') or [])),
+        'scoring': score_scoring(items, list(golden.get('scoring_items') or [])),
     }
 
     if args.json_out:
@@ -191,6 +221,14 @@ def main() -> int:
     )
     for row in rj['rows']:
         print(f"  [{'HIT' if row['hit'] else 'MISS'}] {row['id']}: {row.get('title') or ''}")
+    sc = report['scoring']
+    if sc['total']:
+        print(
+            f"scoring recall={sc['hits']}/{sc['total']} ({sc['recall']:.0%}) "
+            f"pool={sc['pool_size']} evidence_on_hits={sc['evidence_on_hits']:.0%}"
+        )
+        for row in sc['rows']:
+            print(f"  [{'HIT' if row['hit'] else 'MISS'}] {row['id']}: {row.get('title') or ''}")
     return 0
 
 

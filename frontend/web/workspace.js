@@ -11,6 +11,7 @@ const state = {
   activeView: "source", refreshSerial: 0, requirementsSerial: 0, pipelineSerial: 0, eventCursor: 0,
   templatesLoaded: false, matrixError: "",
   sectionVersions: [], sectionHistoryFor: "", sectionJobResults: {}, assetFields: {},
+  analysis: null, analysisBidId: "", analysisSerial: 0,
 };
 const changeSourceLabels = {
   manual: "人工编辑", rule_generate: "证据生成", llm_generate: "模型成章",
@@ -111,6 +112,7 @@ const viewPanels = {
   requirements: ["requirementsPanel"],
   outline: ["pipelinePanel", "outlinePanel"],
   sections: ["sectionsPanel", "matrixPanel"],
+  analysis: ["analysisPanel"],
   review: ["reviewPanel"],
   export: ["exportPanel"],
   assets: ["assetsPanel"],
@@ -148,6 +150,7 @@ function showView(view) {
   state.activeView = view;
   applyView();
   $("workflowNav")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  if (view === "analysis" && state.projectId) loadAnalysis().catch(handleError);
 }
 
 $("workflowNav")?.addEventListener("click", (event) => {
@@ -761,6 +764,7 @@ async function loadPipeline(quiet = false) {
   renderFindings();
   renderExports();
   if (!state.templatesLoaded || !quiet) await loadExportTemplates();
+  if (state.activeView === "analysis") await loadAnalysis(true);
   applyView();
   if (!quiet) notify("已刷新资产、阶段、目录、章节、矩阵、审查与导出");
 }
@@ -1028,6 +1032,7 @@ function renderBids() {
       state.selectedSectionId = "";
       await loadSelectedBidSections(true);
       await loadMatrix(true);
+      if (state.activeView === "analysis") await loadAnalysis(true);
       renderBids();
     }));
     row.append(actions);
@@ -1039,6 +1044,164 @@ function renderBids() {
     state.selectedSectionId = "";
     renderSectionEditor();
     container.append(element("p", "尚未保存目录版本。通过要求闸门后可生成。", "empty-list"));
+  }
+}
+
+const scoringGapLabels = {
+  missing_material: "缺材料", unlinked: "未映射章节", section_empty: "章节待写",
+  no_evidence: "缺企业材料", drafted: "已起草",
+};
+const scoringGapTones = {
+  missing_material: "bad", unlinked: "warn", section_empty: "warn", no_evidence: "warn", drafted: "ok",
+};
+const riskStatusTones = {
+  matched: "ok", responded: "ok", expired_material: "bad", missing: "bad", pending: "warn",
+};
+const analysisCategoryLabels = {
+  qualification: "资格", rejection: "废标", scoring: "评分", commercial: "商务", technical: "技术",
+};
+const gapPriorityLabels = { high: "高", medium: "中", low: "低" };
+
+function analysisTag(text, tone = "") {
+  return element("span", text, `analysis-tag${tone ? ` ${tone}` : ""}`);
+}
+
+function analysisDetail(parent, label, lines) {
+  const items = (lines || []).filter(Boolean);
+  if (!items.length) return;
+  const box = element("div", "", "analysis-detail");
+  box.append(element("div", label, "muted"));
+  const ul = element("ul");
+  for (const line of items) ul.append(element("li", String(line)));
+  box.append(ul);
+  parent.append(box);
+}
+
+async function loadAnalysis(quiet = false) {
+  const projectId = state.projectId;
+  const bidId = state.selectedBidId;
+  if (!projectId) return;
+  if (!bidId) {
+    state.analysis = null;
+    state.analysisBidId = "";
+    renderAnalysis();
+    return;
+  }
+  const serial = ++state.analysisSerial;
+  const [scoring, risk, gaps] = await Promise.all([
+    api.request(`/v1/bid-versions/${bidId}/scoring-analysis`),
+    api.request(`/v1/bid-versions/${bidId}/risk-checklist`),
+    api.request(`/v1/bid-versions/${bidId}/material-gaps`),
+  ]);
+  if (projectId !== state.projectId || bidId !== state.selectedBidId || serial !== state.analysisSerial) return;
+  state.analysis = { bidId, scoring, risk, gaps };
+  state.analysisBidId = bidId;
+  renderAnalysis();
+  if (!quiet) notify("投标分析已刷新");
+}
+
+function renderAnalysis() {
+  const scoringBox = $("scoringItems");
+  const riskBox = $("riskItems");
+  const gapBox = $("gapItems");
+  const assetGapBox = $("assetGapList");
+  if (!scoringBox || !riskBox || !gapBox) return;
+  scoringBox.replaceChildren();
+  riskBox.replaceChildren();
+  gapBox.replaceChildren();
+  assetGapBox?.replaceChildren();
+  const analysis = state.analysis;
+  if (!analysis) {
+    $("analysisInfo").textContent = "请先在「闸门与目录」生成并选用一个目录版本，再查看投标分析。";
+    $("scoringSummary").textContent = "";
+    $("riskSummary").textContent = "";
+    $("gapsSummary").textContent = "";
+    return;
+  }
+  $("analysisInfo").textContent = `当前版本 ${analysis.bidId} · 数据来自要求清单、响应矩阵与项目关联企业资产。`;
+
+  const scoring = analysis.scoring;
+  const s = scoring.summary || {};
+  const scoringSource = s.source === "parsed_table" ? "评分表结构化解析" : "要求清单";
+  const groupNote = (s.group_count || 0) > 1 ? ` · 共 ${s.group_count} 张评分表` : "";
+  $("scoringSummary").textContent = `${scoringSource}${groupNote} · 共 ${s.total_items || 0} 项评分 · 可识别分值 ${s.total_score || 0} 分 · 已映射章节 ${s.covered_sections || 0} · 已起草 ${s.drafted_sections || 0} · 待处理 ${s.open_items || 0}`;
+  if (!scoring.items?.length) {
+    scoringBox.append(element("p", "未从评分表或要求清单中解析到评分项。", "empty-list"));
+  }
+  for (const item of scoring.items || []) {
+    const row = element("article", "", "analysis-item");
+    const head = element("div", "", "analysis-item-head");
+    head.append(element("div", item.title, "analysis-title"));
+    const meta = element("div", "", "analysis-meta");
+    meta.append(analysisTag(item.max_score == null ? "分值未识别" : `满分 ${item.max_score} 分`));
+    meta.append(analysisTag(scoringGapLabels[item.gap_status] || item.gap_status, scoringGapTones[item.gap_status] || ""));
+    if (item.group) meta.append(analysisTag(item.group));
+    if (item.dimension) meta.append(analysisTag(item.dimension));
+    if (item.section_title) meta.append(analysisTag(`章节：${item.section_title}`));
+    head.append(meta);
+    row.append(head);
+    const tierLines = (item.tiers || []).map((tier) => `${tier.kind === "deduct" ? "扣分" : "得分"} ${tier.score} 分：${tier.condition}`);
+    analysisDetail(row, "评分档次／条件", tierLines);
+    analysisDetail(row, "所需证明材料", item.proof_requirements || []);
+    analysisDetail(row, "已匹配企业材料", (item.asset_matches || []).map((asset) => `${asset.title}${asset.expires_on ? `（有效期至 ${asset.expires_on}）` : ""}`));
+    analysisDetail(row, "过期材料", (item.expired_matches || []).map((asset) => `${asset.title}（已过期 ${asset.expires_on || ""}）`));
+    analysisDetail(row, "缺口／待办", [...(item.missing_materials || []), item.todo].filter(Boolean));
+    if (item.criteria_raw) analysisDetail(row, "评分原文", [item.criteria_raw]);
+    scoringBox.append(row);
+  }
+
+  const risk = analysis.risk;
+  const r = risk.summary || {};
+  const rc = r.by_category || {};
+  $("riskSummary").textContent = `共 ${r.total || 0} 条 · 资格 ${rc.qualification || 0}／废标 ${rc.rejection || 0} · 已匹配 ${r.matched_items || 0} · 待处理 ${r.open_items || 0}`;
+  if (!risk.items?.length) {
+    riskBox.append(element("p", "当前要求清单中没有资格或废标条款。", "empty-list"));
+  }
+  for (const item of risk.items || []) {
+    const row = element("article", "", `analysis-item${item.status === "missing" || item.status === "expired_material" ? " gap-high" : ""}`);
+    const head = element("div", "", "analysis-item-head");
+    head.append(element("div", item.title, "analysis-title"));
+    const meta = element("div", "", "analysis-meta");
+    meta.append(analysisTag(analysisCategoryLabels[item.category] || item.category));
+    meta.append(analysisTag(item.status_label || item.status, riskStatusTones[item.status] || ""));
+    if (item.section_title) meta.append(analysisTag(`章节：${item.section_title}`));
+    head.append(meta);
+    row.append(head);
+    analysisDetail(row, "所需材料", item.required_materials || []);
+    analysisDetail(row, "已匹配材料", (item.matched_assets || []).map((asset) => asset.title));
+    analysisDetail(row, "过期材料", (item.expired_assets || []).map((asset) => `${asset.title}（${asset.expires_on || "已过期"}）`));
+    analysisDetail(row, "原文", [item.raw_text]);
+    analysisDetail(row, "建议动作", [item.action]);
+    riskBox.append(row);
+  }
+
+  const gaps = analysis.gaps;
+  const g = gaps.summary || {};
+  const gp = g.by_priority || {};
+  $("gapsSummary").textContent = `共 ${g.total || 0} 项缺口（高 ${gp.high || 0}／中 ${gp.medium || 0}／低 ${gp.low || 0}）· 过期资产 ${g.asset_gap_count || 0} 项`;
+  if (!gaps.gaps?.length) {
+    gapBox.append(element("p", "当前没有识别到材料缺口。", "empty-list"));
+  }
+  for (const gap of gaps.gaps || []) {
+    const row = element("article", "", `analysis-item${gap.priority === "high" ? " gap-high" : gap.priority === "medium" ? " gap-medium" : ""}`);
+    const head = element("div", "", "analysis-item-head");
+    head.append(element("div", gap.title, "analysis-title"));
+    const meta = element("div", "", "analysis-meta");
+    meta.append(analysisTag(analysisCategoryLabels[gap.category] || gap.category));
+    meta.append(analysisTag(`优先级 ${gapPriorityLabels[gap.priority] || gap.priority}`, gap.priority === "high" ? "bad" : gap.priority === "medium" ? "warn" : ""));
+    if (gap.section_title) meta.append(analysisTag(`章节：${gap.section_title}`));
+    head.append(meta);
+    row.append(head);
+    analysisDetail(row, "缺口原因", gap.reasons || []);
+    analysisDetail(row, "已匹配材料", (gap.asset_matches || []).map((asset) => asset.title));
+    analysisDetail(row, "建议动作", [gap.todo]);
+    gapBox.append(row);
+  }
+  for (const asset of gaps.asset_gaps || []) {
+    const row = element("article", "", "analysis-item gap-high");
+    row.append(element("div", `${asset.title}（${asset.status}${asset.expires_on ? ` · ${asset.expires_on}` : ""}）`, "analysis-title"));
+    analysisDetail(row, "说明", asset.reasons || []);
+    assetGapBox.append(row);
   }
 }
 
@@ -1626,6 +1789,7 @@ $("createAsset").addEventListener("click", async () => {
   finally { $("createAsset").disabled = !canEdit(); }
 });
 $("reloadBids").addEventListener("click", () => loadPipeline(true).catch(handleError));
+$("reloadAnalysis")?.addEventListener("click", () => loadAnalysis(false).catch(handleError));
 $("reloadSections").addEventListener("click", () => {
   if (state.selectedSectionId) unsavedSections.delete(state.selectedSectionId);
   loadSelectedBidSections(false).catch(handleError);

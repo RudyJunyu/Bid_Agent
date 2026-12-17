@@ -1,0 +1,161 @@
+{
+  "sample": "02-anhui-shuili-wenxianxitong.pdf",
+  "baseline_slug": "02-anhui-goods",
+  "source": "公开招标文件示范文本（货物类）；仅评测用",
+  "annotated_at": "2026-12-17",
+  "notes": "黄金字段来自投标邀请、投标人须知前附表、21.2/23.1 条与第四章评分细则可见条款；非穷尽标注。本项目共 2 包，评分项按两包合并标注（同一评分内容只列一条）。招标公告未随文件提供，开标时间／截止时间因此不标注。",
+  "overview": [
+    {
+      "id": "project_name",
+      "field_keys": ["project_name"],
+      "must_contain_any": ["安徽水利水电职业技术学院文献管理系统升级"]
+    },
+    {
+      "id": "project_code",
+      "field_keys": ["project_code"],
+      "must_contain_any": ["2024BFAHZ01300"]
+    },
+    {
+      "id": "buyer_name",
+      "field_keys": ["buyer_name"],
+      "must_contain_any": ["安徽水利水电职业技术学院"]
+    },
+    {
+      "id": "agency_name",
+      "field_keys": ["agency_name"],
+      "must_contain_any": ["安徽省政府采购中心"]
+    },
+    {
+      "id": "budget",
+      "field_keys": ["budget_text"],
+      "must_contain_any": ["50 万元", "50万元"]
+    },
+    {
+      "id": "procurement_method",
+      "field_keys": ["procurement_method"],
+      "must_contain_any": ["公开招标", "综合评分法"]
+    },
+    {
+      "id": "joint_venture",
+      "field_keys": ["joint_venture"],
+      "must_contain_any": ["不采用", "否"]
+    },
+    {
+      "id": "project_category",
+      "field_keys": ["project_category", "budget_text"],
+      "must_contain_any": ["政府采购货物", "货物"],
+      "optional": true
+    }
+  ],
+  "qualification_clauses": [
+    {
+      "id": "gov_procurement_law_22",
+      "must_contain_any": ["第二十二条"]
+    },
+    {
+      "id": "credit_china_restriction",
+      "categories": ["qualification", "rejection"],
+      "must_contain_any": ["信用中国", "失信被执行人", "重大税收违法"]
+    },
+    {
+      "id": "no_major_violation_record",
+      "must_contain_any": ["无重大违法记录", "重大违法记录"]
+    }
+  ],
+  "rejection_clauses": [
+    {
+      "id": "signature_seal_missing",
+      "must_contain_any": ["未按照招标文件规定要求签署、盖章", "签署、盖章"]
+    },
+    {
+      "id": "qualification_not_met",
+      "must_contain_any": ["不具备招标文件中规定的资格要求", "资格要求"]
+    },
+    {
+      "id": "price_over_cap",
+      "must_contain_any": ["报价超过", "预算金额或者最高限价", "最高限价"]
+    },
+    {
+      "id": "unacceptable_conditions",
+      "must_contain_any": ["采购人不能接受的附加条件", "附加条件"]
+    },
+    {
+      "id": "partial_package_response",
+      "must_contain_any": ["仅响应所投包别中的部分内容", "部分内容"]
+    },
+    {
+      "id": "unmarked_params_fail",
+      "must_contain_any": ["无标识项参数", "不满足投标无效"]
+    },
+    {
+      "id": "insufficient_suppliers_void",
+      "must_contain_any": ["不足规定数量", "不足3 家", "不足3家"]
+    },
+    {
+      "id": "price_over_budget_void",
+      "must_contain_any": ["均超过了采购预算", "采购预算"]
+    }
+  ],
+  "scoring_items": [
+    {
+      "id": "tech_params_pkg1",
+      "score": 30,
+      "must_contain_any": ["技术参数及要求", "标注★的技术参数"]
+    },
+    {
+      "id": "security_integration_qualification",
+      "score": 4,
+      "must_contain_any": ["信息系统安全集成服务", "履约实力"]
+    },
+    {
+      "id": "energy_saving",
+      "score": 9,
+      "must_contain_any": ["产品节能降耗能力", "节能产品认证", "节能降耗"]
+    },
+    {
+      "id": "performance_pkg1",
+      "score": 6,
+      "must_contain_any": ["自助借还书机供货业绩", "供货业绩"]
+    },
+    {
+      "id": "staffing",
+      "score": 6,
+      "must_contain_any": ["人员配备", "系统集成项目管理工程师"]
+    },
+    {
+      "id": "implementation_plan",
+      "score": 10,
+      "must_contain_any": ["项目实施方案", "施工保障措施"]
+    },
+    {
+      "id": "after_sales_pkg1",
+      "score": 5,
+      "must_contain_any": ["售后服务能力", "售后服务承诺及保障措施"]
+    },
+    {
+      "id": "star_clauses_pkg2",
+      "score": 45,
+      "must_contain_any": ["★项条款响应情况", "★项条款", "标注“★”的条款"]
+    },
+    {
+      "id": "related_performance_capability",
+      "score": 13,
+      "must_contain_any": ["相关履约能力", "计算机软件著作权登记证书", "信息系统安全等级保护备案"]
+    },
+    {
+      "id": "performance_pkg2",
+      "score": 6,
+      "must_contain_any": ["智慧管理平台类供货业绩", "图书（或文献）智慧管理平台", "文献）智慧管理平台"]
+    },
+    {
+      "id": "technical_and_after_sales_plan_pkg2",
+      "score": 6,
+      "must_contain_any": ["技术服务方案和售后服务方案", "技术服务方案", "售后服务方案"]
+    },
+    {
+      "id": "price_score",
+      "score": 30,
+      "must_contain_any": ["价格分", "低价优先法"]
+    }
+  ]
+}

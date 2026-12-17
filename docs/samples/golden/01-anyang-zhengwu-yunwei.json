@@ -1,5 +1,6 @@
 {
   "sample": "01-anyang-zhengwu-yunwei.pdf",
+  "baseline_slug": "01-anyang-service",
   "source": "河南省政府采购网公开 PDF；仅评测用",
   "annotated_at": "2026-11-03",
   "notes": "黄金字段来自招标公告与须知可见条款；非穷尽标注。资格／废标以条款语义命中计召回，不要求标题完全一致。",

@@ -131,6 +131,10 @@ def transaction(db_path=DB_PATH, *, immediate=False):
         connection = sqlite3.connect(db_path, timeout=30)
         connection.row_factory = sqlite3.Row
         connection.execute('PRAGMA foreign_keys=ON')
+        # Some Windows hosts cannot create SQLite temp files (large ORDER BY /
+        # big TEXT columns then fail with "unable to open database file"); keeping
+        # the temp store in memory avoids the OS temp directory entirely.
+        connection.execute('PRAGMA temp_store=MEMORY')
         try:
             if immediate:
                 connection.execute('BEGIN IMMEDIATE')

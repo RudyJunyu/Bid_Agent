@@ -36,6 +36,7 @@
           <button type="button" data-view="requirements">要求清单</button>
           <button type="button" data-view="outline">闸门与目录</button>
           <button type="button" data-view="sections">正文与矩阵</button>
+          <button type="button" data-view="analysis">投标分析</button>
           <button type="button" data-view="review">合规审查</button>
           <button type="button" data-view="export">导出</button>
           <button type="button" data-view="assets">企业资产</button>
@@ -207,6 +208,27 @@
           </div>
           <div id="matrixMissing" class="matrix-missing"></div>
           <div id="matrixRows" class="matrix-rows"></div>
+        </section>
+        <section id="analysisPanel" class="card" hidden>
+          <div class="section-heading">
+            <div>
+              <h2>投标分析</h2>
+              <p id="analysisInfo" class="muted">按当前目录版本汇总评分表拆解、资格／废标风险清单与材料缺口；数据来自要求清单、响应矩阵与已关联企业资产。</p>
+            </div>
+            <div class="actions">
+              <button id="reloadAnalysis" type="button">刷新分析</button>
+            </div>
+          </div>
+          <h3 class="analysis-heading">评分表拆解</h3>
+          <p id="scoringSummary" class="muted"></p>
+          <div id="scoringItems" class="analysis-list"></div>
+          <h3 class="analysis-heading">资格与废标风险清单</h3>
+          <p id="riskSummary" class="muted"></p>
+          <div id="riskItems" class="analysis-list"></div>
+          <h3 class="analysis-heading">材料缺口清单</h3>
+          <p id="gapsSummary" class="muted"></p>
+          <div id="gapItems" class="analysis-list"></div>
+          <div id="assetGapList" class="analysis-list"></div>
         </section>
         <section id="reviewPanel" class="card" hidden>
           <div class="section-heading">

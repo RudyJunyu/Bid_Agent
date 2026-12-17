@@ -1479,3 +1479,21 @@ import('data:text/javascript;base64,{encoded}').then((mod) => {{
     assert cases['summary'] == {'response_summary': '新摘要'}
     assert cases['status'] == {'response_status': 'responded'}
     assert cases['unchanged'] == {}
+
+
+def test_workspace_matrix_dom_state_contract():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js 不可用，跳过工作台矩阵状态 DOM 模拟测试')
+    root = Path(__file__).resolve().parents[1]
+    script = root / 'tests' / 'workspace_matrix_dom.test.mjs'
+    result = subprocess.run(
+        [node, str(script)],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+    assert payload['ok'] is True

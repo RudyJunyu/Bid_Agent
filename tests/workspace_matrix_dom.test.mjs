@@ -1,0 +1,397 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const webDir = path.join(root, "frontend", "web");
+
+class FakeElement {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.children = [];
+    this.parent = null;
+    this._text = "";
+    this.className = "";
+    this.id = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.placeholder = "";
+    this.type = "";
+    this.href = "";
+    this.download = "";
+    this.dataset = {};
+    this.style = {};
+    this.listeners = new Map();
+    this._value = undefined;
+    this.selected = false;
+    this.classList = { toggle() {}, add() {}, remove() {} };
+  }
+
+  get textContent() {
+    return this._text + this.children.map((child) => child.textContent).join("");
+  }
+
+  set textContent(value) {
+    this._text = String(value ?? "");
+    this.children = [];
+  }
+
+  get value() {
+    if (this.tagName === "SELECT") {
+      if (this._value !== undefined) return this._value;
+      const selected = this.children.find((child) => child.tagName === "OPTION" && child.selected);
+      return selected ? String(selected.value ?? "") : "";
+    }
+    return this._value !== undefined ? this._value : this._text;
+  }
+
+  set value(value) {
+    const next = String(value ?? "");
+    if (this.tagName === "SELECT") {
+      let found = false;
+      for (const child of this.children) {
+        if (child.tagName !== "OPTION") continue;
+        const match = String(child.value ?? "") === next;
+        child.selected = match;
+        if (match) found = true;
+      }
+      this._value = found ? next : "";
+      return;
+    }
+    this._value = next;
+  }
+
+  append(...nodes) {
+    for (const node of nodes) {
+      if (node === null || node === undefined) continue;
+      if (typeof node === "string") {
+        this._text += node;
+        continue;
+      }
+      node.parent = this;
+      this.children.push(node);
+      if (this.tagName === "SELECT" && node.tagName === "OPTION" && node.selected && this._value === undefined) {
+        this._value = String(node.value ?? "");
+      }
+    }
+  }
+
+  add(...nodes) {
+    this.append(...nodes);
+  }
+
+  replaceChildren(...nodes) {
+    this.children = [];
+    this._text = "";
+    if (this.tagName === "SELECT") this._value = undefined;
+    this.append(...nodes);
+  }
+
+  addEventListener(type, handler) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(handler);
+  }
+
+  dispatch(type) {
+    let result;
+    for (const handler of this.listeners.get(type) || []) result = handler({ target: this });
+    return result;
+  }
+
+  click() {
+    let result;
+    for (const handler of this.listeners.get("click") || []) result = handler({ target: this });
+    return result;
+  }
+
+  setAttribute() {}
+  removeAttribute() {}
+  hasAttribute() { return false; }
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+  closest() { return null; }
+  scrollIntoView() {}
+}
+
+const elements = new Map();
+const fakeDocument = {
+  hidden: false,
+  getElementById(id) {
+    if (!elements.has(id)) {
+      const node = new FakeElement("div");
+      node.id = id;
+      elements.set(id, node);
+    }
+    return elements.get(id);
+  },
+  createElement(tag) { return new FakeElement(tag); },
+  querySelectorAll() { return []; },
+  querySelector() { return null; },
+};
+
+const storage = new Map();
+globalThis.document = fakeDocument;
+globalThis.window = { confirm: () => true };
+globalThis.location = { origin: "http://workspace.test" };
+globalThis.localStorage = {
+  getItem: (key) => storage.get(key) ?? null,
+  setItem: (key, value) => storage.set(key, String(value)),
+};
+globalThis.setTimeout = () => 0;
+globalThis.clearTimeout = () => {};
+globalThis.setInterval = () => 0;
+globalThis.Option = class Option extends FakeElement {
+  constructor(text, value) {
+    super("option");
+    this.textContent = text;
+    this.value = value;
+  }
+};
+
+const requests = [];
+let failNextPatch = false;
+let handler = (pathname, method) => {
+  if (pathname === "/auth/status") return { enabled: false, oidc: false };
+  if (pathname === "/auth/me") return { user: { username: "tester", is_admin: true } };
+  if (pathname === "/v1/projects") return { projects: [] };
+  if (pathname === "/v1/operator-settings") {
+    return { rpo_hours: 24, rto_hours: 4, approval_levels: 1, cutover_note: "", object_store: "local" };
+  }
+  throw new Error(`未预期的请求 ${method} ${pathname}`);
+};
+
+globalThis.fetch = async (url, options = {}) => {
+  const pathname = String(url).replace("http://workspace.test/api", "");
+  const method = options.method || "GET";
+  const body = typeof options.body === "string" && options.body ? JSON.parse(options.body) : null;
+  requests.push({ pathname, method, body });
+  if (method === "PATCH" && failNextPatch) {
+    failNextPatch = false;
+    return {
+      ok: false,
+      status: 500,
+      text: async () => JSON.stringify({ detail: "模拟保存失败" }),
+    };
+  }
+  const payload = await handler(pathname, method, body);
+  return {
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify(payload),
+  };
+};
+
+// Copy the browser ES modules to a temporary directory as .mjs so Node can
+// import them regardless of package.json module detection settings.
+const tempDir = fs.mkdtempSync(path.join(root, ".tmp-workspace-matrix-"));
+const copyModule = (name, targetName, extra = "") => {
+  const source = fs.readFileSync(path.join(webDir, name), "utf-8")
+    .replaceAll('"./api.js"', '"./api.mjs"')
+    .replaceAll('"./matrix-patch.js"', '"./matrix-patch.mjs"')
+    .replaceAll('"./legacy-session.js"', '"./legacy-session.mjs"');
+  fs.writeFileSync(path.join(tempDir, targetName), source + extra, "utf-8");
+};
+copyModule("api.js", "api.mjs");
+copyModule("matrix-patch.js", "matrix-patch.mjs");
+copyModule(
+  "workspace.js",
+  "workspace.mjs",
+  "\nexport { state, matrixDrafts, renderMatrix, renderBids, loadMatrix, selectBidVersion };\n",
+);
+
+try {
+  const workspace = await import(pathToFileURL(path.join(tempDir, "workspace.mjs")).href);
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    if (requests.some((item) => item.pathname === "/v1/operator-settings")) break;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  const { state, matrixDrafts, renderMatrix, renderBids, loadMatrix, selectBidVersion } = workspace;
+  const byId = (id) => fakeDocument.getElementById(id);
+  const descendants = (node, predicate, found = []) => {
+    if (predicate(node)) found.push(node);
+    for (const child of node.children || []) descendants(child, predicate, found);
+    return found;
+  };
+  const textareas = (card) => descendants(card, (node) => node.tagName === "TEXTAREA");
+  const saveButton = (card) => descendants(card, (node) => node.tagName === "BUTTON" && node.textContent === "保存")[0];
+  const cardFor = (title) => byId("matrixRows").children.find((card) => card.children[0]?.textContent.includes(title));
+  const input = (node, value) => { node.value = value; node.dispatch("input"); };
+  const patchRequests = () => requests.filter((item) => item.method === "PATCH" && item.pathname.startsWith("/v1/requirement-responses/"));
+  const clone = (value) => JSON.parse(JSON.stringify(value));
+
+  const sectionsA = [
+    { id: "sA1", title: "业绩", level: 2 },
+    { id: "sA2", title: "商务", level: 2 },
+  ];
+  const sectionsB = [{ id: "sB1", title: "B章节", level: 2 }];
+  const baseRow = (id, bid, title, sectionId, summary) => ({
+    id,
+    bid_version_id: bid,
+    requirement_title: title,
+    requirement_category: "scoring",
+    requirement_raw_text: title,
+    response_status: "drafted",
+    section_id: sectionId,
+    section_title: sectionId,
+    response_summary: summary,
+    notes: "",
+    is_mandatory: true,
+    missing_materials: [],
+    section_link_warning: "",
+  });
+  const rowsByBid = {
+    A: [
+      baseRow("A1", "A", "A1业绩", "sA1", "原摘要A1"),
+      baseRow("A2", "A", "A2价格", "sA2", "原摘要A2"),
+      baseRow("A3", "A", "A3服务", "sA2", "原摘要A3"),
+    ],
+    B: [baseRow("B1", "B", "B1响应", "sB1", "B摘要")],
+  };
+  handler = (pathname, method, body) => {
+    if (pathname === "/v1/bid-versions/A/response-matrix" || pathname === "/v1/bid-versions/B/response-matrix") {
+      const bid = pathname.split("/")[3];
+      const rows = rowsByBid[bid];
+      return {
+        bid_version_id: bid,
+        rows: clone(rows),
+        summary: { total: rows.length, mandatory_open: 0, mandatory_total: rows.length, coverage_rate: 0 },
+        missing_materials: [],
+        warnings: [],
+      };
+    }
+    if (pathname.startsWith("/v1/bid-versions/") && method === "GET") {
+      const bid = pathname.split("/")[3];
+      return {
+        id: bid,
+        outline_markdown: "",
+        content_stats: { filled: 0, total: 2 },
+        score_coverage: { coverage_rate: 0 },
+        sections: clone(bid === "A" ? sectionsA : sectionsB),
+      };
+    }
+    const patchMatch = pathname.match(/^\/v1\/requirement-responses\/(.+)$/);
+    if (patchMatch && method === "PATCH") {
+      const rowId = patchMatch[1];
+      const bid = rowId.startsWith("A") ? "A" : "B";
+      const row = rowsByBid[bid].find((item) => item.id === rowId);
+      assert.ok(row, `未找到服务端响应行 ${rowId}`);
+      if (body.response_status !== undefined) row.response_status = body.response_status;
+      if (body.clear_section) row.section_id = null;
+      else if (body.section_id !== undefined) row.section_id = body.section_id;
+      if (body.response_summary !== undefined) row.response_summary = body.response_summary;
+      if (body.notes !== undefined) row.notes = body.notes;
+      return { row: clone(row), summary: { total: rowsByBid[bid].length } };
+    }
+    throw new Error(`未预期的请求 ${method} ${pathname}`);
+  };
+
+  state.user = { username: "tester", is_admin: true };
+  state.projects = [{ id: "p1", project_name: "P1", access_role: "owner" }];
+  state.projectId = "p1";
+  state.selectedBidId = "A";
+  state.bidVersions = [{ id: "A", title: "标书A" }, { id: "B", title: "标书B" }];
+  state.selectedSections = clone(sectionsA);
+  state.matrixRows = clone(rowsByBid.A);
+  state.matrixBidId = "A";
+  state.matrixSummary = { total: 3, mandatory_open: 0, mandatory_total: 3, coverage_rate: 0 };
+  state.matrixMissing = [];
+  state.matrixError = "";
+  renderBids();
+  renderMatrix();
+
+  // 1) 编辑后恢复原值：草稿解除，保存不发请求。
+  let cardA1 = cardFor("A1业绩");
+  let [summaryA1, notesA1] = textareas(cardA1);
+  input(notesA1, "临时备注");
+  assert.equal(matrixDrafts.hasForBid("p1", "A"), true);
+  input(notesA1, "");
+  assert.equal(matrixDrafts.hasForBid("p1", "A"), false);
+  const beforeEmptySave = patchRequests().length;
+  await saveButton(cardA1).click();
+  assert.equal(patchRequests().length, beforeEmptySave);
+  assert.match(byId("notice").textContent, /没有需要保存的修改/);
+
+  // 2) 切换标书版本：旧行退出页面，旧保存事件禁止写错版本。
+  const staleA1Save = saveButton(cardA1);
+  state.selectedSections = clone(sectionsA);
+  const bidBPanel = byId("bidVersions");
+  const selectB = descendants(bidBPanel, (node) => node.tagName === "BUTTON" && node.textContent === "选用")[0];
+  assert.ok(selectB, "应找到切换 B 版本的选用按钮");
+  await selectB.click();
+  assert.equal(state.selectedBidId, "B");
+  assert.equal(state.matrixBidId, "B");
+  assert.equal(byId("matrixRows").textContent.includes("A1业绩"), false);
+  assert.equal(byId("matrixRows").textContent.includes("B1响应"), true);
+  const beforeStaleSave = patchRequests().length;
+  await staleA1Save.click();
+  assert.equal(patchRequests().length, beforeStaleSave);
+  assert.match(byId("notice").textContent, /已阻止保存旧版响应行/);
+
+  // 3) 多行草稿：保存一行不清除其他行输入；后台刷新不覆盖草稿。
+  state.selectedSections = clone(sectionsB);
+  let cardB1 = cardFor("B1响应");
+  let [, notesB1] = textareas(cardB1);
+  input(notesB1, "B新备注");
+  await saveButton(cardB1).click();
+  const bPatches = patchRequests();
+  assert.equal(bPatches.at(-1).pathname, "/v1/requirement-responses/B1");
+  assert.deepEqual(bPatches.at(-1).body, { notes: "B新备注" });
+
+  await selectBidVersion("A");
+  state.selectedSections = clone(sectionsA);
+  renderMatrix();
+  cardA1 = cardFor("A1业绩");
+  const cardA2 = cardFor("A2价格");
+  const cardA3 = cardFor("A3服务");
+  input(textareas(cardA1)[1], "one");
+  input(textareas(cardA2)[1], "two");
+  input(textareas(cardA3)[1], "three");
+  const beforeSaveOne = patchRequests().length;
+  await saveButton(cardA1).click();
+  assert.equal(patchRequests().length, beforeSaveOne + 1);
+  assert.equal(patchRequests().at(-1).pathname, "/v1/requirement-responses/A1");
+  assert.equal(textareas(cardFor("A1业绩"))[1].value, "one");
+  assert.equal(textareas(cardFor("A2价格"))[1].value, "two");
+  assert.equal(textareas(cardFor("A3服务"))[1].value, "three");
+
+  await loadMatrix(true, "p1", "A");
+  assert.equal(textareas(cardFor("A1业绩"))[1].value, "one");
+  assert.equal(textareas(cardFor("A2价格"))[1].value, "two");
+  assert.equal(textareas(cardFor("A3服务"))[1].value, "three");
+
+  // 4) 保存失败保留输入与草稿，可再次提交。
+  failNextPatch = true;
+  const failedCardA2 = cardFor("A2价格");
+  input(textareas(failedCardA2)[1], "two-retry");
+  const beforeFailure = patchRequests().length;
+  await saveButton(failedCardA2).click();
+  assert.equal(patchRequests().length, beforeFailure + 1);
+  assert.match(byId("notice").textContent, /模拟保存失败/);
+  assert.equal(textareas(cardFor("A2价格"))[1].value, "two-retry");
+  assert.equal(matrixDrafts.get("p1", "A", "A2").notes, "two-retry");
+  await saveButton(cardFor("A2价格")).click();
+  assert.equal(patchRequests().length, beforeFailure + 2);
+  assert.equal(textareas(cardFor("A2价格"))[1].value, "two-retry");
+  assert.equal(textareas(cardFor("A3服务"))[1].value, "three");
+
+  // 5) 未保存草稿随版本隔离：切走保留提示，切回恢复输入。
+  const beforeSwitch = requests.length;
+  await selectBidVersion("B");
+  assert.equal(state.selectedBidId, "B");
+  assert.equal(state.matrixBidId, "B");
+  assert.match(byId("notice").textContent, /已保留「标书A」的未保存矩阵草稿/);
+  assert.equal(byId("matrixRows").textContent.includes("B1响应"), true);
+  assert.equal(byId("matrixRows").textContent.includes("A3服务"), false);
+  await selectBidVersion("A");
+  state.selectedSections = clone(sectionsA);
+  renderMatrix();
+  assert.equal(textareas(cardFor("A3服务"))[1].value, "three");
+  assert.ok(requests.length > beforeSwitch);
+
+  console.log(JSON.stringify({ ok: true, patches: patchRequests().length }));
+} finally {
+  fs.rmSync(tempDir, { recursive: true, force: true });
+}

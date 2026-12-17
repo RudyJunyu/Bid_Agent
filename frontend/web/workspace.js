@@ -1,5 +1,5 @@
 import { ApiClient } from "./api.js";
-import { buildMatrixPatch } from "./matrix-patch.js";
+import { buildMatrixPatch, MatrixDraftStore, matrixRowValues } from "./matrix-patch.js";
 
 const api = new ApiClient();
 const $ = (id) => document.getElementById(id);
@@ -7,7 +7,7 @@ const state = {
   user: null, auth: false, projects: [], documents: [], jobs: [], projectId: "", selectedJob: "",
   result: null, refreshing: false, requirements: [], requirementsVersionId: "", requirementCategory: "overview",
   stages: [], bidVersions: [], selectedBidId: "", selectedSections: [], selectedSectionId: "",
-  matrixRows: [], matrixSummary: null, matrixMissing: [], findings: [], reviewReadiness: null,
+  matrixRows: [], matrixSummary: null, matrixMissing: [], matrixBidId: "", findings: [], reviewReadiness: null,
   reviewRuns: [], auditLogs: [], findingFilter: "open", projectAssets: [], expiredAssets: [], exports: [],
   activeView: "source", refreshSerial: 0, requirementsSerial: 0, pipelineSerial: 0, eventCursor: 0,
   templatesLoaded: false, matrixError: "",
@@ -53,7 +53,7 @@ const matrixStatusLabels = {
 };
 let noticeTimer;
 const unsavedSections = new Map();
-let matrixDirty = false;
+const matrixDrafts = new MatrixDraftStore();
 
 function sectionSkipReasonSummary(result) {
   const items = (result && result.skipped) || [];
@@ -215,6 +215,8 @@ async function selectProject(id) {
     state.matrixRows = [];
     state.matrixSummary = null;
     state.matrixMissing = [];
+    state.matrixBidId = "";
+    state.matrixError = "";
     state.findings = [];
     state.reviewReadiness = null;
     state.reviewRuns = [];
@@ -744,10 +746,12 @@ async function loadPipeline(quiet = false) {
   state.stages = stages.stages || [];
   state.reviewReadiness = stages.review_readiness || findings.readiness || null;
   state.bidVersions = bids.bid_versions || [];
-  if (!state.selectedBidId && state.bidVersions.length) state.selectedBidId = state.bidVersions[0].id;
-  if (state.selectedBidId && !state.bidVersions.some((item) => item.id === state.selectedBidId)) {
-    state.selectedBidId = state.bidVersions[0]?.id || "";
+  let nextBidId = state.selectedBidId;
+  if (!nextBidId && state.bidVersions.length) nextBidId = state.bidVersions[0].id;
+  if (nextBidId && !state.bidVersions.some((item) => item.id === nextBidId)) {
+    nextBidId = state.bidVersions[0]?.id || "";
   }
+  if (nextBidId !== state.selectedBidId) setSelectedBidVersion(nextBidId);
   state.findings = findings.findings || [];
   state.reviewRuns = runs.runs || [];
   state.projectAssets = projectAssets.assets || [];
@@ -925,10 +929,7 @@ function renderAssets() {
 
 async function loadMatrix(quiet = true, projectId = state.projectId, bidId = state.selectedBidId) {
   if (!bidId) {
-    state.matrixRows = [];
-    state.matrixSummary = null;
-    state.matrixMissing = [];
-    state.matrixError = "";
+    clearMatrixView();
     renderMatrix();
     return;
   }
@@ -939,10 +940,14 @@ async function loadMatrix(quiet = true, projectId = state.projectId, bidId = sta
     state.matrixSummary = data.summary || null;
     state.matrixMissing = data.missing_materials || [];
     state.matrixError = "";
+    state.matrixBidId = bidId;
+    matrixDrafts.prune(projectId, bidId, state.matrixRows.map((row) => row.id));
   } catch (error) {
     if (projectId !== state.projectId || bidId !== state.selectedBidId) return;
     if (!quiet) throw error;
-    state.matrixError = "矩阵刷新失败，当前显示上次成功加载的结果。";
+    state.matrixError = state.matrixRows.length
+      ? "矩阵刷新失败，当前显示上次成功加载的结果。"
+      : "矩阵加载失败，请点击「刷新矩阵」重试。";
   }
   renderMatrix();
 }
@@ -1029,12 +1034,7 @@ function renderBids() {
     row.append(element("div", `${item.title} · ${item.id}${rate == null ? "" : ` · 覆盖 ${(Number(rate) * 100).toFixed(0)}%`}${fillLabel}`));
     const actions = element("div", "", "actions");
     actions.append(action(item.id === state.selectedBidId ? "当前版本" : "选用", async () => {
-      state.selectedBidId = item.id;
-      state.selectedSectionId = "";
-      await loadSelectedBidSections(true);
-      await loadMatrix(true);
-      if (state.activeView === "analysis") await loadAnalysis(true);
-      renderBids();
+      await selectBidVersion(item.id);
     }));
     row.append(actions);
     container.append(row);
@@ -1046,6 +1046,43 @@ function renderBids() {
     renderSectionEditor();
     container.append(element("p", "尚未保存目录版本。通过要求闸门后可生成。", "empty-list"));
   }
+}
+
+function clearMatrixView() {
+  state.matrixRows = [];
+  state.matrixSummary = null;
+  state.matrixMissing = [];
+  state.matrixError = "";
+  state.matrixBidId = "";
+}
+
+function setSelectedBidVersion(bidId) {
+  const next = bidId || "";
+  if (next === state.selectedBidId) return false;
+  state.selectedBidId = next;
+  state.selectedSectionId = "";
+  state.selectedSections = [];
+  clearMatrixView();
+  renderSectionEditor();
+  renderMatrix();
+  renderBids();
+  return true;
+}
+
+async function selectBidVersion(bidId) {
+  if (!state.projectId || !bidId) return;
+  const projectId = state.projectId;
+  if (bidId !== state.selectedBidId) {
+    const previousBidId = state.selectedBidId;
+    const keptDrafts = Boolean(previousBidId && matrixDrafts.hasForBid(projectId, previousBidId));
+    const previousLabel = state.bidVersions.find((item) => item.id === previousBidId)?.title || previousBidId;
+    setSelectedBidVersion(bidId);
+    if (keptDrafts) notify(`已保留「${previousLabel}」的未保存矩阵草稿，切回该版本可继续编辑。`);
+  }
+  await loadSelectedBidSections(true, projectId, bidId);
+  await loadMatrix(true, projectId, bidId);
+  if (state.activeView === "analysis") await loadAnalysis(true);
+  if (projectId === state.projectId && bidId === state.selectedBidId) renderBids();
 }
 
 const scoringGapLabels = {
@@ -1537,7 +1574,11 @@ function renderMatrix() {
   const rowsBox = $("matrixRows");
   const missingBox = $("matrixMissing");
   if (!rowsBox || !missingBox) return;
-  if (matrixDirty) return;
+  const projectId = state.projectId;
+  const bidId = state.selectedBidId;
+  if (bidId && state.matrixBidId && state.matrixBidId !== bidId) {
+    clearMatrixView();
+  }
   rowsBox.replaceChildren();
   missingBox.replaceChildren();
   $("rebuildMatrix").disabled = !canEdit() || !state.selectedBidId;
@@ -1567,6 +1608,7 @@ function renderMatrix() {
     return;
   }
   for (const row of state.matrixRows) {
+    if (row.bid_version_id && row.bid_version_id !== bidId) continue;
     const card = element("article", "", `matrix-item${row.is_mandatory ? " mandatory" : ""}`);
     card.append(element("div", row.requirement_title || "要求", "matrix-title"));
     const meta = element("div", "", "matrix-meta");
@@ -1582,13 +1624,16 @@ function renderMatrix() {
       card.append(element("div", `待补：${row.missing_materials.join("；")}`, "muted"));
     }
     if (canEdit()) {
+      const rowBidId = row.bid_version_id || bidId;
+      const draft = matrixDrafts.get(projectId, bidId, row.id);
+      const values = draft || matrixRowValues(row);
       const statusSelect = document.createElement("select");
       statusSelect.className = "matrix-select";
       for (const [value, label] of Object.entries(matrixStatusLabels)) {
         const option = document.createElement("option");
         option.value = value;
         option.textContent = label;
-        if (value === row.response_status) option.selected = true;
+        if (value === values.status) option.selected = true;
         statusSelect.append(option);
       }
       const sectionSelect = document.createElement("select");
@@ -1596,50 +1641,66 @@ function renderMatrix() {
       const empty = document.createElement("option");
       empty.value = "";
       empty.textContent = "（不关联章节）";
+      if (!values.sectionId) empty.selected = true;
       sectionSelect.append(empty);
       for (const section of state.selectedSections) {
         const option = document.createElement("option");
         option.value = section.id;
         option.textContent = `${section.title}${section.level > 1 ? "" : ""}`;
-        if (section.id === row.section_id) option.selected = true;
+        if (section.id === values.sectionId) option.selected = true;
         sectionSelect.append(option);
       }
-      const summary = document.createElement("textarea");
-      summary.className = "matrix-notes";
-      summary.placeholder = "响应摘要／响应要点";
-      summary.value = row.response_summary || "";
-      const notes = document.createElement("textarea");
-      notes.className = "matrix-notes";
-      notes.placeholder = "备注／豁免理由";
-      notes.value = row.notes || "";
+      const summaryInput = document.createElement("textarea");
+      summaryInput.className = "matrix-notes";
+      summaryInput.placeholder = "响应摘要／响应要点";
+      summaryInput.value = values.summary || "";
+      const notesInput = document.createElement("textarea");
+      notesInput.className = "matrix-notes";
+      notesInput.placeholder = "备注／豁免理由";
+      notesInput.value = values.notes || "";
       const summaryField = element("label", "响应摘要");
-      summaryField.append(summary);
+      summaryField.append(summaryInput);
       const notesField = element("label", "备注");
-      notesField.append(notes);
-      const markDirty = () => { matrixDirty = true; };
-      statusSelect.addEventListener("change", markDirty);
-      sectionSelect.addEventListener("change", markDirty);
-      summary.addEventListener("input", markDirty);
-      notes.addEventListener("input", markDirty);
+      notesField.append(notesInput);
+      const readValues = () => ({
+        status: statusSelect.value,
+        sectionId: sectionSelect.value,
+        summary: summaryInput.value,
+        notes: notesInput.value,
+      });
+      const updateDraft = () => {
+        matrixDrafts.update(projectId, bidId, row.id, row, readValues());
+      };
+      statusSelect.addEventListener("change", updateDraft);
+      sectionSelect.addEventListener("change", updateDraft);
+      summaryInput.addEventListener("input", updateDraft);
+      notesInput.addEventListener("input", updateDraft);
       const actions = element("div", "", "actions");
       actions.append(action("保存", async () => {
-        const body = buildMatrixPatch(row, {
-          status: statusSelect.value,
-          sectionId: sectionSelect.value,
-          summary: summary.value,
-          notes: notes.value,
-        });
+        if (projectId !== state.projectId || bidId !== state.selectedBidId || rowBidId !== state.selectedBidId) {
+          notify("当前标书版本已切换，已阻止保存旧版响应行", true);
+          return;
+        }
+        if (!state.matrixRows.some((item) => item.id === row.id && (item.bid_version_id || bidId) === state.selectedBidId)) {
+          notify("当前响应矩阵已刷新，该响应行不存在，请重试", true);
+          return;
+        }
+        const nextValues = readValues();
+        const body = buildMatrixPatch(row, nextValues);
         if (!Object.keys(body).length) {
+          matrixDrafts.clear(projectId, bidId, row.id);
           notify("没有需要保存的修改");
           return;
         }
+        matrixDrafts.update(projectId, bidId, row.id, row, nextValues);
         await api.request(`/v1/requirement-responses/${row.id}`, {
           method: "PATCH",
           body,
         });
+        matrixDrafts.clear(projectId, bidId, row.id);
+        if (projectId !== state.projectId || bidId !== state.selectedBidId) return;
         notify("响应矩阵条目已更新");
-        matrixDirty = false;
-        await loadMatrix(false);
+        await loadMatrix(false, projectId, bidId);
       }));
       card.append(statusSelect, sectionSelect, summaryField, notesField, actions);
     }
@@ -1888,18 +1949,24 @@ $("generateEmptySections")?.addEventListener("click", async () => {
   } catch (error) { handleError(error); }
   finally { $("generateEmptySections").disabled = !canEdit() || !state.selectedBidId; }
 });
-$("reloadMatrix").addEventListener("click", () => { matrixDirty = false; loadMatrix(false).catch(handleError); });
+$("reloadMatrix").addEventListener("click", () => { loadMatrix(false).catch(handleError); });
 $("rebuildMatrix").addEventListener("click", async () => {
   if (!state.selectedBidId) return notify("请先选用目录版本", true);
+  const projectId = state.projectId;
+  const bidVersionId = state.selectedBidId;
+  if (matrixDrafts.hasForBid(projectId, bidVersionId) && !window.confirm("当前标书版本有未保存的响应矩阵修改，重建矩阵会丢弃这些草稿。确认继续？")) return;
   $("rebuildMatrix").disabled = true;
   try {
-    const data = await api.request(`/v1/bid-versions/${state.selectedBidId}/response-matrix/rebuild`, {
+    const data = await api.request(`/v1/bid-versions/${bidVersionId}/response-matrix/rebuild`, {
       method: "POST", body: {},
     });
+    if (projectId !== state.projectId || bidVersionId !== state.selectedBidId) return;
     state.matrixRows = data.rows || [];
     state.matrixSummary = data.summary || null;
     state.matrixMissing = data.missing_materials || [];
-    matrixDirty = false;
+    state.matrixError = "";
+    state.matrixBidId = bidVersionId;
+    matrixDrafts.clearBid(projectId, bidVersionId);
     renderMatrix();
     notify(`矩阵已重建：${data.summary?.total || 0} 条，强制待闭环 ${data.summary?.mandatory_open || 0}`);
   } catch (error) { handleError(error); }
@@ -2016,10 +2083,18 @@ $("buildOutline").addEventListener("click", async () => {
     const data = await api.request(`/v1/projects/${state.projectId}/outline/from-requirements`, {
       method: "POST", body,
     });
-    state.selectedBidId = data.bid_version?.id || state.selectedBidId;
+    const previousBidId = state.selectedBidId;
+    const nextBidId = data.bid_version?.id || state.selectedBidId;
+    let keptDraftsNote = "";
+    if (nextBidId && nextBidId !== state.selectedBidId) {
+      const keptDrafts = Boolean(previousBidId && matrixDrafts.hasForBid(state.projectId, previousBidId));
+      const previousLabel = state.bidVersions.find((item) => item.id === previousBidId)?.title || previousBidId;
+      setSelectedBidVersion(nextBidId);
+      if (keptDrafts) keptDraftsNote = `；已保留「${previousLabel}」的未保存矩阵草稿`;
+    }
     state.selectedSectionId = "";
     $("outlinePreview").textContent = data.outline_markdown || "";
-    notify(`目录已保存，评分覆盖 ${((data.score_coverage?.coverage_rate || 0) * 100).toFixed(0)}%`);
+    notify(`目录已保存，评分覆盖 ${((data.score_coverage?.coverage_rate || 0) * 100).toFixed(0)}%${keptDraftsNote}`);
     await loadPipeline(true);
   } catch (error) { handleError(error); }
   finally { $("buildOutline").disabled = !canEdit(); }

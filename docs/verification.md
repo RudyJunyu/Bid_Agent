@@ -1,5 +1,13 @@
 # 0.3.0 验证记录
 
+## 2026-12-17 19:02：工作台矩阵逐行草稿与跨标书版本隔离
+
+- **逐行草稿与版本隔离**：移除全局 `matrixDirty`，`matrix-patch.js` 新增 `MatrixDraftStore` 按项目／标书版本／响应行保存草稿；`workspace.js` 的 `renderMatrix` 始终以草稿优先回填每行控件，保存成功只清除当前行草稿并刷新其余行保留，后台刷新不覆盖草稿，输入恢复原值自动清除草稿，空差量保存不发请求且不残留脏标记。
+- **版本切换与旧事件防护**：切换标书版本立即清空当前矩阵状态与 DOM 再加载目标版本，新目标只展示当前版本响应；切换前捕获的旧保存按钮再次触发时校验项目、标书版本与行 `bid_version_id`，不发送 PATCH 并提示“已阻止保存旧版响应行”；切走版本时保留未保存草稿并提示，切回恢复；重建矩阵存在草稿时先 `confirm`，成功后清理该版本草稿。
+- **保存失败保留**：PATCH 失败时草稿与输入保留，按钮恢复可用可再次提交。
+- **新增／扩展回归**：`tests/workspace_matrix_dom.test.mjs` 通过 Node 模拟 DOM 加载真实 `workspace.js` 模块，覆盖恢复原值无请求、三行编辑保存一行保留另两行、后台刷新、保存失败重试、A→B 只显示 B、旧保存拦截、未保存草稿跨版本隔离与切回恢复；`tests/test_scoring_requirements.py` 增加 `test_workspace_matrix_dom_state_contract` 调用该脚本。
+- **自动化结果**：SQLite 全量 `python -m pytest -q` **210 passed、4 skipped**；`ruff check backend tests scripts`、`node --check frontend/web/{workspace,matrix-patch,app,api,legacy-session}.js`、`node --check tests/workspace_matrix_dom.test.mjs` 通过。PostgreSQL 集成因本机 Docker Desktop 引擎未运行仍阻断未执行；真实浏览器点击与真实模型全链路未执行；`.tmp-e2e/` 保持未跟踪未提交。
+
 ## 2026-12-17 18:40：v13 历史响应首次编辑、工作台差量 PATCH 与摘要／备注独立保护
 
 - **升级后首次编辑兼容**：`responses.update_response` 查询后统一 `dict(row)`，修复 SQLite v12→v13 升级后旧行 `manual_fields_json IS NULL` 在未重建矩阵时直接 PATCH 触发 `AttributeError: 'sqlite3.Row' object has no attribute 'get'`；新增模拟历史行直接 PATCH 备注回归，确认 200 且摘要／状态／章节保持不变。

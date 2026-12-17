@@ -7,6 +7,7 @@ from bid_agent.core.identity import Principal
 from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses, stages
 from bid_agent.services import enterprise_assets
 from bid_agent.services.score_coverage import compute_score_coverage, scoring_matrix_from_requirements
+from bid_agent.services.scoring_requirements import sync_scoring_requirements
 
 MATRIX_CATEGORIES = {'qualification', 'rejection', 'commercial', 'technical', 'scoring'}
 _BOILERPLATE = (
@@ -46,9 +47,15 @@ def rebuild_matrix(bid_version_id: str, user: Principal) -> dict:
         raise ValueError('标书版本未关联文档版本，无法构建响应矩阵')
 
     extractor = requirement_repo.latest_extractor_version(version_id, user)
-    items = requirement_repo.list_for_version(
-        version_id, user, extractor_version=extractor,
+    synced = sync_scoring_requirements(
+        project_id=project_id, document_version_id=version_id, user=user,
     )
+    if synced is not None:
+        items = synced
+    else:
+        items = requirement_repo.list_for_version(
+            version_id, user, extractor_version=extractor,
+        )
     eligible = [
         item for item in items
         if item.get('category') in MATRIX_CATEGORIES

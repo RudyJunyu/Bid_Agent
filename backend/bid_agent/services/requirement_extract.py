@@ -11,6 +11,8 @@ from bid_agent.repositories import requirements as requirement_repo
 from bid_agent.repositories.platform import new_id, now
 from bid_agent.schemas.documents import ParsedBlock
 from bid_agent.schemas.requirements import RequirementItem, SourceRef
+from bid_agent.services.scoring_requirements import merge_scoring_items
+from bid_agent.services.scoring_table import scoring_items_from_blocks
 
 EXTRACTOR_VERSION = 'b07-rule-v2'
 
@@ -315,11 +317,18 @@ def extract_and_store(
             llm=llm,
         )
         extractor_version = HYBRID_EXTRACTOR_VERSION
+    payload_items = [item.model_dump() for item in items]
+    blocks = [
+        block.model_dump() if hasattr(block, 'model_dump') else block
+        for block in (parsed.get('blocks') or [])
+    ]
+    entries = scoring_items_from_blocks(blocks)
+    payload_items = merge_scoring_items(payload_items, entries)
     saved = requirement_repo.replace_drafts(
         project_id=project_id,
         document_version_id=document_version_id,
         job_id=job_id,
-        items=[item.model_dump() for item in items],
+        items=payload_items,
         user=user,
         extractor_version=extractor_version,
     )

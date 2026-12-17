@@ -22,6 +22,23 @@
           "fallback_used": false,
           "seconds": 34.5
         },
+        "scoring_table": {
+          "item_count": 8,
+          "total_score": 100.0,
+          "items_without_score": 0,
+          "group_count": 1,
+          "groups": [
+            {
+              "group": "评分表1",
+              "item_count": 8,
+              "total_score": 100.0
+            }
+          ],
+          "proof_requirement_items": 8,
+          "proof_requirement_count": 10,
+          "proof_coverage": 1.0,
+          "tier_item_count": 8
+        },
         "extract": {
           "extractor_version": "b07-hybrid-v1",
           "item_count": 143,
@@ -208,6 +225,13 @@
               "hits": 0,
               "recall": 0.0,
               "evidence_on_hits": 0.0,
+              "one_to_one": true,
+              "score_checked": 0,
+              "score_correct": 0,
+              "score_accuracy": 0.0,
+              "group_checked": 0,
+              "group_correct": 0,
+              "group_accuracy": 0.0,
               "pool_size": 14,
               "rows": []
             }
@@ -312,6 +336,216 @@
           "fallback_used": false,
           "seconds": 25.3
         },
+        "scoring_table": {
+          "item_count": 13,
+          "total_score": 200.0,
+          "items_without_score": 0,
+          "group_count": 2,
+          "groups": [
+            {
+              "group": "第1包",
+              "item_count": 8,
+              "total_score": 100.0
+            },
+            {
+              "group": "第2包",
+              "item_count": 5,
+              "total_score": 100.0
+            }
+          ],
+          "proof_requirement_items": 13,
+          "proof_requirement_count": 26,
+          "proof_coverage": 1.0,
+          "tier_item_count": 13,
+          "golden": {
+            "total": 13,
+            "hits": 13,
+            "recall": 1.0,
+            "evidence_on_hits": 1.0,
+            "one_to_one": true,
+            "score_checked": 13,
+            "score_correct": 13,
+            "score_accuracy": 1.0,
+            "group_checked": 13,
+            "group_correct": 13,
+            "group_accuracy": 1.0,
+            "pool_size": 13,
+            "rows": [
+              {
+                "id": "tech_params_pkg1",
+                "group": "第1包",
+                "score": 30,
+                "hit": true,
+                "evidence": true,
+                "title": "技术参数及要求",
+                "extracted_score": 30.0,
+                "score_correct": true,
+                "extracted_group": "第1包",
+                "group_correct": true
+              },
+              {
+                "id": "security_integration_qualification",
+                "group": "第1包",
+                "score": 4,
+                "hit": true,
+                "evidence": true,
+                "title": "履约实力",
+                "extracted_score": 4.0,
+                "score_correct": true,
+                "extracted_group": "第1包",
+                "group_correct": true
+              },
+              {
+                "id": "energy_saving",
+                "group": "第1包",
+                "score": 9,
+                "hit": true,
+                "evidence": true,
+                "title": "产品节能降耗能力",
+                "extracted_score": 9.0,
+                "score_correct": true,
+                "extracted_group": "第1包",
+                "group_correct": true
+              },
+              {
+                "id": "performance_pkg1",
+                "group": "第1包",
+                "score": 6,
+                "hit": true,
+                "evidence": true,
+                "title": "业绩",
+                "extracted_score": 6.0,
+                "score_correct": true,
+                "extracted_group": "第1包",
+                "group_correct": true
+              },
+              {
+                "id": "staffing",
+                "group": "第1包",
+                "score": 6,
+                "hit": true,
+                "evidence": true,
+                "title": "人员配备",
+                "extracted_score": 6.0,
+                "score_correct": true,
+                "extracted_group": "第1包",
+                "group_correct": true
+              },
+              {
+                "id": "implementation_plan",
+                "group": "第1包",
+                "score": 10,
+                "hit": true,
+                "evidence": true,
+                "title": "项目实施方案",
+                "extracted_score": 10.0,
+                "score_correct": true,
+                "extracted_group": "第1包",
+                "group_correct": true
+              },
+              {
+                "id": "after_sales_pkg1",
+                "group": "第1包",
+                "score": 5,
+                "hit": true,
+                "evidence": true,
+                "title": "售后服务能力",
+                "extracted_score": 5.0,
+                "score_correct": true,
+                "extracted_group": "第1包",
+                "group_correct": true
+              },
+              {
+                "id": "star_clauses_pkg2",
+                "group": "第2包",
+                "score": 45,
+                "hit": true,
+                "evidence": true,
+                "title": "★项条款响应情况",
+                "extracted_score": 45.0,
+                "score_correct": true,
+                "extracted_group": "第2包",
+                "group_correct": true
+              },
+              {
+                "id": "related_performance_capability",
+                "group": "第2包",
+                "score": 13,
+                "hit": true,
+                "evidence": true,
+                "title": "相关履约能力",
+                "extracted_score": 13.0,
+                "score_correct": true,
+                "extracted_group": "第2包",
+                "group_correct": true
+              },
+              {
+                "id": "performance_pkg2",
+                "group": "第2包",
+                "score": 6,
+                "hit": true,
+                "evidence": true,
+                "title": "业绩",
+                "extracted_score": 6.0,
+                "score_correct": true,
+                "extracted_group": "第2包",
+                "group_correct": true
+              },
+              {
+                "id": "technical_and_after_sales_plan_pkg2",
+                "group": "第2包",
+                "score": 6,
+                "hit": true,
+                "evidence": true,
+                "title": "技术服务方案和售后服务方案",
+                "extracted_score": 6.0,
+                "score_correct": true,
+                "extracted_group": "第2包",
+                "group_correct": true
+              },
+              {
+                "id": "price_score_pkg1",
+                "group": "第1包",
+                "score": 30,
+                "hit": true,
+                "evidence": true,
+                "title": "价格分",
+                "extracted_score": 30.0,
+                "score_correct": true,
+                "extracted_group": "第1包",
+                "group_correct": true
+              },
+              {
+                "id": "price_score_pkg2",
+                "group": "第2包",
+                "score": 30,
+                "hit": true,
+                "evidence": true,
+                "title": "价格分",
+                "extracted_score": 30.0,
+                "score_correct": true,
+                "extracted_group": "第2包",
+                "group_correct": true
+              }
+            ]
+          },
+          "group_completeness": [
+            {
+              "group": "第1包",
+              "parsed_total": 100.0,
+              "golden_total": 100.0,
+              "complete": true
+            },
+            {
+              "group": "第2包",
+              "parsed_total": 100.0,
+              "golden_total": 100.0,
+              "complete": true
+            }
+          ],
+          "golden_total_score": 200.0,
+          "total_matches_golden": true
+        },
         "extract": {
           "extractor_version": "b07-hybrid-v1",
           "item_count": 99,
@@ -392,8 +626,8 @@
             },
             "qualification": {
               "total": 3,
-              "hits": 2,
-              "recall": 0.6666666666666666,
+              "hits": 3,
+              "recall": 1.0,
               "evidence_on_hits": 1.0,
               "pool_size": 12,
               "rows": [
@@ -420,10 +654,10 @@
                 },
                 {
                   "id": "no_major_violation_record",
-                  "hit": false,
-                  "evidence": false,
-                  "title": null,
-                  "category": null,
+                  "hit": true,
+                  "evidence": true,
+                  "title": "2.1资格审查",
+                  "category": "qualification",
                   "search_categories": [
                     "qualification"
                   ]
@@ -520,95 +754,174 @@
               ]
             },
             "scoring": {
-              "total": 12,
-              "hits": 10,
-              "recall": 0.8333333333333334,
+              "total": 13,
+              "hits": 5,
+              "recall": 0.38461538461538464,
               "evidence_on_hits": 1.0,
+              "one_to_one": true,
+              "score_checked": 5,
+              "score_correct": 0,
+              "score_accuracy": 0.0,
+              "group_checked": 5,
+              "group_correct": 1,
+              "group_accuracy": 0.2,
               "pool_size": 14,
               "rows": [
                 {
                   "id": "tech_params_pkg1",
+                  "group": "第1包",
                   "score": 30,
                   "hit": true,
                   "evidence": true,
-                  "title": "2.3详细审查"
+                  "title": "2.3详细审查",
+                  "extracted_score": null,
+                  "score_correct": false,
+                  "extracted_group": null,
+                  "group_correct": true
                 },
                 {
                   "id": "security_integration_qualification",
+                  "group": "第1包",
                   "score": 4,
-                  "hit": true,
-                  "evidence": true,
-                  "title": "2.3详细审查"
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 },
                 {
                   "id": "energy_saving",
+                  "group": "第1包",
                   "score": 9,
-                  "hit": true,
-                  "evidence": true,
-                  "title": "2.3详细审查"
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 },
                 {
                   "id": "performance_pkg1",
+                  "group": "第1包",
                   "score": 6,
                   "hit": true,
                   "evidence": true,
-                  "title": "1.根据技术服务方案评分："
+                  "title": "1.根据技术服务方案评分：",
+                  "extracted_score": null,
+                  "score_correct": false,
+                  "extracted_group": null,
+                  "group_correct": false
                 },
                 {
                   "id": "staffing",
+                  "group": "第1包",
                   "score": 6,
                   "hit": false,
                   "evidence": false,
-                  "title": null
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 },
                 {
                   "id": "implementation_plan",
+                  "group": "第1包",
                   "score": 10,
                   "hit": true,
                   "evidence": true,
-                  "title": "3.根据施工保障措施及质量保障措施内容进"
+                  "title": "3.根据施工保障措施及质量保障措施内容进",
+                  "extracted_score": null,
+                  "score_correct": false,
+                  "extracted_group": null,
+                  "group_correct": false
                 },
                 {
                   "id": "after_sales_pkg1",
+                  "group": "第1包",
                   "score": 5,
-                  "hit": true,
-                  "evidence": true,
-                  "title": "3.根据施工保障措施及质量保障措施内容进"
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 },
                 {
                   "id": "star_clauses_pkg2",
+                  "group": "第2包",
                   "score": 45,
                   "hit": true,
                   "evidence": true,
-                  "title": "1.投标人具有中央知识库类系统计算机软件著作权登记"
+                  "title": "1.投标人具有中央知识库类系统计算机软件著作权登记",
+                  "extracted_score": null,
+                  "score_correct": false,
+                  "extracted_group": null,
+                  "group_correct": false
                 },
                 {
                   "id": "related_performance_capability",
+                  "group": "第2包",
                   "score": 13,
                   "hit": false,
                   "evidence": false,
-                  "title": null
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 },
                 {
                   "id": "performance_pkg2",
+                  "group": "第2包",
                   "score": 6,
-                  "hit": true,
-                  "evidence": true,
-                  "title": "1.根据技术服务方案评分："
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 },
                 {
                   "id": "technical_and_after_sales_plan_pkg2",
+                  "group": "第2包",
                   "score": 6,
-                  "hit": true,
-                  "evidence": true,
-                  "title": "1.根据技术服务方案评分："
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 },
                 {
-                  "id": "price_score",
+                  "id": "price_score_pkg1",
+                  "group": "第1包",
                   "score": 30,
                   "hit": true,
                   "evidence": true,
-                  "title": "2.3详细审查"
+                  "title": "2.3.3分值汇总",
+                  "extracted_score": 3.3,
+                  "score_correct": false,
+                  "extracted_group": null,
+                  "group_correct": false
+                },
+                {
+                  "id": "price_score_pkg2",
+                  "group": "第2包",
+                  "score": 30,
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 }
               ]
             }
@@ -711,6 +1024,157 @@
           "warnings": 2,
           "fallback_used": false,
           "seconds": 5.1
+        },
+        "scoring_table": {
+          "item_count": 9,
+          "total_score": 100.0,
+          "items_without_score": 0,
+          "group_count": 1,
+          "groups": [
+            {
+              "group": "第2包",
+              "item_count": 9,
+              "total_score": 100.0
+            }
+          ],
+          "proof_requirement_items": 9,
+          "proof_requirement_count": 16,
+          "proof_coverage": 1.0,
+          "tier_item_count": 9,
+          "golden": {
+            "total": 9,
+            "hits": 9,
+            "recall": 1.0,
+            "evidence_on_hits": 1.0,
+            "one_to_one": true,
+            "score_checked": 9,
+            "score_correct": 9,
+            "score_accuracy": 1.0,
+            "group_checked": 9,
+            "group_correct": 9,
+            "group_accuracy": 1.0,
+            "pool_size": 9,
+            "rows": [
+              {
+                "id": "price_review",
+                "group": "第2包",
+                "score": 10,
+                "hit": true,
+                "evidence": true,
+                "title": "价格评审",
+                "extracted_score": 10.0,
+                "score_correct": true,
+                "extracted_group": "第2包",
+                "group_correct": true
+              },
+              {
+                "id": "comprehensive_strength",
+                "group": "第2包",
+                "score": 1,
+                "hit": true,
+                "evidence": true,
+                "title": "综合实力",
+                "extracted_score": 1.0,
+                "score_correct": true,
+                "extracted_group": "第2包",
+                "group_correct": true
+              },
+              {
+                "id": "bidder_performance",
+                "group": "第2包",
+                "score": 5,
+                "hit": true,
+                "evidence": true,
+                "title": "投标人业绩",
+                "extracted_score": 5.0,
+                "score_correct": true,
+                "extracted_group": "第2包",
+                "group_correct": true
+              },
+              {
+                "id": "important_technical_indicators",
+                "group": "第2包",
+                "score": 46,
+                "hit": true,
+                "evidence": true,
+                "title": "重要技术服务指标响应程度",
+                "extracted_score": 46.0,
+                "score_correct": true,
+                "extracted_group": "第2包",
+                "group_correct": true
+              },
+              {
+                "id": "general_technical_indicators",
+                "group": "第2包",
+                "score": 18,
+                "hit": true,
+                "evidence": true,
+                "title": "一般技术服务指标响应程度",
+                "extracted_score": 18.0,
+                "score_correct": true,
+                "extracted_group": "第2包",
+                "group_correct": true
+              },
+              {
+                "id": "technical_plan",
+                "group": "第2包",
+                "score": 5,
+                "hit": true,
+                "evidence": true,
+                "title": "技术方案",
+                "extracted_score": 5.0,
+                "score_correct": true,
+                "extracted_group": "第2包",
+                "group_correct": true
+              },
+              {
+                "id": "implementation_plan",
+                "group": "第2包",
+                "score": 5,
+                "hit": true,
+                "evidence": true,
+                "title": "实施方案",
+                "extracted_score": 5.0,
+                "score_correct": true,
+                "extracted_group": "第2包",
+                "group_correct": true
+              },
+              {
+                "id": "training_plan",
+                "group": "第2包",
+                "score": 5,
+                "hit": true,
+                "evidence": true,
+                "title": "培训方案",
+                "extracted_score": 5.0,
+                "score_correct": true,
+                "extracted_group": "第2包",
+                "group_correct": true
+              },
+              {
+                "id": "service_plan",
+                "group": "第2包",
+                "score": 5,
+                "hit": true,
+                "evidence": true,
+                "title": "服务方案",
+                "extracted_score": 5.0,
+                "score_correct": true,
+                "extracted_group": "第2包",
+                "group_correct": true
+              }
+            ]
+          },
+          "group_completeness": [
+            {
+              "group": "第2包",
+              "parsed_total": 100.0,
+              "golden_total": 100.0,
+              "complete": true
+            }
+          ],
+          "golden_total_score": 100.0,
+          "total_matches_golden": true
         },
         "extract": {
           "extractor_version": "b07-hybrid-v1",
@@ -958,73 +1422,125 @@
             },
             "scoring": {
               "total": 9,
-              "hits": 4,
-              "recall": 0.4444444444444444,
+              "hits": 1,
+              "recall": 0.1111111111111111,
               "evidence_on_hits": 1.0,
+              "one_to_one": true,
+              "score_checked": 1,
+              "score_correct": 0,
+              "score_accuracy": 0.0,
+              "group_checked": 1,
+              "group_correct": 0,
+              "group_accuracy": 0.0,
               "pool_size": 4,
               "rows": [
                 {
                   "id": "price_review",
+                  "group": "第2包",
                   "score": 10,
                   "hit": true,
                   "evidence": true,
-                  "title": "八、实施要求6个（第2、3、4、6、7、8项）"
+                  "title": "八、实施要求6个（第2、3、4、6、7、8项）",
+                  "extracted_score": null,
+                  "score_correct": false,
+                  "extracted_group": null,
+                  "group_correct": false
                 },
                 {
                   "id": "comprehensive_strength",
+                  "group": "第2包",
                   "score": 1,
-                  "hit": true,
-                  "evidence": true,
-                  "title": "八、实施要求6个（第2、3、4、6、7、8项）"
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 },
                 {
                   "id": "bidder_performance",
+                  "group": "第2包",
                   "score": 5,
-                  "hit": true,
-                  "evidence": true,
-                  "title": "八、实施要求6个（第2、3、4、6、7、8项）"
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 },
                 {
                   "id": "important_technical_indicators",
+                  "group": "第2包",
                   "score": 46,
-                  "hit": true,
-                  "evidence": true,
-                  "title": "八、实施要求6个（第2、3、4、6、7、8项）"
+                  "hit": false,
+                  "evidence": false,
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 },
                 {
                   "id": "general_technical_indicators",
+                  "group": "第2包",
                   "score": 18,
                   "hit": false,
                   "evidence": false,
-                  "title": null
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 },
                 {
                   "id": "technical_plan",
+                  "group": "第2包",
                   "score": 5,
                   "hit": false,
                   "evidence": false,
-                  "title": null
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 },
                 {
                   "id": "implementation_plan",
+                  "group": "第2包",
                   "score": 5,
                   "hit": false,
                   "evidence": false,
-                  "title": null
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 },
                 {
                   "id": "training_plan",
+                  "group": "第2包",
                   "score": 5,
                   "hit": false,
                   "evidence": false,
-                  "title": null
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 },
                 {
                   "id": "service_plan",
+                  "group": "第2包",
                   "score": 5,
                   "hit": false,
                   "evidence": false,
-                  "title": null
+                  "title": null,
+                  "extracted_score": null,
+                  "score_correct": null,
+                  "extracted_group": null,
+                  "group_correct": null
                 }
               ]
             }

@@ -17,15 +17,17 @@ def scoring_matrix_from_requirements(items: list[dict]) -> list[dict]:
         if item.get('review_status') == 'rejected':
             continue
         title = (item.get('title') or item.get('field_key') or f'评分项{index + 1}').strip()
-        value = (item.get('normalized_value') or item.get('raw_text') or '').strip()
-        score = _extract_score(value) or _extract_score(title)
+        value = (item.get('normalized_value') or '').strip()
+        criteria = (item.get('raw_text') or value).strip()
+        score = _extract_score(value) or _extract_score(criteria) or _extract_score(title)
         rows.append({
             'seq': len(rows) + 1,
             'requirement_item_id': item.get('id'),
+            'field_key': item.get('field_key'),
             'item': title,
             'score': score,
-            'criteria': value[:800],
-            'suggested_section': _suggest_section(title, value),
+            'criteria': criteria[:800],
+            'suggested_section': _suggest_section(title, criteria[:800]),
             'review_status': item.get('review_status') or 'draft',
         })
     return rows

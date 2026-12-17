@@ -7,18 +7,43 @@ from typing import Iterable
 from bid_agent.compliance.types import CheckContext, CheckFinding
 
 
+_PRICING_CONTEXT_EXCLUSIONS = (
+    '预算', '最高限价', '控制价', '限价', '保证金', '评分', '分值', '满分', '扣分',
+)
+
+
 def pricing_check(ctx: CheckContext) -> list[CheckFinding]:
+    """Flag genuinely conflicting 万元 amounts in pricing context.
+
+    Amounts that are clearly reference figures (budget / ceiling / deposit / scoring)
+    are excluded so quoted tender figures do not look like inconsistent bid prices.
+    """
     text = ctx.bid_text or ctx.outline_markdown or ''
     findings: list[CheckFinding] = []
-    amounts = [float(match.group(1)) for match in re.finditer(r'(\d+(?:\.\d+)?)\s*万元', text)]
-    if len(amounts) >= 2 and max(amounts) - min(amounts) > 0.01:
+    price_amounts: list[float] = []
+    for match in re.finditer(r'(\d+(?:\.\d+)?)\s*万元', text):
+        value = float(match.group(1))
+        clause = re.split(r'[。；;\n，,]', text[:match.start()])[-1][-24:]
+        if any(token in clause for token in _PRICING_CONTEXT_EXCLUSIONS):
+            continue
+        # Only amounts in an explicit bid-price context count as quote totals; contract
+        # amounts, revenue, deposits and budgets must not be compared against each other.
+        if not any(token in clause for token in ('报价', '总价', '投标价', '开标价')):
+            continue
+        price_amounts.append(value)
+    unique_prices = sorted({round(value, 2) for value in price_amounts})
+    if len(unique_prices) >= 2 and unique_prices[-1] - unique_prices[0] > 0.01:
         findings.append(CheckFinding(
             check_name='pricing_check',
             severity='medium',
             title='文中出现多个不同“万元”金额',
-            detail=f'检测到金额：{", ".join(str(v) for v in amounts[:8])}。请核对大小写与分项合计。',
+            detail=(
+                f'检测到 {len(unique_prices)} 种报价金额：'
+                f'{", ".join(f"{v:g}" for v in unique_prices[:8])}（共 {len(price_amounts)} 处）。'
+                '请核对大小写与分项合计。'
+            ),
         ))
-    if '大写' not in text and amounts:
+    if '大写' not in text and price_amounts:
         findings.append(CheckFinding(
             check_name='pricing_check',
             severity='low',
@@ -150,10 +175,13 @@ def response_matrix_check(ctx: CheckContext) -> list[CheckFinding]:
 
 
 def selfcheck_list(ctx: CheckContext) -> list[CheckFinding]:
+    # Presence-based checks: auto-extracted requirements stay drafts until a human
+    # confirms them, so requiring review_status='confirmed' generated the same two
+    # medium findings on every fresh bid and drowned out real review issues.
     checklist = [
-        ('资格文件齐全', any(item.get('category') == 'qualification' and item.get('review_status') == 'confirmed'
+        ('资格要求已抽取', any(item.get('category') == 'qualification'
                          for item in ctx.requirements)),
-        ('废标条款已核对', any(item.get('category') == 'rejection' and item.get('review_status') == 'confirmed'
+        ('废标条款已抽取', any(item.get('category') == 'rejection'
                          for item in ctx.requirements)),
         ('评分响应目录已生成', bool(ctx.bid_sections)),
         ('技术方案章节存在', any('技术' in (section.get('title') or '') for section in ctx.bid_sections)),
@@ -173,17 +201,26 @@ def selfcheck_list(ctx: CheckContext) -> list[CheckFinding]:
     return findings
 
 
+_NAME_STOPWORDS = (
+    '公司', '项目', '负责', '部门', '单位', '我方', '投标', '本项', '经理', '技术',
+    '管理', '小组', '团队', '人员', '以上', '如下', '详见', '附件', '承诺', '指定',
+    '委派', '担任', '姓名', '授权', '代表', '联系', '电话', '地址', '方案', '实施',
+)
+_NAME_BOUNDARY = r'(?=$|[\s，。；;、,（）()]|负责|同志|先生|女士|为|是|的|在|与|和|及|等)'
+_CN_NUMERAL = r'[0-9一二两三四五六七八九十百]+(?:\.[0-9]+)?'
+
 _CONSISTENCY_PATTERNS: tuple[tuple[str, str, str, str], ...] = (
     # label, regex, severity, advice
     (
         '项目负责人',
-        r'(?:项目负责人|项目经理)\s*[：:为是]\s*([\u4e00-\u9fa5]{2,4})',
+        r'(?:项目负责人|项目经理)\s*[：:为是]\s*([\u4e00-\u9fa5]{2,4}?)' + _NAME_BOUNDARY,
         'high',
         '请统一项目负责人在授权书、团队章节与技术方案中的姓名。',
     ),
     (
         '投标总报价',
-        r'(?:投标总报价|投标总价|总报价|报价总额)\s*[：:为是]?\s*(?:人民币)?\s*([0-9]+(?:\.[0-9]+)?\s*万元)',
+        r'(?:投标总报价|投标总价|总报价|报价总额)\s*[：:为是]?\s*(?:人民币)?\s*'
+        r'(' + _CN_NUMERAL + r'\s*(?:万元|亿元|元))',
         'high',
         '请核对开标一览表、投标函与报价明细中的总价是否一致。',
     ),
@@ -195,7 +232,8 @@ _CONSISTENCY_PATTERNS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         '服务期限',
-        r'(?:服务期限|服务期|合同履行期限|工期)\s*[：:为是]\s*([0-9一二三四五六七八九十百]+\s*(?:个)?\s*(?:日历天|天|日|个月|月|年))',
+        r'(?:服务期限|服务期|合同履行期限|工期)\s*[：:为是]\s*(' + _CN_NUMERAL
+        + r'\s*(?:个)?\s*(?:日历天|天|日|个月|月|年))',
         'medium',
         '请核对商务响应、技术方案与进度计划中的服务期限。',
     ),
@@ -207,15 +245,94 @@ _CONSISTENCY_PATTERNS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         '项目编号',
-        r'(?:项目编号|招标编号|采购编号)\s*[：:]\s*([A-Za-z0-9\-_（）()/]{4,40})',
+        r'(?:项目编号|招标编号|采购编号)\s*[：:]\s*([A-Za-z0-9\-_（）()/－]{4,40})',
         'medium',
         '请核对投标函、封面与偏离表中的项目编号。',
     ),
 )
 
 
+def _cn_number(text: str) -> float | None:
+    """Parse a small integer written in Chinese numerals (e.g. 十二, 二十四) or digits."""
+    raw = (text or '').strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        pass
+    digits = {'零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+    total = 0
+    current = 0
+    for char in raw:
+        if char in digits:
+            current = digits[char]
+        elif char == '十':
+            total += (current or 1) * 10
+            current = 0
+        elif char == '百':
+            total += (current or 1) * 100
+            current = 0
+        else:
+            return None
+    total += current
+    return float(total) if total else None
+
+
+def _normalize_period(value: str) -> str:
+    compact = re.sub(r'\s+', '', value)
+    match = re.match(r'([0-9一二两三四五六七八九十百.]+)(?:个)?(日历天|天|日|个月|月|年)$', compact)
+    if not match:
+        return f'raw:{compact}'
+    number = _cn_number(match.group(1))
+    if number is None:
+        return f'raw:{compact}'
+    unit = match.group(2)
+    if unit == '年':
+        return f'months:{number * 12:g}'
+    if unit in {'个月', '月'}:
+        return f'months:{number:g}'
+    return f'days:{number:g}'
+
+
+def _normalize_amount(value: str) -> str:
+    compact = re.sub(r'\s+', '', value)
+    match = re.match(r'([0-9一二两三四五六七八九十百.]+)(万元|亿元|元)$', compact)
+    if not match:
+        return f'raw:{compact}'
+    number = _cn_number(match.group(1))
+    if number is None:
+        return f'raw:{compact}'
+    multiplier = {'元': 1, '万元': 10000, '亿元': 100000000}[match.group(2)]
+    return f'yuan:{number * multiplier:.2f}'
+
+
+def _normalize_plain(value: str) -> str:
+    compact = re.sub(r'\s+', '', value)
+    compact = compact.replace('（', '(').replace('）', ')').replace('“', '"').replace('”', '"')
+    compact = compact.replace('－', '-').replace('—', '-')
+    return compact
+
+
+def _canonical_consistency_value(label: str, raw: str) -> str:
+    if label == '项目负责人':
+        return _normalize_plain(raw)
+    if label == '投标总报价':
+        return _normalize_amount(raw)
+    if label == '服务期限':
+        return _normalize_period(raw)
+    if label == '项目编号':
+        return _normalize_plain(raw).upper()
+    return _normalize_plain(raw)
+
+
 def cross_section_consistency_check(ctx: CheckContext) -> list[CheckFinding]:
-    """Flag facts that disagree across drafted sections (names, totals, periods)."""
+    """Flag facts that disagree *across* drafted sections.
+
+    Values are canonicalised before comparison (amounts, periods, punctuation/case);
+    differences that only appear inside one section are not reported because they
+    are not cross-section conflicts.
+    """
     sections = [
         section for section in (ctx.bid_sections or [])
         if (section.get('body_markdown') or '').strip()
@@ -228,26 +345,61 @@ def cross_section_consistency_check(ctx: CheckContext) -> list[CheckFinding]:
     ]
     findings: list[CheckFinding] = []
     for label, pattern, severity, advice in _CONSISTENCY_PATTERNS:
-        seen: dict[str, list[dict]] = {}
+        seen: dict[str, dict] = {}
         for section, blob in blob_by_section:
+            section_id = section.get('id')
             for match in re.finditer(pattern, blob):
-                value = re.sub(r'\s+', '', match.group(1) or '')
-                if not value:
+                raw = match.group(1) or ''
+                if label == '项目负责人' and any(token in raw for token in _NAME_STOPWORDS):
                     continue
+                display = re.sub(r'\s+', '', raw)
+                if not display or '待补充' in display:
+                    # Placeholders are not filled facts and must not be compared as conflicting values.
+                    continue
+                key = _canonical_consistency_value(label, raw)
+                if not key:
+                    continue
+                entry = seen.setdefault(key, {
+                    'display': display,
+                    'sections': {},
+                })
                 quote = match.group(0).strip()[:120]
-                bucket = seen.setdefault(value, [])
-                if not any(item['section_id'] == section.get('id') for item in bucket):
-                    bucket.append({
-                        'section_id': section.get('id'),
-                        'section_key': section.get('section_key'),
-                        'title': section.get('title') or '',
-                        'quote': quote,
-                    })
+                entry['sections'].setdefault(section_id, {
+                    'section_id': section_id,
+                    'section_key': section.get('section_key'),
+                    'title': section.get('title') or '',
+                    'quote': quote,
+                })
+        if label == '项目名称':
+            # PDF / rendered line wraps can truncate a name to a prefix of its full form;
+            # collapse a shorter prefix into the longer spelling instead of flagging both.
+            collapsed: dict[str, dict] = {}
+            for key in sorted(seen, key=len, reverse=True):
+                entry = seen[key]
+                holder = next((longer for longer in collapsed if longer.startswith(key)), None)
+                if holder:
+                    target = collapsed[holder]
+                    for sid, item in entry['sections'].items():
+                        target['sections'].setdefault(sid, item)
+                else:
+                    collapsed[key] = entry
+            seen = collapsed
         if len(seen) < 2:
             continue
-        variants = list(seen.items())[:5]
+        keys = list(seen)
+        # Conflict only when a variant appears in a section where another variant does not:
+        # two different values living solely inside one section are not a cross-section issue.
+        cross_section_conflict = any(
+            (set(seen[first]['sections']) - set(seen[second]['sections']))
+            or (set(seen[second]['sections']) - set(seen[first]['sections']))
+            for i, first in enumerate(keys)
+            for second in keys[i + 1:]
+        )
+        if not cross_section_conflict:
+            continue
+        variants = [(seen[key]['display'], list(seen[key]['sections'].values())) for key in keys[:5]]
         detail = '；'.join(
-            f'《{items[0]["title"]}》写“{value}”' for value, items in variants
+            f'《{items[0]["title"]}》写“{display}”' for display, items in variants
         ) + f'。{advice}'
         findings.append(CheckFinding(
             check_name='cross_section_consistency',

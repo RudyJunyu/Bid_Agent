@@ -21,7 +21,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / 'backend'))
 from eval_requirement_recall import (  # noqa: E402
     has_evidence,
     score_clauses,
@@ -42,6 +44,109 @@ def _filter_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
         if filtered:
             items = filtered
     return items
+
+
+def _load_blocks(sample_dir: Path, run_dir: Path | None) -> list[dict[str, Any]] | None:
+    """Load parsed blocks for scoring-table evaluation when available."""
+    candidates = [
+        sample_dir / 'parsed-blocks.json',
+        sample_dir / 'blocks.json',
+    ]
+    if run_dir is not None:
+        candidates.extend([
+            run_dir / 'blocks' / f'{sample_dir.name}.json',
+            run_dir / '_blocks' / f'{sample_dir.name}.json',
+        ])
+    for path in candidates:
+        if not path.is_file():
+            continue
+        data = load_json(path)
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            blocks = data.get('blocks')
+            if blocks is None and isinstance(data.get('result'), dict):
+                blocks = data['result'].get('blocks')
+            if isinstance(blocks, list):
+                return blocks
+    return None
+
+
+def _evaluate_scoring_table(
+    blocks: list[dict[str, Any]],
+    golden: dict[str, Any] | None,
+) -> dict[str, Any]:
+    from bid_agent.services.scoring_table import scoring_items_from_blocks
+
+    entries = scoring_items_from_blocks(blocks)
+    items: list[dict[str, Any]] = []
+    for entry in entries:
+        source = entry.get('source') or {}
+        score = entry.get('max_score')
+        items.append({
+            'category': 'scoring',
+            'title': entry.get('title') or '',
+            'group': entry.get('group') or '',
+            'max_score': score,
+            'normalized_value': f'{score:g}分' if score is not None else '',
+            'raw_text': entry.get('criteria_raw') or '',
+            'source_refs': [{
+                'block_id': source.get('block_id'),
+                'page': source.get('page'),
+            }],
+        })
+    groups: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        group = entry.get('group') or ''
+        bucket = groups.setdefault(group, {'group': group, 'item_count': 0, 'total_score': 0.0})
+        bucket['item_count'] += 1
+        if entry.get('max_score') is not None:
+            bucket['total_score'] = round(bucket['total_score'] + float(entry['max_score']), 2)
+    entries_with_score = [entry for entry in entries if entry.get('max_score') is not None]
+    proof_items = [entry for entry in entries if entry.get('proof_requirements')]
+    report: dict[str, Any] = {
+        'item_count': len(entries),
+        'total_score': round(sum(float(entry['max_score']) for entry in entries_with_score), 2),
+        'items_without_score': len(entries) - len(entries_with_score),
+        'group_count': len([group for group in groups if group]),
+        'groups': list(groups.values()),
+        'proof_requirement_items': len(proof_items),
+        'proof_requirement_count': sum(len(entry.get('proof_requirements') or []) for entry in entries),
+        'proof_coverage': round(len(proof_items) / len(entries), 4) if entries else 0.0,
+        'tier_item_count': sum(1 for entry in entries if entry.get('tiers')),
+    }
+    specs = list((golden or {}).get('scoring_items') or [])
+    if specs:
+        scored = score_scoring(items, specs)
+        report['golden'] = scored
+        golden_groups: dict[str, float] = {}
+        golden_total = 0.0
+        for spec in specs:
+            if spec.get('score') is None:
+                continue
+            value = float(spec['score'])
+            golden_total += value
+            group = str(spec.get('group') or '').strip()
+            if group:
+                golden_groups[group] = round(golden_groups.get(group, 0.0) + value, 2)
+        if golden_groups:
+            completeness = []
+            for group, expected in golden_groups.items():
+                parsed_total = round(sum(
+                    float(entry['max_score'])
+                    for entry in entries_with_score
+                    if (entry.get('group') or '') == group
+                ), 2)
+                completeness.append({
+                    'group': group,
+                    'parsed_total': parsed_total,
+                    'golden_total': expected,
+                    'complete': abs(parsed_total - expected) <= 0.01,
+                })
+            report['group_completeness'] = completeness
+        report['golden_total_score'] = round(golden_total, 2)
+        report['total_matches_golden'] = abs(report['total_score'] - golden_total) <= 0.01
+    return report
 
 
 def _evaluate_extract(payload: dict[str, Any], golden: dict[str, Any] | None) -> dict[str, Any]:
@@ -93,7 +198,11 @@ def _evaluate_generate(sections: list[dict[str, Any]], result: dict[str, Any]) -
     }
 
 
-def evaluate_sample(sample_dir: Path, golden: dict[str, Any] | None) -> dict[str, Any]:
+def evaluate_sample(
+    sample_dir: Path,
+    golden: dict[str, Any] | None,
+    run_dir: Path | None = None,
+) -> dict[str, Any]:
     result_path = sample_dir / 'result.json'
     result = load_json(result_path) if result_path.is_file() else {}
     parsed_path = sample_dir / 'parsed-summary.json'
@@ -118,6 +227,8 @@ def evaluate_sample(sample_dir: Path, golden: dict[str, Any] | None) -> dict[str
         'seconds': (result.get('parse') or {}).get('seconds'),
     }
     extract_layer = _evaluate_extract(requirements_payload, golden) if requirements_payload else {}
+    blocks = _load_blocks(sample_dir, run_dir)
+    scoring_table_layer = _evaluate_scoring_table(blocks, golden) if blocks is not None else {}
     matrix_summary = (result.get('matrix_after_generation') or {}).get('summary') or {}
     match_layer = {
         'assets_usable': (result.get('assets') or {}).get('usable'),
@@ -144,6 +255,7 @@ def evaluate_sample(sample_dir: Path, golden: dict[str, Any] | None) -> dict[str
         'golden_sample': (golden or {}).get('sample'),
         'layers': {
             'parse': parse_layer,
+            'scoring_table': scoring_table_layer,
             'extract': extract_layer,
             'match': match_layer,
             'generate': generate_layer,
@@ -176,7 +288,7 @@ def main() -> int:
     samples_dir = args.run_dir / 'samples'
     reports = []
     for sample_dir in sorted(path for path in samples_dir.iterdir() if path.is_dir()):
-        reports.append(evaluate_sample(sample_dir, goldens_by_slug.get(sample_dir.name)))
+        reports.append(evaluate_sample(sample_dir, goldens_by_slug.get(sample_dir.name), args.run_dir))
 
     summary = {'run_dir': str(args.run_dir), 'goldens': sorted(goldens_by_slug), 'samples': reports}
     if args.json_out:
@@ -186,6 +298,7 @@ def main() -> int:
     for sample in reports:
         layers = sample['layers']
         parse_layer = layers['parse']
+        scoring_table_layer = layers.get('scoring_table') or {}
         extract_layer = layers['extract']
         gen_layer = layers['generate']
         export_layer = layers['export']
@@ -196,6 +309,34 @@ def main() -> int:
             f"tables={parse_layer.get('table_blocks')} chars={parse_layer.get('markdown_chars')} "
             f"warnings={parse_layer.get('warnings')} ({parse_layer.get('seconds')}s)"
         )
+        if scoring_table_layer:
+            groups_text = ', '.join(
+                f"{group.get('group') or '默认'}={group.get('total_score'):g}分/{group.get('item_count')}项"
+                for group in scoring_table_layer.get('groups') or []
+            )
+            print(
+                f"  scoring_table: items={scoring_table_layer.get('item_count')} "
+                f"total={scoring_table_layer.get('total_score'):g} groups=[{groups_text}] "
+                f"proof_coverage={scoring_table_layer.get('proof_coverage'):.0%}"
+            )
+            parsed_golden = scoring_table_layer.get('golden') or {}
+            if parsed_golden.get('total'):
+                print(
+                    f"    golden: {parsed_golden.get('hits')}/{parsed_golden.get('total')} "
+                    f"recall={parsed_golden.get('recall'):.0%} "
+                    f"score_accuracy={parsed_golden.get('score_correct')}/{parsed_golden.get('score_checked')} "
+                    f"({parsed_golden.get('score_accuracy'):.0%}) "
+                    f"group_accuracy={parsed_golden.get('group_correct')}/{parsed_golden.get('group_checked')} "
+                    f"({parsed_golden.get('group_accuracy'):.0%})"
+                )
+                if scoring_table_layer.get('group_completeness'):
+                    print(
+                        '    group_completeness='
+                        + ', '.join(
+                            f"{row['group']}:{row['parsed_total']:g}/{row['golden_total']:g}"
+                            for row in scoring_table_layer['group_completeness']
+                        )
+                    )
         if extract_layer:
             golden = extract_layer.get('golden')
             line = (
@@ -212,6 +353,13 @@ def main() -> int:
                     print(
                         f"    {key}: {part.get('hits')}/{total} recall={part.get('recall'):.0%} "
                         f"evidence_on_hits={part.get('evidence_on_hits'):.0%}"
+                        + (
+                            f" score_accuracy={part.get('score_correct')}/{part.get('score_checked')}"
+                            f" ({part.get('score_accuracy'):.0%})"
+                            f" group_accuracy={part.get('group_correct')}/{part.get('group_checked')}"
+                            f" ({part.get('group_accuracy'):.0%})"
+                            if key == 'scoring' else ''
+                        )
                     )
         if gen_layer:
             print(

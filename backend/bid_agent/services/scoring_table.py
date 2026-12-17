@@ -413,6 +413,7 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
     by_key: dict[tuple[str, str], int] = {}
     last_index: int | None = None
     last_block_index = -99
+    pending_row: dict | None = None
     current_dimension = ''
     pending_package = ''
     current_group = ''
@@ -421,11 +422,12 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
     scoring_roots: set[str] = set()
 
     def _start_group(label: str = '') -> None:
-        nonlocal group_index, current_group, group_has_items, pending_package
+        nonlocal group_index, current_group, group_has_items, pending_package, pending_row
         group_index += 1
         current_group = label or pending_package or f'评分表{group_index}'
         group_has_items = False
         pending_package = ''
+        pending_row = None
 
     def _append(title: str, score: float, criteria: str, dimension: str, block: dict, block_index: int) -> None:
         nonlocal last_index, last_block_index, group_has_items
@@ -486,6 +488,7 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
                 continue
             if group_has_items or not current_group:
                 _start_group()
+            pending_row = None
             if root:
                 scoring_roots.add(root)
         elif root not in scoring_roots:
@@ -555,6 +558,7 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
                         if any(key in name for key in ('价格', '报价')):
                             dimension = '价格'
                         _append(name, score, criteria, dimension, block, block_index)
+                    pending_row = None
                     continue
 
             score = _score_from_cell(score_cell) if structured_score else None
@@ -568,6 +572,28 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
                     if positional_title:
                         title = _clean_title(positional_title)
             if not _valid_title(title):
+                # Continuation across a page-split table (e.g. 安徽 第1包 价格分:
+                # title/criteria on p.66, "（30分）" and formula tail on p.67).
+                if pending_row and block_index - pending_row['block_index'] <= 6:
+                    cont_score = _find_score_cell_positional(cells)
+                    cont_cells = [
+                        cell for cell in cells
+                        if cell.strip() and _looks_like_score_cell(cell) is None
+                    ]
+                    cont_text = ' '.join(cont_cells).strip()
+                    if cont_score is None:
+                        cont_score = _score_from_text(cont_text)
+                    if cont_score is not None:
+                        merged = f"{pending_row['criteria']} {cont_text}".strip()
+                        dimension = pending_row['dimension']
+                        if any(key in pending_row['title'] for key in ('价格', '报价')):
+                            dimension = '价格'
+                        _append(
+                            pending_row['title'], cont_score, merged, dimension,
+                            pending_row['block'], block_index,
+                        )
+                        pending_row = None
+                        continue
                 # Continuation row from a page-split table (e.g. "⑤安全培训保障；每提供一项得1分").
                 last_lines_like_price = bool(re.search(r'(统一采用|计算公式|基准价|评标基准值)', focus_text))
                 looks_continuation = (
@@ -581,11 +607,33 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
                 ):
                     merged = f"{entries[last_index]['criteria_raw']} {focus_text}".strip()
                     entries[last_index]['criteria_raw'] = merged[:2000]
+                elif pending_row and block_index - pending_row['block_index'] <= 4:
+                    cont_cells = [
+                        cell for cell in cells
+                        if cell.strip() and _looks_like_score_cell(cell) is None
+                    ]
+                    extra = ' '.join(cont_cells).strip()
+                    if len(extra) >= 8:
+                        pending_row['criteria'] = f"{pending_row['criteria']} {extra}".strip()[:2000]
                 continue
             if score is None:
                 score = _score_from_text(full_text)
             if score is None:
+                # Keep a truncated first-page row; a following table fragment may
+                # carry the score cell and the rest of the criteria.
+                criteria_text = ' '.join(criteria_cells).strip() or focus_text
+                if criteria_text.startswith(title):
+                    criteria_text = criteria_text[len(title):].strip(' 　:：') or focus_text
+                if len(criteria_text) >= 8:
+                    pending_row = {
+                        'title': title,
+                        'criteria': criteria_text[:2000],
+                        'dimension': dim_cell.strip() or current_dimension,
+                        'block': block,
+                        'block_index': block_index,
+                    }
                 continue
+            pending_row = None
             criteria = ' '.join(criteria_cells).strip()
             if not criteria:
                 criteria = focus_text if focus_text != title else full_text

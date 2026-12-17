@@ -65,3 +65,141 @@ def test_cross_section_consistency_requires_two_drafted_sections():
 def test_cross_section_check_is_registered_in_rule_checks():
     names = {name for name, _ in RULE_CHECKS}
     assert 'cross_section_consistency' in names
+
+
+def test_cross_section_consistency_ignores_same_section_variants():
+    """Two different names inside one chapter are not a cross-section conflict."""
+    ctx = CheckContext(
+        project_id='p4',
+        bid_sections=[
+            _section('s1', 'technical', '技术方案', '项目负责人：张三\n项目经理：李四\n'),
+            _section('s2', 'commercial', '商务响应', '本章不涉及负责人信息。\n'),
+        ],
+    )
+    assert checks.cross_section_consistency_check(ctx) == []
+
+
+def test_cross_section_consistency_normalizes_amount_and_period():
+    ctx = CheckContext(
+        project_id='p5',
+        bid_sections=[
+            _section(
+                's1', 'technical', '技术方案',
+                '投标总报价：100 万元\n服务期限：12个月\n项目编号：cg-2026-001\n',
+            ),
+            _section(
+                's2', 'commercial', '商务响应',
+                '投标总报价：100.00万元\n服务期限：1年\n项目编号：CG-2026-001\n',
+            ),
+        ],
+    )
+    assert checks.cross_section_consistency_check(ctx) == []
+
+    months_vs_days = CheckContext(
+        project_id='p6',
+        bid_sections=[
+            _section('s1', 'technical', '技术方案', '服务期限：30日历天\n'),
+            _section('s2', 'commercial', '商务响应', '服务期限：30天\n'),
+        ],
+    )
+    assert checks.cross_section_consistency_check(months_vs_days) == []
+
+
+def test_cross_section_consistency_name_boundary_extracts_person_name():
+    """“张三负责实施” must capture 张三, not 张三负责, and match “张三” in another chapter."""
+    ctx = CheckContext(
+        project_id='p7',
+        bid_sections=[
+            _section('s1', 'technical', '技术方案', '项目负责人：张三\n'),
+            _section('s2', 'commercial', '商务响应', '项目负责人为张三负责实施。\n'),
+        ],
+    )
+    assert checks.cross_section_consistency_check(ctx) == []
+
+    conflict = CheckContext(
+        project_id='p8',
+        bid_sections=[
+            _section('s1', 'technical', '技术方案', '项目负责人：张三\n'),
+            _section('s2', 'commercial', '商务响应', '项目负责人为李四负责实施。\n'),
+        ],
+    )
+    findings = checks.cross_section_consistency_check(conflict)
+    assert [finding.title for finding in findings] == ['跨章节不一致：项目负责人（2 种写法）'] or any(
+        '项目负责人' in finding.title for finding in findings
+    )
+    assert findings and findings[0].severity == 'high'
+
+
+def test_pricing_check_ignores_reference_amounts_and_reports_distinct_values():
+    reference_ctx = CheckContext(
+        project_id='p9',
+        outline_markdown=(
+            '采购预算：300万元。投标总报价：268万元（大写：贰佰陆拾捌万元整）。'
+            '合同金额：268万元；营业收入：5860万元。'
+        ),
+    )
+    assert checks.pricing_check(reference_ctx) == []
+
+    contract_only = CheckContext(
+        project_id='p9b',
+        outline_markdown='附件合同金额：268万元；审计报告营业收入：5860万元。',
+    )
+    assert checks.pricing_check(contract_only) == []
+
+    conflict_ctx = CheckContext(
+        project_id='p10',
+        outline_markdown='投标总报价：268万元（大写：贰佰陆拾捌万元整）。报价总额：280万元。',
+    )
+    findings = checks.pricing_check(conflict_ctx)
+    assert [finding.check_name for finding in findings] == ['pricing_check']
+    assert '268' in findings[0].detail and '280' in findings[0].detail
+    assert '2 种' in findings[0].detail
+
+
+def test_cross_section_consistency_ignores_placeholders_and_linewrap_prefix():
+    ctx = CheckContext(
+        project_id='p13',
+        bid_sections=[
+            _section(
+                's1', 'qualification', '资格证明文件',
+                '项目名称：安徽水利水电职业技术学院文献管理\n> 系统升级和读者服务设备升级\n',
+            ),
+            _section(
+                's2', 'commercial', '商务响应',
+                '项目名称：安徽水利水电职业技术学院文献管理系统升级和读者服务设备升级\n',
+            ),
+            _section(
+                's3', 'other', '其他材料',
+                '项目名称：【待补充】）的招标文件（项目编号：【待补充】）\n',
+            ),
+        ],
+    )
+    assert checks.cross_section_consistency_check(ctx) == []
+
+
+def test_selfcheck_accepts_draft_requirements_without_false_noise():
+    ctx = CheckContext(
+        project_id='p11',
+        requirements=[
+            {'category': 'qualification', 'review_status': 'draft'},
+            {'category': 'rejection', 'review_status': 'draft'},
+        ],
+        bid_sections=[
+            {'id': 's1', 'title': '技术响应与实施方案', 'body_markdown': '正文'},
+            {'id': 's2', 'title': '报价与价格组成', 'body_markdown': '正文'},
+        ],
+        response_matrix=[{'requirement_item_id': 'r1', 'response_status': 'responded'}],
+    )
+    assert checks.selfcheck_list(ctx) == []
+
+    missing = CheckContext(
+        project_id='p12',
+        requirements=[{'category': 'qualification', 'review_status': 'draft'}],
+        bid_sections=[
+            {'id': 's1', 'title': '技术响应与实施方案', 'body_markdown': '正文'},
+            {'id': 's2', 'title': '报价与价格组成', 'body_markdown': '正文'},
+        ],
+        response_matrix=[{'requirement_item_id': 'r1', 'response_status': 'responded'}],
+    )
+    findings = checks.selfcheck_list(missing)
+    assert [finding.title for finding in findings] == ['自查未通过：废标条款已抽取']

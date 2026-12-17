@@ -164,10 +164,19 @@ def collect_evidence(project_id: str, user: Principal, *, bid: dict, section: di
                         'requirement_item_id': item['id'],
                         'requirement_title': item.get('title'),
                         'requirement_value': item.get('normalized_value') or item.get('raw_text'),
+                        'requirement_raw_text': item.get('raw_text'),
                         'requirement_category': item.get('category'),
                         'requirement_source_refs': item.get('source_refs') or [],
+                        'requirement_field_key': item.get('field_key'),
                         'response_status': 'mapped',
                     })
+
+    def _requirement_value(row: dict) -> str | None:
+        value = (row.get('requirement_value') or '').strip()
+        criteria = (row.get('requirement_raw_text') or '').strip()
+        if row.get('requirement_category') == 'scoring' and criteria and criteria != value:
+            return f'{value}：{criteria}' if value else criteria
+        return value or criteria or None
 
     usable_assets = assets.list_for_project(project_id, user, usable_only=True)
     matched_assets = []
@@ -176,7 +185,7 @@ def collect_evidence(project_id: str, user: Principal, *, bid: dict, section: di
             'category': row.get('requirement_category'),
             'title': row.get('requirement_title'),
             'normalized_value': row.get('requirement_value'),
-            'raw_text': row.get('requirement_value'),
+            'raw_text': row.get('requirement_raw_text') or row.get('requirement_value'),
         }
         matched_assets.extend(enterprise_assets.match_assets_for_requirement(req, usable_assets))
     # Dedupe assets
@@ -203,8 +212,9 @@ def collect_evidence(project_id: str, user: Principal, *, bid: dict, section: di
                 })
         items_out.append({
             'id': row.get('requirement_item_id'),
+            'field_key': row.get('requirement_field_key'),
             'title': row.get('requirement_title'),
-            'value': row.get('requirement_value'),
+            'value': _requirement_value(row),
             'category': row.get('requirement_category'),
             'response_status': row.get('response_status'),
             'quotes': quotes,
@@ -229,6 +239,7 @@ def _attach_asset_quotes(
     for row in linked[:4]:
         query_parts.append(str(row.get('requirement_title') or ''))
         query_parts.append(str(row.get('requirement_value') or '')[:120])
+        query_parts.append(str(row.get('requirement_raw_text') or '')[:160])
     query = ' '.join(part.strip() for part in query_parts if part and part.strip())[:500]
     if not query:
         return

@@ -1124,7 +1124,15 @@ function renderAnalysis() {
   const s = scoring.summary || {};
   const scoringSource = s.source === "parsed_table" ? "评分表结构化解析" : "要求清单";
   const groupNote = (s.group_count || 0) > 1 ? ` · 共 ${s.group_count} 张评分表` : "";
-  $("scoringSummary").textContent = `${scoringSource}${groupNote} · 共 ${s.total_items || 0} 项评分 · 可识别分值 ${s.total_score || 0} 分 · 已映射章节 ${s.covered_sections || 0} · 已起草 ${s.drafted_sections || 0} · 待处理 ${s.open_items || 0}`;
+  const groupTotals = (s.groups || []).filter((group) => group.group).map((group) => `${group.group} ${group.total_score || 0} 分`).join(" / ");
+  $("scoringSummary").textContent = `${scoringSource}${groupNote} · 共 ${s.total_items || 0} 项评分 · 可识别分值 ${s.total_score || 0} 分${groupTotals ? `（${groupTotals}）` : ""} · 已映射章节 ${s.covered_sections || 0} · 已起草 ${s.drafted_sections || 0} · 待处理 ${s.open_items || 0}`;
+  const scoringWarnings = s.warnings || scoring.warnings || [];
+  if (scoringWarnings.length) {
+    const warnRow = element("article", "", "analysis-item gap-medium");
+    warnRow.append(element("div", "评分表完整性提示", "analysis-title"));
+    analysisDetail(warnRow, "请核对以下提示", scoringWarnings.map((warning) => warning.message || warning));
+    scoringBox.append(warnRow);
+  }
   if (!scoring.items?.length) {
     scoringBox.append(element("p", "未从评分表或要求清单中解析到评分项。", "empty-list"));
   }
@@ -1148,6 +1156,13 @@ function renderAnalysis() {
     analysisDetail(row, "缺口／待办", [...(item.missing_materials || []), item.todo].filter(Boolean));
     if (item.criteria_raw) analysisDetail(row, "评分原文", [item.criteria_raw]);
     scoringBox.append(row);
+  }
+  const unmatchedScoring = scoring.unmatched_requirement_scoring || [];
+  if (unmatchedScoring.length) {
+    const note = element("article", "", "analysis-item");
+    note.append(element("div", "要求清单中未匹配评分表的评分项", "analysis-title"));
+    analysisDetail(note, "可能来自其他评分表片段或旧抽取结果，请人工核对", unmatchedScoring.map((entry) => `${entry.title || "未命名"}${entry.normalized_value ? `（${entry.normalized_value}）` : ""}`));
+    scoringBox.append(note);
   }
 
   const risk = analysis.risk;
@@ -1179,6 +1194,12 @@ function renderAnalysis() {
   const g = gaps.summary || {};
   const gp = g.by_priority || {};
   $("gapsSummary").textContent = `共 ${g.total || 0} 项缺口（高 ${gp.high || 0}／中 ${gp.medium || 0}／低 ${gp.low || 0}）· 过期资产 ${g.asset_gap_count || 0} 项`;
+  if ((gaps.warnings || []).length) {
+    const warnRow = element("article", "", "analysis-item gap-medium");
+    warnRow.append(element("div", "评分表完整性提示", "analysis-title"));
+    analysisDetail(warnRow, "部分评分项可能未解析，缺口清单未必完整", gaps.warnings.map((warning) => warning.message || warning));
+    gapBox.append(warnRow);
+  }
   if (!gaps.gaps?.length) {
     gapBox.append(element("p", "当前没有识别到材料缺口。", "empty-list"));
   }

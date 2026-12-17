@@ -7,156 +7,279 @@
   "overview": [
     {
       "id": "project_name",
-      "field_keys": ["project_name"],
-      "must_contain_any": ["海关总署2025年数据治理咨询及实施服务采购项目"]
+      "field_keys": [
+        "project_name"
+      ],
+      "must_contain_any": [
+        "海关总署2025年数据治理咨询及实施服务采购项目"
+      ]
     },
     {
       "id": "project_code",
-      "field_keys": ["project_code"],
-      "must_contain_any": ["CG2025-BJ-GK-FW-017"]
+      "field_keys": [
+        "project_code"
+      ],
+      "must_contain_any": [
+        "CG2025-BJ-GK-FW-017"
+      ]
     },
     {
       "id": "buyer_name",
-      "field_keys": ["buyer_name"],
-      "must_contain_any": ["海关总署"]
+      "field_keys": [
+        "buyer_name"
+      ],
+      "must_contain_any": [
+        "海关总署"
+      ]
     },
     {
       "id": "agency_name",
-      "field_keys": ["agency_name"],
-      "must_contain_any": ["海关总署物资装备采购中心"]
+      "field_keys": [
+        "agency_name"
+      ],
+      "must_contain_any": [
+        "海关总署物资装备采购中心"
+      ]
     },
     {
       "id": "budget",
-      "field_keys": ["budget_text"],
-      "must_contain_any": ["9,600,000", "9600000", "3,600,000", "3600000"]
+      "field_keys": [
+        "budget_text"
+      ],
+      "must_contain_any": [
+        "9,600,000",
+        "9600000",
+        "3,600,000",
+        "3600000"
+      ]
     },
     {
       "id": "procurement_method",
-      "field_keys": ["procurement_method"],
-      "must_contain_any": ["公开招标", "综合评分法"]
+      "field_keys": [
+        "procurement_method"
+      ],
+      "must_contain_any": [
+        "公开招标",
+        "综合评分法"
+      ]
     },
     {
       "id": "joint_venture",
-      "field_keys": ["joint_venture"],
-      "must_contain_any": ["不接受联合体"]
+      "field_keys": [
+        "joint_venture"
+      ],
+      "must_contain_any": [
+        "不接受联合体"
+      ]
     },
     {
       "id": "bid_deadline",
-      "field_keys": ["bid_deadline"],
-      "must_contain_any": ["2025-11-10", "2025年11月10日"]
+      "field_keys": [
+        "bid_deadline"
+      ],
+      "must_contain_any": [
+        "2025-11-10",
+        "2025年11月10日"
+      ]
     },
     {
       "id": "open_time",
-      "field_keys": ["open_time"],
-      "must_contain_any": ["2025-11-10", "2025年11月10日"]
+      "field_keys": [
+        "open_time"
+      ],
+      "must_contain_any": [
+        "2025-11-10",
+        "2025年11月10日"
+      ]
     }
   ],
   "qualification_clauses": [
     {
       "id": "gov_procurement_law_22",
-      "must_contain_any": ["第二十二条"]
+      "must_contain_any": [
+        "第二十二条"
+      ]
     },
     {
       "id": "credit_china_restriction",
-      "categories": ["qualification", "rejection"],
-      "must_contain_any": ["信用中国", "失信被执行人", "重大税收违法"]
+      "categories": [
+        "qualification",
+        "rejection"
+      ],
+      "must_contain_any": [
+        "信用中国",
+        "失信被执行人",
+        "重大税收违法"
+      ]
     },
     {
       "id": "joint_venture_not_accepted",
-      "must_contain_any": ["不接受联合体"]
+      "must_contain_any": [
+        "不接受联合体"
+      ]
     },
     {
       "id": "import_products_not_accepted",
-      "must_contain_any": ["不接受进口产品"]
+      "must_contain_any": [
+        "不接受进口产品"
+      ]
     },
     {
       "id": "independent_legal_financial",
-      "must_contain_any": ["法律上和财务上独立", "获取了招标文件"]
+      "must_contain_any": [
+        "法律上和财务上独立",
+        "获取了招标文件"
+      ]
     }
   ],
   "rejection_clauses": [
     {
       "id": "price_over_budget_or_cap",
-      "must_contain_any": ["采购预算或最高限价", "超出本项目公布", "采购预算"]
+      "must_contain_any": [
+        "采购预算或最高限价",
+        "超出本项目公布",
+        "采购预算"
+      ]
     },
     {
       "id": "format_signature_seal",
-      "must_contain_any": ["未按照招标文件规定格式、签署、盖章", "签署、盖章"]
+      "must_contain_any": [
+        "未按照招标文件规定格式、签署、盖章",
+        "签署、盖章"
+      ]
     },
     {
       "id": "qualification_or_compliance_failed",
-      "must_contain_any": ["未通过资格条件审查或符合性审查", "未通过资格条件审查"]
+      "must_contain_any": [
+        "未通过资格条件审查或符合性审查",
+        "未通过资格条件审查"
+      ]
     },
     {
       "id": "unacceptable_conditions",
-      "must_contain_any": ["采购人不能接受的附加条件", "附加条件"]
+      "must_contain_any": [
+        "采购人不能接受的附加条件",
+        "附加条件"
+      ]
     },
     {
       "id": "star_clause_not_met",
-      "must_contain_any": ["★号条款", "★条款", "★”号条款"]
+      "must_contain_any": [
+        "★号条款",
+        "★条款",
+        "★”号条款"
+      ]
     },
     {
       "id": "collusive_bidding",
-      "must_contain_any": ["串通投标", "恶意串通"]
+      "must_contain_any": [
+        "串通投标",
+        "恶意串通"
+      ]
     },
     {
       "id": "incomplete_signature",
-      "must_contain_any": ["签章不完整"]
+      "must_contain_any": [
+        "签章不完整"
+      ]
     },
     {
       "id": "abnormally_low_price",
-      "must_contain_any": ["明显低于其他", "不能证明其报价合理性"]
+      "must_contain_any": [
+        "明显低于其他",
+        "不能证明其报价合理性"
+      ]
     },
     {
       "id": "insufficient_suppliers_void",
-      "must_contain_any": ["不足三家", "不足3家"]
+      "must_contain_any": [
+        "不足三家",
+        "不足3家"
+      ]
     }
   ],
   "scoring_items": [
     {
       "id": "price_review",
+      "group": "第2包",
       "score": 10,
-      "must_contain_any": ["价格评审", "低价优先法", "价格分"]
+      "must_contain_any": [
+        "价格评审",
+        "低价优先法",
+        "价格分"
+      ]
     },
     {
       "id": "comprehensive_strength",
+      "group": "第2包",
       "score": 1,
-      "must_contain_any": ["综合实力", "ISO20000", "ISO27001"]
+      "must_contain_any": [
+        "综合实力",
+        "ISO20000",
+        "ISO27001"
+      ]
     },
     {
       "id": "bidder_performance",
+      "group": "第2包",
       "score": 5,
-      "must_contain_any": ["投标人业绩", "同类项目业绩", "有效合同"]
+      "must_contain_any": [
+        "投标人业绩",
+        "同类项目业绩",
+        "有效合同"
+      ]
     },
     {
       "id": "important_technical_indicators",
+      "group": "第2包",
       "score": 46,
-      "must_contain_any": ["重要技术服务指标响应程度", "重要技术服务指标", "重要指标"]
+      "must_contain_any": [
+        "重要技术服务指标响应程度",
+        "重要技术服务指标",
+        "重要指标"
+      ]
     },
     {
       "id": "general_technical_indicators",
+      "group": "第2包",
       "score": 18,
-      "must_contain_any": ["一般技术服务指标响应程度", "一般技术服务指标", "普通指标"]
+      "must_contain_any": [
+        "一般技术服务指标响应程度",
+        "一般技术服务指标",
+        "普通指标"
+      ]
     },
     {
       "id": "technical_plan",
+      "group": "第2包",
       "score": 5,
-      "must_contain_any": ["技术方案"]
+      "must_contain_any": [
+        "技术方案"
+      ]
     },
     {
       "id": "implementation_plan",
+      "group": "第2包",
       "score": 5,
-      "must_contain_any": ["实施方案"]
+      "must_contain_any": [
+        "实施方案"
+      ]
     },
     {
       "id": "training_plan",
+      "group": "第2包",
       "score": 5,
-      "must_contain_any": ["培训方案"]
+      "must_contain_any": [
+        "培训方案"
+      ]
     },
     {
       "id": "service_plan",
+      "group": "第2包",
       "score": 5,
-      "must_contain_any": ["服务方案"]
+      "must_contain_any": [
+        "服务方案"
+      ]
     }
   ]
 }

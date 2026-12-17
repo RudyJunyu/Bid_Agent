@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import urllib.request
 from pathlib import Path
@@ -52,7 +53,11 @@ def has_evidence(item: dict[str, Any]) -> bool:
 
 
 def match_needles(text: str, needles: list[str]) -> bool:
-    return any(needle and needle in text for needle in needles)
+    compact_text = re.sub(r'\s+', '', text or '')
+    return any(
+        needle and re.sub(r'\s+', '', needle) in compact_text
+        for needle in needles
+    )
 
 
 def score_overview(items: list[dict[str, Any]], specs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -123,30 +128,128 @@ def score_clauses(
     }
 
 
+def _extract_item_score(item: dict[str, Any]) -> float | None:
+    if item.get('max_score') is not None:
+        try:
+            return float(item['max_score'])
+        except (TypeError, ValueError):
+            pass
+    for key in ('normalized_value', 'title'):
+        match = re.search(r'(\d+(?:\.\d+)?)\s*分', str(item.get(key) or ''))
+        if match:
+            return float(match.group(1))
+    return None
+
+
+def _item_group(item: dict[str, Any]) -> str | None:
+    group = str(item.get('group') or '').strip()
+    if group:
+        return re.sub(r'\s+', '', group)
+    field_key = str(item.get('field_key') or '')
+    match = re.match(r'score:([^:]+):', field_key)
+    if match and match.group(1) not in {'', 'default'}:
+        return re.sub(r'\s+', '', match.group(1))
+    match = re.search(r'（\s*(第\s*[0-9一二三四五六七八九十]+\s*包)\s*）', str(item.get('title') or ''))
+    if match:
+        return re.sub(r'\s+', '', match.group(1))
+    return None
+
+
 def score_scoring(items: list[dict[str, Any]], specs: list[dict[str, Any]]) -> dict[str, Any]:
-    """Score scoring-item recall (pool = category=scoring, no category override)."""
+    """Score scoring-item recall with one-to-one matching, score and package checks.
+
+    Metrics:
+      recall          keyword-matched, one-to-one identity recall
+      score_accuracy  among matched specs that declare a score, fraction whose
+                      extracted score equals the golden score
+      group_accuracy  among matched specs that declare a group, fraction matched
+                      to an item carrying the same package group
+      evidence_on_hits  fraction of hits with source evidence
+    Pool is ``category=scoring`` (no category override). A parsed scoring item
+    from a different known package is never matched to a spec for another package.
+    """
     pool = [item for item in items if item.get('category') == 'scoring']
+    used: set[int] = set()
     rows = []
     for spec in specs:
-        hit_item = None
-        for item in pool:
-            if match_needles(item_text(item), list(spec.get('must_contain_any') or [])):
-                hit_item = item
-                break
+        needles = list(spec.get('must_contain_any') or [])
+        spec_group = str(spec.get('group') or '').strip()
+        spec_group = re.sub(r'\s+', '', spec_group) if spec_group else ''
+        spec_score = spec.get('score')
+        spec_score_value = float(spec_score) if spec_score is not None else None
+        candidates = []
+        for index, item in enumerate(pool):
+            if index in used:
+                continue
+            if not match_needles(item_text(item), needles):
+                continue
+            item_group = _item_group(item)
+            if spec_group and item_group and item_group != spec_group:
+                continue
+            group_match = None
+            if spec_group:
+                if item_group:
+                    group_match = item_group == spec_group
+                else:
+                    group_match = spec_group in re.sub(r'\s+', '', item_text(item))
+            extracted_score = _extract_item_score(item)
+            score_match = None
+            if spec_score_value is not None:
+                score_match = (
+                    extracted_score is not None
+                    and abs(extracted_score - spec_score_value) <= 0.01
+                )
+            candidates.append((
+                0 if group_match else 1,
+                0 if score_match else 1,
+                0 if has_evidence(item) else 1,
+                index,
+                item,
+                group_match,
+                score_match,
+                extracted_score,
+                item_group,
+            ))
+        if candidates:
+            candidates.sort(key=lambda entry: entry[:4])
+            _, _, _, chosen_index, hit_item, group_match, score_match, extracted_score, item_group = candidates[0]
+            used.add(chosen_index)
+        else:
+            hit_item = None
+            group_match = None
+            score_match = None
+            extracted_score = None
+            item_group = None
         rows.append({
             'id': spec.get('id'),
+            'group': spec.get('group'),
             'score': spec.get('score'),
             'hit': hit_item is not None,
             'evidence': has_evidence(hit_item) if hit_item else False,
             'title': (hit_item or {}).get('title'),
+            'extracted_score': extracted_score,
+            'score_correct': score_match,
+            'extracted_group': item_group,
+            'group_correct': group_match,
         })
     hits = [row for row in rows if row['hit']]
     evid = [row for row in hits if row['evidence']]
+    score_rows = [row for row in hits if row['score'] is not None]
+    group_rows = [row for row in hits if row['group']]
+    score_correct = [row for row in score_rows if row['score_correct']]
+    group_correct = [row for row in group_rows if row['group_correct']]
     return {
         'total': len(rows),
         'hits': len(hits),
         'recall': (len(hits) / len(rows)) if rows else 0.0,
         'evidence_on_hits': (len(evid) / len(hits)) if hits else 0.0,
+        'one_to_one': True,
+        'score_checked': len(score_rows),
+        'score_correct': len(score_correct),
+        'score_accuracy': (len(score_correct) / len(score_rows)) if score_rows else 0.0,
+        'group_checked': len(group_rows),
+        'group_correct': len(group_correct),
+        'group_accuracy': (len(group_correct) / len(group_rows)) if group_rows else 0.0,
         'pool_size': len(pool),
         'rows': rows,
     }
@@ -225,10 +328,18 @@ def main() -> int:
     if sc['total']:
         print(
             f"scoring recall={sc['hits']}/{sc['total']} ({sc['recall']:.0%}) "
-            f"pool={sc['pool_size']} evidence_on_hits={sc['evidence_on_hits']:.0%}"
+            f"pool={sc['pool_size']} evidence_on_hits={sc['evidence_on_hits']:.0%} "
+            f"score_accuracy={sc['score_correct']}/{sc['score_checked']} ({sc['score_accuracy']:.0%}) "
+            f"group_accuracy={sc['group_correct']}/{sc['group_checked']} ({sc['group_accuracy']:.0%})"
         )
         for row in sc['rows']:
-            print(f"  [{'HIT' if row['hit'] else 'MISS'}] {row['id']}: {row.get('title') or ''}")
+            flags = []
+            if row['score'] is not None:
+                flags.append('score-ok' if row['score_correct'] else f"score={row['extracted_score']}")
+            if row['group']:
+                flags.append('group-ok' if row['group_correct'] else f"group={row['extracted_group']}")
+            suffix = f" [{', '.join(flags)}]" if flags else ''
+            print(f"  [{'HIT' if row['hit'] else 'MISS'}] {row['id']}: {row.get('title') or ''}{suffix}")
     return 0
 
 

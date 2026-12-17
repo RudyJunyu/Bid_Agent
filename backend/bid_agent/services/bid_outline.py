@@ -4,6 +4,7 @@ from __future__ import annotations
 from bid_agent.core.identity import Principal
 from bid_agent.repositories import bids, requirements as requirement_repo, stages, workspace
 from bid_agent.services.score_coverage import build_aligned_outline, scoring_matrix_from_requirements
+from bid_agent.services.scoring_requirements import sync_scoring_requirements
 
 
 def outline_from_requirements(
@@ -39,9 +40,15 @@ def outline_from_requirements(
         raise ValueError('项目尚无文档版本，无法从要求生成目录')
 
     extractor = requirement_repo.latest_extractor_version(version_id, user)
-    items = requirement_repo.list_for_version(
-        version_id, user, extractor_version=extractor,
+    synced = sync_scoring_requirements(
+        project_id=project_id, document_version_id=version_id, user=user,
     )
+    if synced is not None:
+        items = synced
+    else:
+        items = requirement_repo.list_for_version(
+            version_id, user, extractor_version=extractor,
+        )
     confirmed_or_draft = [
         item for item in items
         if item.get('review_status') in {'confirmed', 'draft', 'conflict'}

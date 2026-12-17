@@ -1,5 +1,13 @@
 # 0.3.0 验证记录
 
+## 2026-12-17 12:51：复核问题修复（多包评分身份、主链路接入、跨章节与评测）
+
+- **多包评分与解析补齐**：`scoring_table.py` 跨页截断行 `pending_row` 合并使安徽评分表由 12 项 170 分补齐为 **13 项 200 分**（第1包 8 项 100 分含价格分 30，第2包 5 项 100 分）；安阳 8 项 100、海关 9 项 100 分。新增 `services/scoring_requirements.py` 以 `field_key=score:{group}:{hash}` 作为独立身份，多包同名标题带 `（第X包）` 展示后缀；抽取落库、目录规划、响应矩阵、评分覆盖、材料缺口与证据成章接入主链路，人工已审核项保留；`scoring_analysis` 新增分组小计、完整性警告与未匹配要求评分项，`material_gaps` 按独立 `id` 去重并透传警告，前端展示提示。
+- **跨章节与审查降噪**：`cross_section_consistency_check` 仅报告不同章节之间的归一化冲突，金额/期限/编号归一、姓名边界识别、忽略占位符与换行截断；`pricing_check` 只比较报价语境金额并输出去重值明细；`selfcheck_list` 资格/废标检查改为存在性判断，消除草稿要求固定 medium 噪声。对三份基线旧章节重跑跨章节与报价检查均为 0 条；原审查误报用例改为自动化回归。
+- **评测升级**：`score_scoring` 支持严格一对一、分值准确率与分包准确率；`eval_layered_baseline.py` 新增 `scoring_table` 层（召回、分值、包组、证明材料覆盖、golden 总分/分组完整性）；安徽 golden 校准为 13 项 200 分（拆第1/第2包价格分 30 并补包组），海关 9 项补第2包组。快照解析块复评：安徽解析表 **13/13 召回、13/13 分值、13/13 分包** 且两组合计 100/100；海关 **9/9、9/9、9/9**；`docs/evaluation/2026-12-17-layered-eval.json` 已刷新含 `scoring_table` 层。
+- **新增/扩展回归**：`tests/test_scoring_table.py`（跨页价格分 1 项）；`tests/test_scoring_requirements.py`（抽取合并、多包目录/矩阵/分析/缺口隔离、成章含评分标准、未匹配提示 3 项）；`tests/test_cross_section_check.py`（同章多值不报、金额/期限归一、姓名边界、真实冲突仍报、占位/换行前缀、`pricing_check`、`selfcheck_list`）；`tests/test_eval_scoring.py`（一对一/分值/分包/解析表层/golden 校准 4 项）。
+- **自动化结果**：SQLite 全量 `python -m pytest -q` **191 passed、4 skipped**；`ruff check backend tests scripts`、`node --check frontend/web/{workspace,app,api}.js` 通过；隔离基线库分析 API 三端点仍 200（旧库只读，展示未匹配旧要求项与分组小计）。PostgreSQL 集成测试本轮未跑（4 skipped 原样保留），真实模型三样例、浏览器点击验收未重跑；旧标书需重建目录/矩阵才会把历史评分项替换为 canonical 评分项。
+
 ## 2026-12-17 02:09：第八轮资产管理迁移兼容状态同步与幂等修复
 
 - **迁移兼容状态同步**：SQLite v11→v12 `_ensure_asset_state_columns` 与 PostgreSQL `b08_0004` 在回填 `review_status`／`enabled`／`validity_status` 时同步写入兼容 `status` 投影；旧库 `active` 且已过期或非法日期的证书迁移后直接为 `status=expired`、`usable=false`，不再残留在启用列表筛选条件中。

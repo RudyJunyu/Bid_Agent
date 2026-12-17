@@ -14,6 +14,27 @@ def _text(text, *, bid="t1", path=("第四章 评标办法（综合评分法）"
     return {"id": bid, "type": "section", "text": text, "page": None, "section_path": list(path)}
 
 
+def test_cross_page_truncated_price_row_merges_following_fragment():
+    blocks = [
+        _text('第1 包：', bid='p1'),
+        _table('\n'.join([
+            '| 类别 | 评分内容 | 评分标准 | 分值范围 |',
+            '| --- | --- | --- | --- |',
+            '|  | 价格分 | 价格分统一采用低价优先法，即满足招标文件要求且投标价格最 |  |',
+        ]), bid='t1', page='66'),
+        _table('\n'.join([
+            '| （30分） | 低的投标报价为评标基准价，其价格分为满分30 分。其他投标人 的价格分统一按照下列公式计算： 投标报价得分＝（评标基准价/投标报价）×30％×100 |',
+            '| --- | --- |',
+        ]), bid='t2', page='67'),
+    ]
+    items = scoring_items_from_blocks(blocks)
+    assert [(entry['group'], entry['title'], entry['max_score']) for entry in items] == [
+        ('第1包', '价格分', 30.0),
+    ]
+    assert '评标基准价' in items[0]['criteria_raw']
+    assert items[0]['dimension'] == '价格'
+
+
 def test_pipe_table_extracts_subitems_and_continuation():
     main = "\n".join([
         "| 条款 号 | 评分因素 | 评分标准 |",

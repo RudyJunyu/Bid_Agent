@@ -8,8 +8,8 @@ from __future__ import annotations
 import re
 
 from bid_agent.core.identity import Principal
-from bid_agent.repositories import assets, bids, jobs, requirements as requirement_repo, responses
-from bid_agent.services import enterprise_assets
+from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses
+from bid_agent.services import enterprise_assets, scoring_requirements
 from bid_agent.services.response_matrix import _substantive_body
 from bid_agent.services.score_coverage import _extract_score
 from bid_agent.services.scoring_table import (
@@ -62,16 +62,7 @@ def _item_text(item: dict) -> str:
 
 
 def _load_parsed_blocks(version_id: str | None, user: Principal) -> list[dict]:
-    if not version_id:
-        return []
-    try:
-        job = jobs.latest_version_job(version_id, user, kind='parse')
-        if not job or job.get('status') != 'succeeded':
-            return []
-        parsed = jobs.get_result(job['id'], user)
-        return list(parsed.get('blocks') or [])
-    except Exception:  # noqa: BLE001 - analysis views degrade to requirements-only
-        return []
+    return scoring_requirements.load_parsed_blocks(version_id, user)
 
 
 def _load_context(bid_version_id: str, user: Principal) -> dict:
@@ -251,27 +242,82 @@ def _scoring_row(item: dict, ctx: dict) -> dict:
         probe_item=item,
         row=row,
         section=section,
-        extra={'source': 'requirement'},
+        extra={
+            'id': f"req:{item['id']}",
+            'field_key': item.get('field_key'),
+            'source': 'requirement',
+        },
     )
 
 
-def _match_table_requirement(entry: dict, ctx: dict) -> dict | None:
-    title = re.sub(r'\s+', '', entry.get('title') or '')
+def _norm_title(text: str) -> str:
+    return re.sub(r'\s+', '', text or '')
+
+
+def _group_conflict(candidate_title: str, group: str) -> bool:
+    """True when candidate title is qualified with a different package group."""
+    if not group:
+        return False
+    found = re.search(r'（\s*(第\s*[0-9一二三四五六七八九十]+\s*包)\s*）', candidate_title or '')
+    if not found:
+        return False
+    return _norm_title(found.group(1)) != _norm_title(group)
+
+
+def _match_table_requirement(
+    entry: dict,
+    ctx: dict,
+    *,
+    field_key: str | None = None,
+    used: set[str] | None = None,
+) -> dict | None:
+    """Match a parsed scoring entry to a persisted scoring requirement.
+
+    Exact ``field_key`` matches win; title matching is a fallback limited to a
+    single unused candidate whose package group does not conflict, so equal
+    titles across packages never collapse onto one requirement item.
+    """
+    used = used if used is not None else set()
+    req_items = [
+        item for item in ctx['items']
+        if item.get('category') == 'scoring' and item.get('review_status') != 'rejected'
+    ]
+    if field_key:
+        for item in req_items:
+            if item.get('field_key') == field_key and item['id'] not in used:
+                return item
+    title = _norm_title(entry.get('title') or '')
     if not title:
         return None
-    for item in ctx['items']:
-        if item.get('category') != 'scoring' or item.get('review_status') == 'rejected':
+    group = entry.get('group') or ''
+    candidates = []
+    for item in req_items:
+        if item['id'] in used:
             continue
-        candidate = re.sub(r'\s+', '', item.get('title') or '')
-        if candidate and len(candidate) >= 2 and (candidate == title or candidate in title or title in candidate):
-            return item
+        candidate = item.get('title') or ''
+        if _group_conflict(candidate, group):
+            continue
+        cleaned = _norm_title(candidate)
+        if len(cleaned) >= 2 and (cleaned == title or cleaned in title or title in cleaned):
+            candidates.append(item)
+    if len(candidates) == 1:
+        return candidates[0]
     return None
 
 
-def _table_scoring_row(entry: dict, index: int, ctx: dict) -> dict:
+def _table_scoring_row(
+    entry: dict,
+    index: int,
+    ctx: dict,
+    *,
+    matched: dict | None,
+    field_key: str,
+    multi_group: bool,
+) -> dict:
     """Scoring row built from a parsed scoring table (primary source when present)."""
-    matched = _match_table_requirement(entry, ctx)
     source = entry.get('source') or {}
+    row_identity = f'scoring:{field_key}'
+    display_title = scoring_requirements.scoring_display_title(entry, multi_group) or '评分项'
     source_refs = [{
         'block_id': source.get('block_id'),
         'page': source.get('page'),
@@ -285,15 +331,15 @@ def _table_scoring_row(entry: dict, index: int, ctx: dict) -> dict:
         review_status = matched.get('review_status') or 'draft'
     else:
         row = None
-        section = _resolve_section({'title': entry.get('title') or ''}, None, ctx)
-        requirement_item_id = f"table:{source.get('block_id') or 'block'}:{index}"
+        section = _resolve_section({'title': display_title}, None, ctx)
+        requirement_item_id = row_identity
         review_status = 'draft'
     max_score = entry.get('max_score')
-    probe_item = {'title': entry.get('title') or '', 'raw_text': entry.get('criteria_raw') or ''}
+    probe_item = {'title': display_title, 'raw_text': entry.get('criteria_raw') or ''}
     return _build_scoring_row(
         ctx,
         requirement_item_id=requirement_item_id,
-        title=entry.get('title') or '评分项',
+        title=display_title,
         max_score=max_score,
         score_text=f'{max_score:g}分' if max_score is not None else '',
         criteria_raw=entry.get('criteria_raw') or '',
@@ -305,6 +351,8 @@ def _table_scoring_row(entry: dict, index: int, ctx: dict) -> dict:
         row=row,
         section=section,
         extra={
+            'id': row_identity,
+            'field_key': field_key,
             'source': 'parsed_table',
             'dimension': entry.get('dimension') or '',
             'group': entry.get('group') or '',
@@ -316,7 +364,88 @@ def _table_scoring_row(entry: dict, index: int, ctx: dict) -> dict:
 
 def _table_scoring_rows(ctx: dict) -> list[dict]:
     entries = scoring_items_from_blocks(ctx.get('parsed_blocks') or [])
-    return [_table_scoring_row(entry, index, ctx) for index, entry in enumerate(entries)]
+    if not entries:
+        return []
+    multi_group = len({entry.get('group') for entry in entries if entry.get('group')}) > 1
+    used: set[str] = set()
+    resolved = []
+    for index, entry in enumerate(entries):
+        field_key = scoring_requirements.scoring_field_key(entry)
+        matched = _match_table_requirement(entry, ctx, field_key=field_key, used=used)
+        if matched:
+            used.add(matched['id'])
+        resolved.append((entry, index, matched, field_key))
+    return [
+        _table_scoring_row(
+            entry, index, ctx, matched=matched, field_key=field_key, multi_group=multi_group,
+        )
+        for entry, index, matched, field_key in resolved
+    ]
+
+
+def _expected_total_from_blocks(blocks: list[dict]) -> float | None:
+    pattern = re.compile(r'综合评分\s*(?:满分|总分)[^\d\n]{0,6}(\d+(?:\.\d+)?)\s*分')
+    for block in blocks or []:
+        match = pattern.search(block.get('text') or '')
+        if match:
+            return float(match.group(1))
+    return None
+
+
+def _scoring_summary_extras(rows: list[dict], req_scoring: list[dict], ctx: dict) -> dict:
+    groups: dict[str, dict] = {}
+    for row in rows:
+        if row.get('source') != 'parsed_table':
+            continue
+        group = row.get('group') or ''
+        bucket = groups.setdefault(group, {
+            'group': group, 'item_count': 0, 'total_score': 0.0, 'items_without_score': 0,
+        })
+        bucket['item_count'] += 1
+        if row.get('max_score') is not None:
+            bucket['total_score'] = round(bucket['total_score'] + float(row['max_score']), 2)
+        else:
+            bucket['items_without_score'] += 1
+    group_totals = list(groups.values())
+    expected_total = _expected_total_from_blocks(ctx.get('parsed_blocks') or [])
+    warnings: list[dict] = []
+    if expected_total is not None:
+        for bucket in group_totals:
+            total = bucket['total_score']
+            if total + 0.01 < expected_total:
+                missing = round(expected_total - total, 2)
+                warnings.append({
+                    'code': 'group_total_incomplete',
+                    'group': bucket['group'],
+                    'expected_total': expected_total,
+                    'actual_total': total,
+                    'missing_score': missing,
+                    'message': (
+                        f'评分表分组「{bucket["group"] or "默认"}」识别总分 {total:g} 分，'
+                        f'低于文件综合评分满分 {expected_total:g} 分，可能遗漏评分项（缺 {missing:g} 分）'
+                    ),
+                })
+    matched_ids = {
+        row.get('matched_requirement_item_id')
+        for row in rows
+        if row.get('source') == 'parsed_table' and row.get('matched_requirement_item_id')
+    }
+    unmatched = [
+        {
+            'id': item['id'],
+            'title': item.get('title'),
+            'normalized_value': item.get('normalized_value'),
+            'review_status': item.get('review_status') or 'draft',
+        }
+        for item in req_scoring
+        if item['id'] not in matched_ids
+    ]
+    return {
+        'group_totals': group_totals,
+        'expected_total': expected_total,
+        'warnings': warnings,
+        'unmatched_requirement_scoring': unmatched,
+    }
 
 
 def scoring_analysis(bid_version_id: str, user: Principal) -> dict:
@@ -337,6 +466,7 @@ def scoring_analysis(bid_version_id: str, user: Principal) -> dict:
     by_gap: dict[str, int] = {}
     for row in rows:
         by_gap[row['gap_status']] = by_gap.get(row['gap_status'], 0) + 1
+    extras = _scoring_summary_extras(table_rows, req_scoring, ctx)
     return {
         'bid_version_id': bid_version_id,
         'project_id': ctx['project_id'],
@@ -353,8 +483,13 @@ def scoring_analysis(bid_version_id: str, user: Principal) -> dict:
             'requirement_scoring_items': len(req_scoring),
             'table_scoring_items': len(table_rows),
             'group_count': len({row.get('group') for row in rows if row.get('group')}),
+            'expected_total': extras['expected_total'],
+            'groups': extras['group_totals'],
+            'warnings': extras['warnings'],
+            'unmatched_requirement_scoring': len(extras['unmatched_requirement_scoring']),
         },
         'items': rows,
+        'unmatched_requirement_scoring': extras['unmatched_requirement_scoring'],
     }
 
 
@@ -469,9 +604,10 @@ def material_gaps(bid_version_id: str, user: Principal) -> dict:
     seen: set[str] = set()
 
     def _push(entry: dict) -> None:
-        if entry['requirement_item_id'] in seen:
+        key = entry.get('id') or entry['requirement_item_id']
+        if key in seen:
             return
-        seen.add(entry['requirement_item_id'])
+        seen.add(key)
         gaps.append(entry)
 
     items = [item for item in ctx['items'] if item.get('review_status') != 'rejected']
@@ -480,6 +616,9 @@ def material_gaps(bid_version_id: str, user: Principal) -> dict:
         if row['gap_status'] == 'drafted':
             continue
         _push({
+            'id': row.get('id'),
+            'field_key': row.get('field_key'),
+            'group': row.get('group'),
             'requirement_item_id': row['requirement_item_id'],
             'category': 'scoring',
             'title': row['title'],
@@ -502,6 +641,8 @@ def material_gaps(bid_version_id: str, user: Principal) -> dict:
             if row['gap_status'] == 'drafted':
                 continue
             _push({
+                'id': row.get('id'),
+                'field_key': row.get('field_key'),
                 'requirement_item_id': row['requirement_item_id'],
                 'category': 'scoring',
                 'title': row['title'],
@@ -561,6 +702,14 @@ def material_gaps(bid_version_id: str, user: Principal) -> dict:
         }
         for asset in ctx['expired_assets']
     ]
+    scoring_extras = _scoring_summary_extras(
+        table_scoring,
+        [
+            item for item in items
+            if item.get('category') == 'scoring'
+        ],
+        ctx,
+    )
     return {
         'bid_version_id': bid_version_id,
         'project_id': ctx['project_id'],
@@ -572,6 +721,8 @@ def material_gaps(bid_version_id: str, user: Principal) -> dict:
             'by_status': by_status,
             'asset_gap_count': len(asset_gaps),
         },
+        'warnings': scoring_extras['warnings'],
+        'group_totals': scoring_extras['group_totals'],
         'gaps': gaps,
         'asset_gaps': asset_gaps,
     }

@@ -480,7 +480,7 @@ def test_sqlite_v10_jobs_table_migrates_to_v11_preserving_rows(tmp_path, monkeyp
         assert not_null['document_version_id'] == 0
         row = conn.execute("SELECT id,kind,document_version_id,asset_version_id FROM jobs WHERE id='j_old'").fetchone()
         assert row == ('j_old', 'parse', 'dv_old', None)
-        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 12
+        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 13
         assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
 
 

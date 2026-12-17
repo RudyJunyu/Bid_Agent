@@ -1171,7 +1171,7 @@ function renderAnalysis() {
   if (unmatchedScoring.length) {
     const note = element("article", "", "analysis-item");
     note.append(element("div", "要求清单中未匹配评分表的评分项（待人工核对）", "analysis-title"));
-    analysisDetail(note, "可能来自其他评分表片段、旧抽取结果或人工确认修正，请确认或驳回", unmatchedScoring.map((entry) => `${entry.title || "未命名"}${entry.normalized_value ? `（${entry.normalized_value}）` : ""} · ${reviewLabels[entry.review_status] || entry.review_status || "草稿"}`));
+    analysisDetail(note, "可能来自其他评分表片段、旧抽取结果或人工确认修正，请确认或驳回", unmatchedScoring.map((entry) => `${entry.title || "未命名"}${entry.normalized_value ? `（${entry.normalized_value}）` : ""} · ${reviewLabels[entry.review_status] || entry.review_status || "草稿"}${entry.review_note ? ` · ${entry.review_note}` : ""}`));
     scoringBox.append(note);
   }
   const rejectedScoring = scoring.rejected_requirement_scoring || [];
@@ -1574,6 +1574,9 @@ function renderMatrix() {
     meta.append(element("span", matrixStatusLabels[row.response_status] || row.response_status, `state state-${row.response_status === "responded" || row.response_status === "drafted" ? "confirmed" : row.response_status === "waived" ? "skipped" : "draft"}`));
     meta.append(element("span", row.section_title ? `章节：${row.section_title}` : "未映射章节", "muted"));
     card.append(meta);
+    if (row.section_link_warning) {
+      card.append(element("div", `⚠ ${row.section_link_warning}`, "muted"));
+    }
     if ((row.missing_materials || []).length) {
       card.append(element("div", `待补：${row.missing_materials.join("；")}`, "muted"));
     }

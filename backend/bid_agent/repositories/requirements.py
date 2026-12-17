@@ -58,13 +58,14 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
                     '''UPDATE requirement_items
                        SET job_id=?, category=?, field_key=?, title=?, raw_text=?,
                            normalized_value=?, confidence=?, source_refs_json=?,
-                           review_status=?, extractor_version=?, updated_at=?
+                           review_status=?, review_note=?, extractor_version=?, updated_at=?
                        WHERE id=?''',
                     (
                         job_id, item['category'], item.get('field_key'), item['title'], item['raw_text'],
                         item.get('normalized_value'), float(item.get('confidence') or 0),
                         json.dumps(item.get('source_refs') or [], ensure_ascii=False),
                         item.get('review_status') or previous['review_status'] or 'draft',
+                        item.get('review_note') or '',
                         extractor_version, timestamp, previous['id'],
                     ),
                 )
@@ -74,14 +75,15 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
             conn.execute(
                 '''INSERT INTO requirement_items(
                     id,project_id,document_version_id,job_id,category,field_key,title,raw_text,
-                    normalized_value,confidence,review_status,source_refs_json,extractor_version,
-                    created_at,updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                    normalized_value,confidence,review_status,review_note,source_refs_json,
+                    extractor_version,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                 (
                     item_id, project_id, document_version_id, job_id,
                     item['category'], item.get('field_key'), item['title'], item['raw_text'],
                     item.get('normalized_value'), float(item.get('confidence') or 0),
                     item.get('review_status') or 'draft',
+                    item.get('review_note') or '',
                     json.dumps(item.get('source_refs') or [], ensure_ascii=False),
                     extractor_version, item.get('created_at') or timestamp,
                     item.get('updated_at') or timestamp,
@@ -223,8 +225,8 @@ def update_review(item_id: str, review_status: str, normalized_value: str | None
         value = normalized_value if normalized_value is not None else row['normalized_value']
         conn.execute(
             '''UPDATE requirement_items
-               SET review_status=?, normalized_value=?, updated_at=?
+               SET review_status=?, review_note=?, normalized_value=?, updated_at=?
                WHERE id=?''',
-            (review_status, value, now(), item_id),
+            (review_status, '', value, now(), item_id),
         )
         return public_item(conn.execute('SELECT * FROM requirement_items WHERE id=?', (item_id,)).fetchone())

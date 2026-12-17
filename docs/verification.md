@@ -1,5 +1,14 @@
 # 0.3.0 验证记录
 
+## 2026-12-17 14:10：历史映射纠错、人工章节状态重算与连续抽取结构化草稿保护
+
+- **章节映射来源与纠错**：`requirement_responses.manual_fields_json` 显式记录人工修改字段，API 行新增 `section_link_source`／`section_group_conflict`／`section_link_warning`，矩阵响应新增 `warnings`；矩阵重建先确定最终章节再重算状态，旧版无来源的跨包错误映射（`manual_fields_json IS NULL` 且章节与要求包组冲突）自动纠正为身份映射章节；人工指定的跨包冲突保留并告警；`bid_analysis._resolve_section` 忽略包组冲突的行内章节并按 `field_key`／`requirement_mapping` 解析。
+- **人工移动章节后的状态重算**：`response_matrix` 先确定最终生效章节（含人工移动／清空），再按该章节实际正文计算 `response_status` 与 `missing_materials`；`PATCH /v1/requirement-responses/{id}` 仅移动章节时对自动状态立即重算，重建矩阵复用同一逻辑，消除“关联章节无正文却返回 drafted”的不一致。
+- **连续抽取保护结构化评分草稿**：`resolve_scoring_items` 把未被新评分表 payload 覆盖的 `score:` 结构化草稿保留为 `conflict`（保留原 id、`raw_text`、`normalized_value`、`source_refs`），`requirement_items.review_note` 记录待核对原因并在评分分析未匹配明细与前端展示。
+- **Schema／迁移**：SQLite platform v13 与 Alembic `b08_0005` 追加 `requirement_responses.manual_fields_json`、`requirement_items.review_note`；`postgres_transfer` 源库门槛升至 v13。
+- **新增／扩展回归**：`test_rebuild_corrects_legacy_cross_package_mapping_and_warns_manual_conflict`、`test_manual_section_move_recomputes_status_and_missing_materials`、`test_consecutive_reextract_preserves_uncovered_canonical_scoring_drafts`、`test_sqlite_v13_migration_adds_response_manual_fields_and_review_note`。
+- **自动化结果**：SQLite 全量 `python -m pytest -q` **204 passed、4 skipped**；`ruff check backend tests scripts`、`node --check frontend/web/{workspace,app,api,legacy-session}.js` 通过。未执行 PostgreSQL 集成（4 skipped 原样，`b08_0005` 尚未在 PostgreSQL 容器验证）、真实模型三样例重跑与浏览器点击验收；`.tmp-e2e/` 保持未跟踪未提交。
+
 ## 2026-12-17 13:43：评分主链路一致性与数据保护（复核三轮）
 
 - **多包章节精确绑定与成章隔离**：`score_coverage` 在目录 `score_coverage_json` 持久化 `field_key_mapping`／`requirement_mapping`／`scoring_sections`；`response_matrix` 与 `bid_analysis` 优先按身份映射解析章节，标题回退增加包号 token 并禁止跨包匹配。`evidence_section` 的包专属评分章节只接受同包组评分项，第1/2包业绩分别绑定自身 `section_id`，成章证据与正文互不串包；检索回退同样按包组过滤并排除无包组旧评分项。

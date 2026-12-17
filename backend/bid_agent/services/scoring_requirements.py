@@ -89,6 +89,7 @@ def build_scoring_payloads(entries: list[dict]) -> list[dict]:
             'normalized_value': _format_score(entry.get('max_score')),
             'confidence': 0.9,
             'review_status': 'draft',
+            'review_note': '',
             'source_refs': refs,
         })
     return payloads
@@ -143,6 +144,7 @@ def merge_scoring_items(items: list[dict], entries: list[dict]) -> list[dict]:
             continue
         kept = dict(item)
         kept['review_status'] = 'conflict'
+        kept['review_note'] = kept.get('review_note') or '最新评分表未覆盖该评分项，已保留原记录待人工核对'
         preserved.append(kept)
     return non_scoring + payloads + preserved
 
@@ -196,6 +198,7 @@ def resolve_extraction_items(
             kept = dict(item)
             if kept.get('review_status') not in {'confirmed', 'rejected'}:
                 kept['review_status'] = 'conflict'
+                kept['review_note'] = kept.get('review_note') or '本次抽取结果未覆盖该评分项，已保留待人工核对'
             extras.append(kept)
             if key:
                 keys.add(key)
@@ -242,6 +245,7 @@ def resolve_extraction_items(
             continue
         kept = dict(old)
         kept['review_status'] = 'conflict'
+        kept['review_note'] = kept.get('review_note') or '本次抽取结果未覆盖该评分项，已保留原记录待人工核对'
         preserved.append(kept)
     return non_scoring_new + filtered_new_scoring + preserved
 
@@ -264,6 +268,7 @@ def _state(item: dict) -> tuple:
         item.get('raw_text'),
         item.get('normalized_value'),
         item.get('review_status') or 'draft',
+        item.get('review_note') or '',
         json.dumps(item.get('source_refs') or [], ensure_ascii=False, sort_keys=True),
     )
 
@@ -300,7 +305,7 @@ def _payload_with_existing_identity(payload: dict, existing: dict) -> dict:
 def _same_rendering(candidate: dict, existing: dict) -> bool:
     keys = (
         'category', 'field_key', 'title', 'raw_text', 'normalized_value',
-        'confidence', 'review_status', 'source_refs',
+        'confidence', 'review_status', 'review_note', 'source_refs',
     )
     for key in keys:
         left = candidate.get(key)
@@ -370,20 +375,43 @@ def resolve_scoring_items(
         else:
             drafts_out.append(dict(payload))
 
+    covered_payload_keys = {
+        payload.get('field_key') for payload in payloads if payload.get('field_key')
+    }
     preserved: list[dict] = []
     for draft in draft_items:
         if draft['id'] in selected_draft_ids:
             continue
         is_canonical = (draft.get('field_key') or '').startswith('score:')
         if is_canonical:
-            if draft['id'] in protected:
-                kept = dict(draft)
-                kept['review_status'] = 'conflict'
-                preserved.append(kept)
+            covered = draft.get('field_key') in covered_payload_keys
+            if covered:
+                if draft['id'] in protected:
+                    kept = dict(draft)
+                    kept['review_status'] = 'conflict'
+                    kept['review_note'] = (
+                        kept.get('review_note')
+                        or '该评分项已由人工审核项接替，原响应关联草稿保留待人工核对'
+                    )
+                    preserved.append(kept)
+                continue
+            # A structured draft missing from a later (possibly partial) parse
+            # must stay traceable together with its original evidence.
+            kept = dict(draft)
+            kept['review_status'] = 'conflict'
+            kept['review_note'] = (
+                kept.get('review_note')
+                or '最新解析结果未识别到该评分项，已保留原解析内容与证据待人工核对'
+            )
+            preserved.append(kept)
             continue
         if not _legacy_covered_by_payload(draft, payloads) or draft['id'] in protected:
             kept = dict(draft)
             kept['review_status'] = 'conflict'
+            kept['review_note'] = (
+                kept.get('review_note')
+                or '旧评分候选未被最新评分表覆盖，已保留待人工核对'
+            )
             preserved.append(kept)
 
     merged = non_scoring + human_items + drafts_out + preserved

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from bid_agent.core.identity import Principal
 from bid_agent.repositories.platform import NotFoundError, new_id, now, transaction
@@ -25,6 +26,7 @@ _AUTO_MISSING_PREFIXES = (
     '业绩／合同证明：',
 )
 _AUTO_SUMMARY_PREFIXES = ('可用资产：',)
+_PACKAGE_RE = re.compile(r'第\s*([0-9一二三四五六七八九十百]+)\s*包')
 
 
 def _is_auto_missing_material(value: str) -> bool:
@@ -37,10 +39,102 @@ def _is_auto_summary(value: str) -> bool:
     return not text or any(text.startswith(prefix) for prefix in _AUTO_SUMMARY_PREFIXES)
 
 
+def _package_group(text: str | None) -> str:
+    match = _PACKAGE_RE.search(str(text or ''))
+    return f'第{match.group(1)}包' if match else ''
+
+
+def _requirement_group(field_key: str | None, title: str | None) -> str:
+    raw = str(field_key or '')
+    if raw.startswith('score:'):
+        parts = raw.split(':', 2)
+        if len(parts) > 1:
+            group = re.sub(r'\s+', '', parts[1])
+            if group and group != 'default':
+                return group
+    return _package_group(title)
+
+
+def _section_group_conflict(record: dict) -> tuple[str, str, bool]:
+    requirement_group = _requirement_group(
+        record.get('requirement_field_key'), record.get('requirement_title'),
+    )
+    section_group = _package_group(record.get('section_title'))
+    return (
+        requirement_group,
+        section_group,
+        bool(requirement_group and section_group and requirement_group != section_group),
+    )
+
+
+def _parse_manual_fields(raw) -> set[str] | None:
+    if raw is None:
+        return None
+    try:
+        values = json.loads(raw or '[]')
+    except (TypeError, ValueError):
+        return set()
+    if not isinstance(values, list):
+        return set()
+    return {str(value) for value in values if value}
+
+
+def _detect_legacy_manual_fields(previous: dict, item: dict) -> set[str]:
+    """Conservative provenance guess for rows created before explicit tracking."""
+    fields: set[str] = set()
+    if (previous.get('response_status') or '') in PRESERVED_STATUSES:
+        fields.add('response_status')
+    if str(previous.get('notes') or '').strip():
+        fields.add('notes')
+    if not _is_auto_summary(str(previous.get('response_summary') or '')):
+        fields.add('response_summary')
+    try:
+        materials = json.loads(previous.get('missing_materials_json') or '[]')
+    except (TypeError, ValueError):
+        materials = []
+    if any(not _is_auto_missing_material(material) for material in materials):
+        fields.add('missing_materials')
+    if bool(previous.get('is_mandatory')) != bool(item.get('is_mandatory')):
+        fields.add('is_mandatory')
+    return fields
+
+
 def public_row(row) -> dict:
     item = dict(row)
     item['is_mandatory'] = bool(item.get('is_mandatory'))
     item['missing_materials'] = json.loads(item.pop('missing_materials_json') or '[]')
+    raw_manual = item.pop('manual_fields_json', None)
+    item['manual_fields'] = (
+        None if raw_manual is None else sorted(_parse_manual_fields(raw_manual) or set())
+    )
+    return item
+
+
+def _decorate_section_link(item: dict) -> dict:
+    manual = item.get('manual_fields')
+    if manual is not None and 'section_id' in manual:
+        source = 'manual'
+    elif manual is not None:
+        source = 'auto'
+    elif item.get('section_id'):
+        source = 'legacy'
+    else:
+        source = None
+    requirement_group, section_group, conflict = _section_group_conflict(item)
+    if conflict:
+        warning = (
+            f'章节「{item.get("section_title") or ""}」属于{section_group}，'
+            f'与要求包组{requirement_group}不一致'
+        )
+        if source == 'manual':
+            warning += '，已保留人工指定章节，请核对'
+        else:
+            warning += '，请核对章节映射'
+    else:
+        warning = ''
+    item['section_link_source'] = source
+    item['section_group_conflict'] = conflict
+    item['section_link_warning'] = warning
     return item
 
 
@@ -51,6 +145,14 @@ def replace_matrix(
     user: Principal,
     rows: list[dict],
 ) -> list[dict]:
+    """Persist the rebuilt matrix.
+
+    Section links are resolved by the service (``section_link_source`` tells
+    whether a link is ``auto``, ``manual`` or an untouched ``legacy`` link) and
+    stored as-is here. Human-edited fields are tracked explicitly through
+    ``manual_fields_json``; rows upgraded from older schemas fall back to the
+    legacy text-prefix heuristics once and are then tracked explicitly.
+    """
     timestamp = now()
     with transaction(immediate=True) as conn:
         check_access(conn, project_id, user, write=True)
@@ -75,56 +177,51 @@ def replace_matrix(
             previous_missing = (
                 json.loads(previous['missing_materials_json'] or '[]') if previous else []
             )
-            if previous and previous['response_status'] in PRESERVED_STATUSES:
+            if previous is None:
+                manual_fields: set[str] = set()
+            else:
+                parsed_manual = _parse_manual_fields(previous.get('manual_fields_json'))
+                if parsed_manual is None:
+                    manual_fields = _detect_legacy_manual_fields(previous, item)
+                    if item.get('section_link_source') == 'legacy':
+                        # Keep the pre-tracking link protected on later rebuilds.
+                        manual_fields.add('section_id')
+                else:
+                    manual_fields = parsed_manual
+
+            if previous is not None and 'response_status' in manual_fields:
                 response_status = previous['response_status']
-                response_summary = previous['response_summary'] or item.get('response_summary') or ''
-                missing_materials = list(previous_missing)
-                if item.get('missing_materials'):
-                    # Merge newly inferred gaps without wiping human list.
-                    merged = list(dict.fromkeys([*missing_materials, *item['missing_materials']]))
-                    missing_materials = merged
-                notes = previous['notes'] or item.get('notes') or ''
-                section_id = previous['section_id'] or item.get('section_id')
-                is_mandatory = bool(previous.get('is_mandatory'))
-                row_id = previous['id']
-                created_by = previous['created_by']
-                created_at = previous['created_at']
             else:
                 response_status = item.get('response_status') or 'uncovered'
-                previous_summary = (previous or {}).get('response_summary') or ''
-                if previous and previous_summary and not _is_auto_summary(previous_summary):
-                    # Human-edited summaries survive rebuilds even on rows whose
-                    # status stays auto-managed (e.g. mapped/drafted).
-                    response_summary = previous_summary
-                else:
-                    response_summary = item.get('response_summary') or ''
-                generated_missing = list(item.get('missing_materials') or [])
+            if response_status not in RESPONSE_STATUSES:
+                raise ValueError(f'非法响应状态：{response_status}')
+
+            if previous is not None and 'response_summary' in manual_fields:
+                response_summary = previous['response_summary']
+            else:
+                response_summary = item.get('response_summary') or ''
+
+            generated_missing = list(item.get('missing_materials') or [])
+            if previous is not None and 'missing_materials' in manual_fields:
                 custom_missing = [
                     material for material in previous_missing
                     if not _is_auto_missing_material(material)
                 ]
-                missing_materials = list(dict.fromkeys([*generated_missing, *custom_missing]))
-                notes = (
-                    (previous or {}).get('notes')
-                    or item.get('notes')
-                    or ''
-                )
-                if previous and previous.get('section_id'):
-                    # Explicit section links and manual section moves must not be
-                    # overwritten by fuzzy re-matching.
-                    section_id = previous['section_id']
-                else:
-                    section_id = item.get('section_id')
-                if previous:
-                    is_mandatory = bool(previous.get('is_mandatory'))
-                else:
-                    is_mandatory = bool(item.get('is_mandatory'))
-                row_id = (previous or {}).get('id') or new_id('rr')
-                created_by = (previous or {}).get('created_by') or user.id
-                created_at = (previous or {}).get('created_at') or timestamp
+            else:
+                custom_missing = []
+            missing_materials = list(dict.fromkeys([*generated_missing, *custom_missing]))
 
-            if response_status not in RESPONSE_STATUSES:
-                raise ValueError(f'非法响应状态：{response_status}')
+            if previous is not None and 'notes' in manual_fields:
+                notes = previous['notes']
+            else:
+                notes = item.get('notes') or ''
+
+            if previous is not None and 'is_mandatory' in manual_fields:
+                is_mandatory = bool(previous.get('is_mandatory'))
+            else:
+                is_mandatory = bool(item.get('is_mandatory'))
+
+            section_id = item.get('section_id')
             if section_id:
                 section = conn.execute(
                     'SELECT id FROM bid_sections WHERE id=? AND bid_version_id=?',
@@ -133,12 +230,17 @@ def replace_matrix(
                 if not section:
                     raise ValueError('章节不属于当前标书版本')
 
+            row_id = (previous or {}).get('id') or new_id('rr')
+            created_by = (previous or {}).get('created_by') or user.id
+            created_at = (previous or {}).get('created_at') or timestamp
+            manual_fields_json = json.dumps(sorted(manual_fields), ensure_ascii=False)
+
             conn.execute(
                 '''INSERT INTO requirement_responses(
                     id,project_id,bid_version_id,requirement_item_id,section_id,
                     response_status,is_mandatory,response_summary,missing_materials_json,
-                    notes,created_by,created_at,updated_by,updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    notes,manual_fields_json,created_by,created_at,updated_by,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(bid_version_id, requirement_item_id) DO UPDATE SET
                      section_id=excluded.section_id,
                      response_status=excluded.response_status,
@@ -146,6 +248,7 @@ def replace_matrix(
                      response_summary=excluded.response_summary,
                      missing_materials_json=excluded.missing_materials_json,
                      notes=excluded.notes,
+                     manual_fields_json=excluded.manual_fields_json,
                      updated_by=excluded.updated_by,
                      updated_at=excluded.updated_at''',
                 (
@@ -159,6 +262,7 @@ def replace_matrix(
                     response_summary,
                     json.dumps(missing_materials, ensure_ascii=False),
                     notes,
+                    manual_fields_json,
                     created_by,
                     created_at,
                     user.id,
@@ -183,6 +287,10 @@ def replace_matrix(
 
 
 def _has_manual_response(row: dict) -> bool:
+    parsed_manual = _parse_manual_fields(row.get('manual_fields_json'))
+    if parsed_manual is not None:
+        return bool(parsed_manual)
+    # Legacy rows (pre-v13) fall back to text-prefix heuristics.
     if (row.get('response_status') or '') in PRESERVED_STATUSES:
         return True
     if str(row.get('notes') or '').strip():
@@ -207,7 +315,7 @@ def _shape_matrix_rows(rows) -> list[dict]:
         )
         body = item.pop('section_body_markdown', None)
         item['section_has_body'] = bool(str(body or '').strip())
-        result.append(item)
+        result.append(_decorate_section_link(item))
     return result
 
 
@@ -339,7 +447,7 @@ def get_response(response_id: str, user: Principal) -> dict:
         )
         body = item.pop('section_body_markdown', None)
         item['section_has_body'] = bool(str(body or '').strip())
-        return item
+        return _decorate_section_link(item)
 
 
 def update_response(
@@ -353,18 +461,54 @@ def update_response(
     missing_materials: list[str] | None = None,
     notes: str | None = None,
     is_mandatory: bool | None = None,
+    derived_status: str | None = None,
+    derived_missing_materials: list[str] | None = None,
 ) -> dict:
     timestamp = now()
     with transaction(immediate=True) as conn:
         row = conn.execute(
-            'SELECT * FROM requirement_responses WHERE id=?',
+            '''SELECT rr.*, ri.field_key AS requirement_field_key,
+                      ri.title AS requirement_title, bs.title AS section_title
+               FROM requirement_responses rr
+               JOIN requirement_items ri ON ri.id=rr.requirement_item_id
+               LEFT JOIN bid_sections bs ON bs.id=rr.section_id
+               WHERE rr.id=?''',
             (response_id,),
         ).fetchone()
         if not row:
             raise NotFoundError('响应矩阵条目不存在')
         check_access(conn, row['project_id'], user, write=True)
 
-        status = response_status if response_status is not None else row['response_status']
+        parsed_manual = _parse_manual_fields(row['manual_fields_json'])
+        if parsed_manual is None:
+            manual_fields = _detect_legacy_manual_fields(row, row)
+            # Legacy rebuilds always preserved is_mandatory.
+            manual_fields.add('is_mandatory')
+            if row['section_id']:
+                _, _, conflict = _section_group_conflict(dict(row))
+                if not conflict:
+                    manual_fields.add('section_id')
+        else:
+            manual_fields = parsed_manual
+        if response_status is not None:
+            manual_fields.add('response_status')
+        if section_id is not None or clear_section:
+            manual_fields.add('section_id')
+        if response_summary is not None:
+            manual_fields.add('response_summary')
+        if missing_materials is not None:
+            manual_fields.add('missing_materials')
+        if notes is not None:
+            manual_fields.add('notes')
+        if is_mandatory is not None:
+            manual_fields.add('is_mandatory')
+
+        if response_status is not None:
+            status = response_status
+        elif derived_status is not None:
+            status = derived_status
+        else:
+            status = row['response_status']
         if status not in RESPONSE_STATUSES:
             raise ValueError(f'非法响应状态：{status}')
 
@@ -380,11 +524,22 @@ def update_response(
                 raise ValueError('章节不属于当前标书版本')
             next_section = section_id
 
-        materials = (
-            json.dumps(missing_materials, ensure_ascii=False)
-            if missing_materials is not None
-            else row['missing_materials_json']
-        )
+        if missing_materials is not None:
+            materials = json.dumps(missing_materials, ensure_ascii=False)
+        elif derived_missing_materials is not None:
+            try:
+                previous_materials = json.loads(row['missing_materials_json'] or '[]')
+            except (TypeError, ValueError):
+                previous_materials = []
+            custom_missing = [
+                material for material in previous_materials
+                if not _is_auto_missing_material(material)
+            ]
+            merged = list(dict.fromkeys([*derived_missing_materials, *custom_missing]))
+            materials = json.dumps(merged, ensure_ascii=False)
+        else:
+            materials = row['missing_materials_json']
+
         conn.execute(
             '''UPDATE requirement_responses SET
                  response_status=?,
@@ -393,6 +548,7 @@ def update_response(
                  missing_materials_json=?,
                  notes=?,
                  is_mandatory=?,
+                 manual_fields_json=?,
                  updated_by=?,
                  updated_at=?
                WHERE id=?''',
@@ -403,6 +559,7 @@ def update_response(
                 materials,
                 row['notes'] if notes is None else notes,
                 row['is_mandatory'] if is_mandatory is None else (1 if is_mandatory else 0),
+                json.dumps(sorted(manual_fields), ensure_ascii=False),
                 user.id,
                 timestamp,
                 response_id,

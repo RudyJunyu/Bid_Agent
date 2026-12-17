@@ -418,6 +418,10 @@ def init_platform_schema(db_path: Path = DB_PATH) -> None:
         # B09+/B12+ draft: split asset review/enabled/validity state dimensions.
         _ensure_asset_state_columns(conn)
         conn.execute('INSERT OR IGNORE INTO platform_migrations(version,applied_at) VALUES(12,?)', (now(),))
+        # B13+/B07+ draft: explicit manual response fields and scoring conflict note.
+        _ensure_column(conn, 'requirement_responses', 'manual_fields_json', 'TEXT')
+        _ensure_column(conn, 'requirement_items', 'review_note', "TEXT NOT NULL DEFAULT ''")
+        conn.execute('INSERT OR IGNORE INTO platform_migrations(version,applied_at) VALUES(13,?)', (now(),))
     # SQLite cannot drop NOT NULL in place; rebuild jobs outside the transaction with FKs off.
     _upgrade_jobs_for_asset_parse(db_path)
 

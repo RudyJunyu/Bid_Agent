@@ -16,7 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from bid_agent.core.settings import DATABASE_URL, DB_PATH
 
 WRITE_LOCK = 82470801
-SCHEMA_REVISION = 'b08_0004'
+SCHEMA_REVISION = 'b08_0005'
 
 
 def is_postgres() -> bool:

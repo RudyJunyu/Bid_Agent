@@ -13,6 +13,7 @@ from bid_agent.services import enterprise_assets, scoring_requirements
 from bid_agent.services.response_matrix import _substantive_body
 from bid_agent.services.score_coverage import (
     format_score,
+    group_from_field_key,
     group_from_title,
     parse_score_value,
 )
@@ -107,10 +108,25 @@ def _load_context(bid_version_id: str, user: Principal) -> dict:
     }
 
 
+def _requirement_group(item: dict) -> str:
+    group = group_from_field_key(item.get('field_key')) or group_from_title(item.get('title'))
+    return ''.join(str(group or '').split())
+
+
+def _section_group_conflict(item: dict, section: dict | None) -> bool:
+    if not section:
+        return False
+    item_group = _requirement_group(item)
+    section_group = ''.join(str(group_from_title(section.get('title')) or '').split())
+    return bool(item_group and section_group and item_group != section_group)
+
+
 def _resolve_section(item: dict, row: dict | None, ctx: dict) -> dict | None:
     if row and row.get('section_id'):
         section = ctx['section_by_id'].get(row['section_id'])
-        if section:
+        # A persisted row link that clearly crosses package groups is an old
+        # auto-mapping error; never let it override identity mapping below.
+        if section and not _section_group_conflict(item, section):
             return section
     coverage = ctx.get('score_coverage') or {}
     item_id = str(item.get('id') or '')
@@ -512,6 +528,7 @@ def _scoring_summary_extras(rows: list[dict], req_scoring: list[dict], ctx: dict
             'raw_text': (item.get('raw_text') or '')[:800],
             'field_key': item.get('field_key'),
             'review_status': item.get('review_status') or 'draft',
+            'review_note': item.get('review_note') or '',
             'source_refs': item.get('source_refs') or [],
         }
         for item in req_scoring

@@ -1002,3 +1002,253 @@ def test_direct_reextract_preserves_unmatched_old_scoring_candidate(client):
     assert persisted_scoring['价格分']['id'] == old_price['id']
     assert persisted_scoring['价格分']['review_status'] == 'conflict'
     assert persisted_scoring['业绩']['review_status'] == 'draft'
+
+
+def _seed_outline_bid(client):
+    project_id, version_id = _seed_project(client)
+    _store_parsed_job(project_id, version_id, _multi_package_blocks())
+    requirement_repo.replace_drafts(
+        project_id=project_id,
+        document_version_id=version_id,
+        job_id=None,
+        extractor_version='b07-rule-v2',
+        user=USER,
+        items=[{
+            'category': 'qualification',
+            'title': '营业执照',
+            'raw_text': '提供有效营业执照副本复印件。',
+            'normalized_value': '有效营业执照',
+            'confidence': 0.9,
+            'review_status': 'confirmed',
+            'source_refs': [],
+        }],
+    )
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    )
+    assert outline.status_code == 200, outline.text
+    return project_id, version_id, outline.json()['bid_version']
+
+
+def test_rebuild_corrects_legacy_cross_package_mapping_and_warns_manual_conflict(client):
+    _project_id, _version_id, bid = _seed_outline_bid(client)
+    sections = bid['sections']
+    pkg1_perf = next(section for section in sections if section['title'].startswith('业绩（第1包）'))
+    pkg2_perf = next(section for section in sections if section['title'].startswith('业绩（第2包）'))
+    first = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert first.status_code == 200, first.text
+    pkg2_row = next(
+        row for row in first.json()['rows']
+        if row['requirement_title'].startswith('业绩（第2包）')
+    )
+    assert pkg2_row['section_id'] == pkg2_perf['id']
+    assert pkg2_row['section_link_source'] == 'auto'
+
+    # Simulate a pre-v13 row carrying an old wrong auto mapping (no provenance).
+    with transaction(immediate=True) as conn:
+        conn.execute(
+            '''UPDATE requirement_responses
+               SET section_id=?, manual_fields_json=NULL, response_status='drafted'
+               WHERE id=?''',
+            (pkg1_perf['id'], pkg2_row['id']),
+        )
+    # Read-only scoring analysis already ignores the package-conflicting row link.
+    before = client.get(f'/v1/bid-versions/{bid["id"]}/scoring-analysis').json()
+    pkg2_analysis = next(row for row in before['items'] if row['title'] == '业绩（第2包）')
+    assert pkg2_analysis['section_id'] == pkg2_perf['id']
+
+    rebuilt = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    fixed = next(
+        row for row in rebuilt.json()['rows']
+        if row['requirement_item_id'] == pkg2_row['requirement_item_id']
+    )
+    assert fixed['section_id'] == pkg2_perf['id']
+    assert fixed['section_link_source'] == 'auto'
+    assert fixed['section_group_conflict'] is False
+    assert fixed['response_status'] == 'mapped'
+    assert '章节正文待补充' in fixed['missing_materials']
+
+    # Manual moves are explicit; a manual cross-package conflict is kept + warned.
+    patched = client.patch(
+        f'/v1/requirement-responses/{pkg2_row["id"]}',
+        json={'section_id': pkg1_perf['id']},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()['row']['section_link_source'] == 'manual'
+    assert patched.json()['row']['section_group_conflict'] is True
+
+    rebuilt_again = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuilt_again.status_code == 200, rebuilt_again.text
+    payload = rebuilt_again.json()
+    kept = next(
+        row for row in payload['rows']
+        if row['requirement_item_id'] == pkg2_row['requirement_item_id']
+    )
+    assert kept['section_id'] == pkg1_perf['id']
+    assert kept['section_link_source'] == 'manual'
+    assert kept['section_group_conflict'] is True
+    assert '已保留人工指定章节' in kept['section_link_warning']
+    assert any(
+        warning['code'] == 'section_group_conflict'
+        and warning['response_id'] == pkg2_row['id']
+        for warning in payload['warnings']
+    )
+    # Analysis still resolves the requirement's own package section.
+    after = client.get(f'/v1/bid-versions/{bid["id"]}/scoring-analysis').json()
+    pkg2_after = next(row for row in after['items'] if row['title'] == '业绩（第2包）')
+    assert pkg2_after['section_id'] == pkg2_perf['id']
+
+
+def test_manual_section_move_recomputes_status_and_missing_materials(client):
+    _project_id, _version_id, bid = _seed_outline_bid(client)
+    sections = bid['sections']
+    pkg1_perf = next(section for section in sections if section['title'].startswith('业绩（第1包）'))
+    commercial = next(section for section in sections if section['section_key'] == 'commercial')
+    first = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert first.status_code == 200, first.text
+    row = next(
+        item for item in first.json()['rows']
+        if item['requirement_title'].startswith('业绩（第1包）')
+    )
+
+    saved = client.patch(
+        f'/v1/bid-sections/{pkg1_perf["id"]}',
+        json={'body_markdown': '业绩（第1包）实质正文：提供合同扫描件与验收证明。'},
+    )
+    assert saved.status_code == 200, saved.text
+    drafted = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert drafted.status_code == 200, drafted.text
+    drafted_row = next(
+        item for item in drafted.json()['rows']
+        if item['id'] == row['id']
+    )
+    assert drafted_row['response_status'] == 'drafted'
+    assert drafted_row['section_has_body'] is True
+    assert '章节正文待补充' not in drafted_row['missing_materials']
+
+    moved = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'section_id': commercial['id']},
+    )
+    assert moved.status_code == 200, moved.text
+    moved_row = moved.json()['row']
+    assert moved_row['section_id'] == commercial['id']
+    assert moved_row['section_link_source'] == 'manual'
+    assert moved_row['section_has_body'] is False
+    assert moved_row['response_status'] == 'mapped'
+    assert '章节正文待补充' in moved_row['missing_materials']
+
+    rebuilt = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    rebuilt_row = next(
+        item for item in rebuilt.json()['rows']
+        if item['id'] == row['id']
+    )
+    assert rebuilt_row['section_id'] == commercial['id']
+    assert rebuilt_row['section_has_body'] is False
+    assert rebuilt_row['response_status'] == 'mapped'
+    assert '章节正文待补充' in rebuilt_row['missing_materials']
+
+    filled = client.patch(
+        f'/v1/bid-sections/{commercial["id"]}',
+        json={'body_markdown': '商务响应实质正文：逐条响应商务条款。'},
+    )
+    assert filled.status_code == 200, filled.text
+    rebuilt_again = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuilt_again.status_code == 200, rebuilt_again.text
+    final_row = next(
+        item for item in rebuilt_again.json()['rows']
+        if item['id'] == row['id']
+    )
+    assert final_row['section_id'] == commercial['id']
+    assert final_row['response_status'] == 'drafted'
+    assert final_row['section_has_body'] is True
+    assert '章节正文待补充' not in final_row['missing_materials']
+
+
+def test_consecutive_reextract_preserves_uncovered_canonical_scoring_drafts(client):
+    project_id, version_id = _seed_project(client)
+    full_parsed = {'blocks': _multi_package_blocks(include_total=False), 'sections': []}
+    first, _extractor = extract_and_store(project_id, version_id, None, full_parsed, USER)
+    first_scoring = {
+        item['field_key']: item for item in first if item['category'] == 'scoring'
+    }
+    assert len(first_scoring) == 4
+    assert all(item['review_status'] == 'draft' for item in first_scoring.values())
+    assert all(key.startswith('score:') for key in first_scoring)
+
+    partial_parsed = {'blocks': _multi_package_performance_only_blocks(), 'sections': []}
+    second, _extractor = extract_and_store(project_id, version_id, None, partial_parsed, USER)
+    second_scoring = {
+        item['field_key']: item for item in second if item['category'] == 'scoring'
+    }
+    pkg1_perf_key = next(
+        key for key in first_scoring if '业绩（第1包）' in first_scoring[key]['title']
+    )
+    refreshed = second_scoring[pkg1_perf_key]
+    assert refreshed['id'] == first_scoring[pkg1_perf_key]['id']
+    assert refreshed['review_status'] == 'draft'
+    assert refreshed['review_note'] == ''
+
+    for field_key, original in first_scoring.items():
+        if field_key == pkg1_perf_key:
+            continue
+        preserved = second_scoring[field_key]
+        assert preserved['id'] == original['id']
+        assert preserved['review_status'] == 'conflict'
+        assert preserved['raw_text'] == original['raw_text']
+        assert preserved['normalized_value'] == original['normalized_value']
+        assert preserved['source_refs'] == original['source_refs']
+        assert preserved['review_note']
+        assert '待人工核对' in preserved['review_note']
+
+    persisted = client.get(f'/v1/document-versions/{version_id}/requirements').json()['items']
+    persisted_scoring = {
+        item['field_key']: item for item in persisted if item['category'] == 'scoring'
+    }
+    assert len(persisted_scoring) == 4
+    conflicts = [
+        item for item in persisted_scoring.values() if item['review_status'] == 'conflict'
+    ]
+    assert len(conflicts) == 3
+    assert all(item['review_note'] and item['source_refs'] for item in conflicts)
+
+    # A third partial re-extraction keeps the preserved conflicts traceable.
+    third, _extractor = extract_and_store(project_id, version_id, None, partial_parsed, USER)
+    third_scoring = {
+        item['field_key']: item for item in third if item['category'] == 'scoring'
+    }
+    assert set(third_scoring) == set(first_scoring)
+    assert sum(1 for item in third_scoring.values() if item['review_status'] == 'conflict') == 3
+
+
+def test_sqlite_v13_migration_adds_response_manual_fields_and_review_note(tmp_path, monkeypatch):
+    import sqlite3
+
+    from bid_agent.infrastructure import db_connection
+    from bid_agent.infrastructure.database import init_database
+    from bid_agent.repositories.platform import init_platform_schema
+
+    monkeypatch.setattr(db_connection, 'DATABASE_URL', '')
+    path = tmp_path / 'v13.db'
+    init_database(path)
+    init_platform_schema(path)
+    with sqlite3.connect(path) as conn:
+        conn.execute('ALTER TABLE requirement_responses DROP COLUMN manual_fields_json')
+        conn.execute('ALTER TABLE requirement_items DROP COLUMN review_note')
+        conn.execute('DELETE FROM platform_migrations WHERE version=13')
+    init_platform_schema(path)
+    init_platform_schema(path)
+    with sqlite3.connect(path) as conn:
+        response_columns = {
+            row[1] for row in conn.execute('PRAGMA table_info(requirement_responses)').fetchall()
+        }
+        item_columns = {
+            row[1] for row in conn.execute('PRAGMA table_info(requirement_items)').fetchall()
+        }
+        assert 'manual_fields_json' in response_columns
+        assert 'review_note' in item_columns
+        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 13

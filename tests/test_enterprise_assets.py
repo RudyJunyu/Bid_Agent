@@ -267,7 +267,7 @@ def test_sqlite_v11_asset_state_migration_backfills_dimensions(tmp_path, monkeyp
             'ea_old_active_expired': ('expired', 'approved', 1, 'expired'),
             'ea_old_bad': ('expired', 'approved', 1, 'expired'),
         }
-        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 12
+        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 13
 
 
 def test_manual_expired_state_survives_unrelated_edits_and_disable(client):

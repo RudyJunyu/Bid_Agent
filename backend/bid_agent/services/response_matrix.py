@@ -16,6 +16,7 @@ from bid_agent.services.score_coverage import (
 from bid_agent.services.scoring_requirements import sync_scoring_requirements
 
 MATRIX_CATEGORIES = {'qualification', 'rejection', 'commercial', 'technical', 'scoring'}
+AUTO_RESPONSE_STATUSES = {'uncovered', 'mapped', 'drafted'}
 _BOILERPLATE = (
     '请在此填写本章响应要点、证据引用与企业材料对应说明。',
     '缺少企业侧事实时保留【待补充】，不要编造证书编号、金额或人员姓名。',
@@ -69,43 +70,39 @@ def rebuild_matrix(bid_version_id: str, user: Principal) -> dict:
     ]
     sections = bid.get('sections') or []
     section_by_key = {str(item.get('section_key') or ''): item for item in sections}
+    section_by_id = {str(item.get('id') or ''): item for item in sections}
     score_map = _score_section_keys(eligible, sections, bid.get('score_coverage') or {})
     linked_assets = assets.list_for_project(project_id, user, usable_only=False)
     usable_assets = [item for item in linked_assets if item.get('usable')]
     expired_assets = [item for item in linked_assets if item.get('status') == 'expired' or item.get('expired')]
+    existing_by_req = {
+        row['requirement_item_id']: row
+        for row in responses.list_for_bid(bid_version_id, user)
+    }
 
     rows: list[dict] = []
     for item in eligible:
-        section = _suggest_section(item, sections, section_by_key, score_map)
-        has_body = _substantive_body((section or {}).get('body_markdown') or '')
-        if section and has_body:
-            status = 'drafted'
-        elif section:
-            status = 'mapped'
-        else:
-            status = 'uncovered'
-        mandatory = _is_mandatory(item)
-        missing = _infer_missing(item, status=status, has_body=has_body)
-        matches = enterprise_assets.match_assets_for_requirement(item, usable_assets)
-        if not matches and item.get('category') in {'qualification', 'commercial'}:
-            expired_hits = enterprise_assets.match_assets_for_requirement(
-                item, [{**asset, 'usable': True} for asset in expired_assets],
-            )
-            for hit in expired_hits[:2]:
-                missing.append(f'关联资产已过期不可用：{hit.get("title")}')
-                status = 'missing_material' if status in {'uncovered', 'mapped'} else status
-            if not expired_hits and not matches:
-                missing.append('未匹配到可用企业资产')
+        suggested = _suggest_section(item, sections, section_by_key, score_map)
+        section, link_source = _resolve_effective_section(
+            item,
+            suggested,
+            existing_by_req.get(item['id']),
+            section_by_id,
+        )
+        computed = _compute_response_fields(
+            item,
+            section,
+            usable_assets=usable_assets,
+            expired_assets=expired_assets,
+        )
         rows.append({
             'requirement_item_id': item['id'],
             'section_id': (section or {}).get('id'),
-            'response_status': status,
-            'is_mandatory': mandatory,
-            'response_summary': (
-                f'可用资产：{", ".join(asset.get("title") or "" for asset in matches[:3])}'
-                if matches else ''
-            ),
-            'missing_materials': list(dict.fromkeys(missing)),
+            'section_link_source': link_source,
+            'response_status': computed['response_status'],
+            'is_mandatory': _is_mandatory(item),
+            'response_summary': computed['response_summary'],
+            'missing_materials': computed['missing_materials'],
             'notes': '',
         })
 
@@ -123,6 +120,77 @@ def get_matrix(bid_version_id: str, user: Principal) -> dict:
     return matrix_payload(bid_version_id, user)
 
 
+def _resolve_effective_section(
+    item: dict,
+    suggested: dict | None,
+    previous: dict | None,
+    section_by_id: dict[str, dict],
+) -> tuple[dict | None, str]:
+    """Pick the final section before status/missing materials are computed.
+
+    - manual links are kept; a package conflict stays and is surfaced as warning;
+    - auto links follow the freshly computed suggestion so old auto-matching
+      errors are corrected;
+    - legacy links (created before provenance tracking) are preserved unless
+      they carry an explicit cross-package conflict.
+    """
+    if suggested and _section_conflicts(item, suggested):
+        suggested = None
+    if not previous:
+        return suggested, 'auto'
+    source = previous.get('section_link_source')
+    previous_section = (
+        section_by_id.get(str(previous.get('section_id') or ''))
+        if previous.get('section_id') else None
+    )
+    if source == 'manual':
+        if previous.get('section_id') and previous_section:
+            return previous_section, 'manual'
+        if previous.get('section_id'):
+            return suggested, 'auto'
+        return None, 'manual'
+    if source == 'legacy' and previous_section:
+        if _section_conflicts(item, previous_section):
+            return suggested, 'auto'
+        return previous_section, 'legacy'
+    return suggested, 'auto'
+
+
+def _compute_response_fields(
+    item: dict,
+    section: dict | None,
+    *,
+    usable_assets: list[dict],
+    expired_assets: list[dict],
+) -> dict:
+    has_body = _substantive_body((section or {}).get('body_markdown') or '')
+    if section and has_body:
+        status = 'drafted'
+    elif section:
+        status = 'mapped'
+    else:
+        status = 'uncovered'
+    missing = _infer_missing(item, status=status, has_body=has_body)
+    matches = enterprise_assets.match_assets_for_requirement(item, usable_assets)
+    if not matches and item.get('category') in {'qualification', 'commercial'}:
+        expired_hits = enterprise_assets.match_assets_for_requirement(
+            item, [{**asset, 'usable': True} for asset in expired_assets],
+        )
+        for hit in expired_hits[:2]:
+            missing.append(f'关联资产已过期不可用：{hit.get("title")}')
+            status = 'missing_material' if status in {'uncovered', 'mapped'} else status
+        if not expired_hits and not matches:
+            missing.append('未匹配到可用企业资产')
+    return {
+        'response_status': status,
+        'response_summary': (
+            f'可用资产：{", ".join(asset.get("title") or "" for asset in matches[:3])}'
+            if matches else ''
+        ),
+        'missing_materials': list(dict.fromkeys(missing)),
+    }
+
+
 def update_row(
     response_id: str,
     user: Principal,
@@ -135,6 +203,44 @@ def update_row(
     notes: str | None = None,
     is_mandatory: bool | None = None,
 ) -> dict:
+    row = responses.get_response(response_id, user)
+    derived_status = None
+    derived_missing = None
+    section_changed = clear_section or section_id is not None
+    manual_status = bool(
+        row.get('manual_fields') is not None and 'response_status' in row['manual_fields']
+    )
+    if (
+        section_changed
+        and response_status is None
+        and not manual_status
+        and row.get('response_status') in AUTO_RESPONSE_STATUSES
+    ):
+        bid = bids.get_bid_version(row['bid_version_id'], user)
+        section_by_id = {str(item.get('id') or ''): item for item in bid.get('sections') or []}
+        target_section = None if clear_section else section_by_id.get(str(section_id or ''))
+        if clear_section or target_section is not None:
+            requirement = {
+                'id': row.get('requirement_item_id'),
+                'category': row.get('requirement_category'),
+                'title': row.get('requirement_title'),
+                'raw_text': row.get('requirement_raw_text'),
+                'normalized_value': row.get('requirement_value'),
+            }
+            linked_assets = assets.list_for_project(row['project_id'], user, usable_only=False)
+            usable_assets = [item for item in linked_assets if item.get('usable')]
+            expired_assets = [
+                item for item in linked_assets
+                if item.get('status') == 'expired' or item.get('expired')
+            ]
+            computed = _compute_response_fields(
+                requirement,
+                target_section,
+                usable_assets=usable_assets,
+                expired_assets=expired_assets,
+            )
+            derived_status = computed['response_status']
+            derived_missing = computed['missing_materials']
     row = responses.update_response(
         response_id,
         user,
@@ -145,6 +251,8 @@ def update_row(
         missing_materials=missing_materials,
         notes=notes,
         is_mandatory=is_mandatory,
+        derived_status=derived_status,
+        derived_missing_materials=derived_missing,
     )
     summary = matrix_payload(row['bid_version_id'], user)['summary']
     return {'row': row, 'summary': summary}
@@ -158,11 +266,25 @@ def matrix_payload(
 ) -> dict:
     items = rows if rows is not None else responses.list_for_bid(bid_version_id, user)
     summary = summarize(items)
+    warnings = [
+        {
+            'code': 'section_group_conflict',
+            'response_id': row.get('id'),
+            'requirement_item_id': row.get('requirement_item_id'),
+            'requirement_title': row.get('requirement_title'),
+            'section_title': row.get('section_title'),
+            'section_link_source': row.get('section_link_source'),
+            'message': row.get('section_link_warning'),
+        }
+        for row in items
+        if row.get('section_group_conflict')
+    ]
     return {
         'bid_version_id': bid_version_id,
         'rows': items,
         'summary': summary,
         'missing_materials': missing_materials_list(items),
+        'warnings': warnings,
     }
 
 
@@ -292,6 +414,19 @@ def _suggest_section(
     if default_key and default_key in section_by_key:
         return section_by_key[default_key]
     return None
+
+
+def _requirement_group(item: dict) -> str:
+    group = group_from_field_key(item.get('field_key')) or group_from_title(item.get('title'))
+    return re.sub(r'\s+', '', str(group or ''))
+
+
+def _section_conflicts(item: dict, section: dict | None) -> bool:
+    if not section:
+        return False
+    item_group = _requirement_group(item)
+    section_group = re.sub(r'\s+', '', str(group_from_title(section.get('title')) or ''))
+    return bool(item_group and section_group and item_group != section_group)
 
 
 def _is_mandatory(item: dict) -> bool:

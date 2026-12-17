@@ -52,7 +52,7 @@ Bid_Agent/
 └── .env.example
 ```
 
-**当前版本 0.3.0。** 已落地 B01–B06：Repository 拆分、原件对象存储与不可覆盖版本、任务表／outbox／数据库轮询 Worker、统一 `ParsedDocument`、登录与项目角色骨架、文档工作台。另有 B07 要求清单草案，以及阶段闸门／目录／章节版本与批量生成／矩阵／企业资产与附件解析／检索／成章／审查／导出骨架（见 [bid-pipeline](docs/implementation/bid-pipeline.md)）。评分表由 `services/scoring_table.py` 确定性解析，经 `services/scoring_requirements.py` 以 `field_key` 独立身份同步进要求抽取落库、目录规划、响应矩阵、评分覆盖与证据成章（多包同名带 `（第X包）` 展示后缀）；投标分析三视图在 `services/bid_analysis.py`（`api/routes/analysis.py` 只读接口），`compliance-v4` 含跨章节一致性检查。B08 已实现 PostgreSQL 运行、Alembic 基线 `b08_0001` 及增量 `b08_0002`／`b08_0003`／`b08_0004`、离线迁移与独立恢复验证；实际生产切流尚未执行。当前 SQLite 为 `platform_migrations` v12（对应 PostgreSQL `b08_0004`）。B16 仍需生产容量与恢复指标签字。主业务调用链：
+**当前版本 0.3.0。** 已落地 B01–B06：Repository 拆分、原件对象存储与不可覆盖版本、任务表／outbox／数据库轮询 Worker、统一 `ParsedDocument`、登录与项目角色骨架、文档工作台。另有 B07 要求清单草案，以及阶段闸门／目录／章节版本与批量生成／矩阵／企业资产与附件解析／检索／成章／审查／导出骨架（见 [bid-pipeline](docs/implementation/bid-pipeline.md)）。评分表由 `services/scoring_table.py` 确定性解析，经 `services/scoring_requirements.py` 以 `field_key` 独立身份同步进要求抽取落库、目录规划、响应矩阵、评分覆盖与证据成章（多包同名带 `（第X包）` 展示后缀）；投标分析三视图在 `services/bid_analysis.py`（`api/routes/analysis.py` 只读接口），`compliance-v4` 含跨章节一致性检查。B08 已实现 PostgreSQL 运行、Alembic 基线 `b08_0001` 及增量 `b08_0002`／`b08_0003`／`b08_0004`／`b08_0005`、离线迁移与独立恢复验证；实际生产切流尚未执行。当前 SQLite 为 `platform_migrations` v13（对应 PostgreSQL `b08_0005`）。B16 仍需生产容量与恢复指标签字。主业务调用链：
 
 `api/routes` → `services` → `repositories`／`infrastructure` → `db_connection` → SQLite WAL 或 PostgreSQL，与本地对象目录配合；`parse`／`requirement_refine`／`export`／`section_generation`／`asset_parse` 任务另经 `worker` 按数据库状态认领，分别进入 `parse_jobs`／`refine_jobs`／`export_jobs`／`section_jobs`／`asset_parse_jobs`。两代业务共享数据库选择，禁止新增绕开统一入口的 SQLite 直连（明确的离线盘点／迁移工具除外）。
 

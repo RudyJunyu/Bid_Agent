@@ -1,5 +1,5 @@
 import { ApiClient } from "./api.js";
-import { buildMatrixPatch, MatrixDraftStore, matrixDraftEquals, matrixValuesWithDraft } from "./matrix-patch.js";
+import { buildMatrixPatch, MatrixDraftStore, matrixDraftEquals, matrixRowValues, matrixValuesWithDraft } from "./matrix-patch.js";
 
 const api = new ApiClient();
 const $ = (id) => document.getElementById(id);
@@ -54,6 +54,12 @@ const matrixStatusLabels = {
 let noticeTimer;
 const unsavedSections = new Map();
 const matrixDrafts = new MatrixDraftStore();
+const matrixSaves = new Map();
+const MATRIX_VALUE_FIELDS = ["status", "sectionId", "summary", "notes"];
+
+function matrixSaveKey(projectId, bidId, responseId) {
+  return `${projectId || ""}\u0000${bidId || ""}\u0000${responseId || ""}`;
+}
 
 function sectionSkipReasonSummary(result) {
   const items = (result && result.skipped) || [];
@@ -1662,6 +1668,7 @@ function renderMatrix() {
       summaryField.append(summaryInput);
       const notesField = element("label", "备注");
       notesField.append(notesInput);
+      const saveKey = matrixSaveKey(projectId, bidId, row.id);
       const readValues = () => ({
         status: statusSelect.value,
         sectionId: sectionSelect.value,
@@ -1669,7 +1676,19 @@ function renderMatrix() {
         notes: notesInput.value,
       });
       const updateDraft = () => {
-        matrixDrafts.update(projectId, bidId, row.id, row, readValues());
+        const currentValues = readValues();
+        const saving = matrixSaves.get(saveKey);
+        if (saving) {
+          saving.liveValues = currentValues;
+          for (const field of MATRIX_VALUE_FIELDS) {
+            if ((currentValues[field] ?? "") !== (saving.submittedValues[field] ?? "")) {
+              saving.touched.add(field);
+            } else {
+              saving.touched.delete(field);
+            }
+          }
+        }
+        matrixDrafts.update(projectId, bidId, row.id, row, currentValues);
       };
       statusSelect.addEventListener("change", updateDraft);
       sectionSelect.addEventListener("change", updateDraft);
@@ -1693,11 +1712,41 @@ function renderMatrix() {
           return;
         }
         const submittedDraft = matrixDrafts.update(projectId, bidId, row.id, row, nextValues);
-        await api.request(`/v1/requirement-responses/${row.id}`, {
-          method: "PATCH",
-          body,
-        });
-        if (matrixDraftEquals(matrixDrafts.get(projectId, bidId, row.id), submittedDraft)) {
+        const saveState = {
+          submittedValues: { ...nextValues },
+          liveValues: { ...nextValues },
+          touched: new Set(),
+        };
+        matrixSaves.set(saveKey, saveState);
+        let result;
+        try {
+          result = await api.request(`/v1/requirement-responses/${row.id}`, {
+            method: "PATCH",
+            body,
+          });
+        } catch (error) {
+          if (matrixSaves.get(saveKey) === saveState) matrixSaves.delete(saveKey);
+          throw error;
+        }
+        if (matrixSaves.get(saveKey) === saveState) matrixSaves.delete(saveKey);
+        const savedRow = result?.row;
+        if (savedRow) {
+          const baseRow = {
+            response_status: savedRow.response_status !== undefined ? savedRow.response_status : row.response_status,
+            section_id: savedRow.section_id !== undefined ? savedRow.section_id : row.section_id,
+            response_summary: savedRow.response_summary !== undefined ? savedRow.response_summary : row.response_summary,
+            notes: savedRow.notes !== undefined ? savedRow.notes : row.notes,
+          };
+          const mergedValues = matrixRowValues(baseRow);
+          for (const field of saveState.touched) {
+            mergedValues[field] = saveState.liveValues[field];
+          }
+          matrixDrafts.update(projectId, bidId, row.id, baseRow, mergedValues);
+          row.response_status = baseRow.response_status;
+          row.section_id = baseRow.section_id;
+          row.response_summary = baseRow.response_summary;
+          row.notes = baseRow.notes;
+        } else if (matrixDraftEquals(matrixDrafts.get(projectId, bidId, row.id), submittedDraft)) {
           matrixDrafts.clear(projectId, bidId, row.id);
         }
         if (projectId !== state.projectId || bidId !== state.selectedBidId) return;

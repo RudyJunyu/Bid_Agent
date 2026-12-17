@@ -1,5 +1,13 @@
 # 0.3.0 验证记录
 
+## 2026-12-17 20:21：保存期字段级差异重算与撤销/交叉编辑保护
+
+- **以服务端返回值为新基准重算**：`workspace.js` 保存前记录提交字段值、请求期间实时输入与触及字段；PATCH 成功后按返回 `row` 为新基准，仅用请求期间触及字段的当前输入值重算草稿，未触及的已提交字段不再残留，并同步更新当前行对象基线。
+- **保存期间改回原值**：挂起保存备注期间把备注改回提交前原值，响应后草稿重算为 `{notes: 原值}`，刷新后界面保留撤销结果，二次保存正确提交原值。
+- **保存期间交叉编辑 + 他人更新**：挂起保存备注期间编辑摘要，PATCH 返回后模拟其他人更新服务器备注；刷新后界面显示其他人的备注与期间编辑的摘要，草稿仅含 `{summary: ...}`，二次保存请求体只包含摘要，服务器备注保持其他人的值。
+- **回归测试**：`tests/workspace_matrix_dom.test.mjs` 扩展上述两段场景并通过 `test_workspace_matrix_dom_state_contract` 纳入 pytest；DOM 模拟测试输出 `{"ok":true,"patches":11}`。
+- **自动化结果**：SQLite 全量 `python -m pytest -q` **210 passed、4 skipped**；`ruff check backend tests scripts`、`node --check frontend/web/{workspace,matrix-patch,app,api,legacy-session}.js`、`node --check tests/workspace_matrix_dom.test.mjs`、`git diff --check` 通过。PostgreSQL 集成因本机 Docker Desktop 引擎未运行仍阻断未执行；真实浏览器点击与真实模型全链路未执行；`.tmp-e2e/` 保持未跟踪。按约定提交推送。
+
 ## 2026-12-17 20:04：矩阵字段级草稿合并与保存期间编辑保护
 
 - **字段级草稿**：`matrix-patch.js` 的 `matrixRowDraft` 只保存发生变化的字段，`workspace.js` 通过 `matrixValuesWithDraft` 将字段级草稿叠加到最新服务端行值上；新增 `matrixDraftEquals` 用于比较提交时的草稿快照与当前草稿。

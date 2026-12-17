@@ -154,6 +154,7 @@ const requests = [];
 let failNextPatch = false;
 let holdNextPatch = false;
 let pendingPatchRelease = null;
+let afterPatchHook = null;
 let handler = (pathname, method) => {
   if (pathname === "/auth/status") return { enabled: false, oidc: false };
   if (pathname === "/auth/me") return { user: { username: "tester", is_admin: true } };
@@ -182,6 +183,11 @@ globalThis.fetch = async (url, options = {}) => {
     await new Promise((resolve) => { pendingPatchRelease = resolve; });
   }
   const payload = await handler(pathname, method, body);
+  if (method === "PATCH" && afterPatchHook) {
+    const hook = afterPatchHook;
+    afterPatchHook = null;
+    hook();
+  }
   return {
     ok: true,
     status: 200,
@@ -384,6 +390,34 @@ try {
   assert.equal(serverA1.response_summary, "后台更新摘要A1");
   assert.equal(textareas(cardFor("A1业绩"))[0].value, "后台更新摘要A1");
 
+  // 3c) 保存备注期间继续编辑摘要，随后其他人更新备注：二次保存不能覆盖其他人的备注。
+  holdNextPatch = true;
+  const savingSummaryCard = cardFor("A1业绩");
+  input(textareas(savingSummaryCard)[1], "用户新备注A1");
+  const savingSummary = saveButton(savingSummaryCard).click();
+  for (let attempt = 0; attempt < 50 && !pendingPatchRelease; attempt += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.ok(pendingPatchRelease, "PATCH 请求应处于挂起状态");
+  assert.deepEqual(patchRequests().at(-1).body, { notes: "用户新备注A1" });
+  input(textareas(savingSummaryCard)[0], "期间编辑摘要A1");
+  afterPatchHook = () => { serverA1.notes = "其他人更新备注A1"; };
+  const releaseSummaryPatch = pendingPatchRelease;
+  pendingPatchRelease = null;
+  releaseSummaryPatch();
+  await savingSummary;
+  assert.equal(serverA1.notes, "其他人更新备注A1");
+  const mergedA1Card = cardFor("A1业绩");
+  assert.equal(textareas(mergedA1Card)[0].value, "期间编辑摘要A1");
+  assert.equal(textareas(mergedA1Card)[1].value, "其他人更新备注A1");
+  assert.deepEqual(matrixDrafts.get("p1", "A", "A1"), { summary: "期间编辑摘要A1" });
+  const beforeMergedSave = patchRequests().length;
+  await saveButton(mergedA1Card).click();
+  assert.equal(patchRequests().length, beforeMergedSave + 1);
+  assert.deepEqual(patchRequests().at(-1).body, { response_summary: "期间编辑摘要A1" });
+  assert.equal(serverA1.notes, "其他人更新备注A1");
+  assert.equal(serverA1.response_summary, "期间编辑摘要A1");
+
   // 4) 保存失败保留输入与草稿，可再次提交。
   failNextPatch = true;
   const failedCardA2 = cardFor("A2价格");
@@ -421,6 +455,32 @@ try {
   await saveButton(cardFor("A2价格")).click();
   assert.equal(patchRequests().at(-1).body.notes, "保存期间继续输入");
   assert.equal(textareas(cardFor("A2价格"))[1].value, "保存期间继续输入");
+  assert.equal(matrixDrafts.get("p1", "A", "A2"), null);
+
+  // 4c) 保存期间将备注改回提交前原值：请求返回后仍保留撤销后的草稿。
+  holdNextPatch = true;
+  const revertCardA2 = cardFor("A2价格");
+  input(textareas(revertCardA2)[1], "提交中的备注A2");
+  const savingRevert = saveButton(revertCardA2).click();
+  for (let attempt = 0; attempt < 50 && !pendingPatchRelease; attempt += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.ok(pendingPatchRelease, "PATCH 请求应处于挂起状态");
+  assert.deepEqual(patchRequests().at(-1).body, { notes: "提交中的备注A2" });
+  input(textareas(revertCardA2)[1], "保存期间继续输入");
+  assert.equal(matrixDrafts.get("p1", "A", "A2"), null);
+  const releaseRevertPatch = pendingPatchRelease;
+  pendingPatchRelease = null;
+  releaseRevertPatch();
+  await savingRevert;
+  assert.equal(rowsByBid.A.find((item) => item.id === "A2").notes, "提交中的备注A2");
+  assert.equal(textareas(cardFor("A2价格"))[1].value, "保存期间继续输入");
+  assert.deepEqual(matrixDrafts.get("p1", "A", "A2"), { notes: "保存期间继续输入" });
+  const beforeRevertSave = patchRequests().length;
+  await saveButton(cardFor("A2价格")).click();
+  assert.equal(patchRequests().length, beforeRevertSave + 1);
+  assert.deepEqual(patchRequests().at(-1).body, { notes: "保存期间继续输入" });
+  assert.equal(rowsByBid.A.find((item) => item.id === "A2").notes, "保存期间继续输入");
   assert.equal(matrixDrafts.get("p1", "A", "A2"), null);
 
   // 5) 未保存草稿随版本隔离：切走保留提示，切回恢复输入。

@@ -18,6 +18,27 @@ _DEVIATION_STATUS_LABELS = {
     'negative': '负偏离',
 }
 
+_DARK_REDACTION = '（暗标隐去）'
+
+
+def _dark_identity_terms(cover_data: dict, extra_terms: Any = None) -> list[str]:
+    """Identity terms hidden from dark-bid exports (bidder and asset subjects)."""
+    terms: list[str] = []
+    candidates = [cover_data.get('bidder_name'), *(extra_terms or ())]
+    for value in candidates:
+        text = str(value or '').strip()
+        if len(text) >= 2 and text not in terms:
+            terms.append(text)
+    return sorted(terms, key=len, reverse=True)
+
+
+def _redact_identity(text: Any, terms: list[str]) -> str:
+    result = str(text or '')
+    for term in terms:
+        if term:
+            result = result.replace(term, _DARK_REDACTION)
+    return result
+
 
 def build_bid_docx(
     *,
@@ -28,6 +49,7 @@ def build_bid_docx(
     missing_materials: list[dict] | None = None,
     matrix_rows: list[dict] | None = None,
     template_id: str | None = 'full',
+    identity_terms: list[str] | None = None,
 ) -> bytes:
     from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
@@ -69,6 +91,7 @@ def build_bid_docx(
                 style.element.rPr.rFonts.set(qn('w:eastAsia'), '黑体')
 
     cover_data = cover or {}
+    dark_terms = _dark_identity_terms(cover_data, identity_terms) if template.get('dark_bid') else []
     title = cover_data.get('title') or project_name or '投标文件'
     if template.get('dark_bid'):
         bidder = '（暗标：不填写投标人名称）'
@@ -101,9 +124,11 @@ def build_bid_docx(
     if selected:
         for section in sorted(selected, key=lambda item: int(item.get('sort_order') or 0)):
             level = min(max(int(section.get('level') or 1), 1), 3)
-            section_title = section.get('title') or '章节'
+            section_title = _redact_identity(section.get('title') or '章节', dark_terms)
             doc.add_heading(inline_plain_text(section_title), level=level)
             body = clean_internal_markup(section.get('body_markdown')).strip()
+            if dark_terms:
+                body = _redact_identity(body, dark_terms)
             rendered = render_markdown_body(doc, body, section_title=section_title) if body else 0
             if rendered == 0:
                 doc.add_paragraph('【待补充】')
@@ -114,7 +139,7 @@ def build_bid_docx(
             chapters = outline_tree.get('chapters') or []
         elif isinstance(outline_tree, list):
             chapters = outline_tree
-        _add_tree(doc, chapters, written_keys)
+        _add_tree(doc, chapters, written_keys, redact_terms=dark_terms)
 
     scoped_rows = _scope_matrix_rows(matrix_rows or [], selected, template)
     scoped_missing = _scope_missing_materials(missing_materials or [], selected, template)
@@ -150,7 +175,7 @@ def build_bid_docx(
     if template.get('include_matrix_appendix') and scoped_rows:
         _append_matrix(doc, scoped_rows)
     if template.get('include_missing_appendix') and scoped_missing:
-        _append_missing_materials(doc, scoped_missing)
+        _append_missing_materials(doc, scoped_missing, redact_terms=dark_terms)
 
     core = doc.core_properties
     core.title = title
@@ -225,7 +250,10 @@ def _scope_missing_materials(
     ]
 
 
-def inspect_docx_structure(content: bytes) -> dict[str, Any]:
+def inspect_docx_structure(
+    content: bytes,
+    forbidden_terms: list[str] | None = None,
+) -> dict[str, Any]:
     """Lightweight golden-structure checks for exported DOCX bytes."""
     from docx import Document
 
@@ -237,6 +265,13 @@ def inspect_docx_structure(content: bytes) -> dict[str, Any]:
         if p.style and str(p.style.name).startswith('Heading')
     ]
     texts = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+    footer_texts = [
+        p.text.strip()
+        for section in doc.sections
+        for story in (section.header, section.footer)
+        for p in story.paragraphs
+        if p.text and p.text.strip()
+    ]
     has_footer_page = False
     for section in doc.sections:
         footer_xml = section.footer._element.xml
@@ -265,6 +300,13 @@ def inspect_docx_structure(content: bytes) -> dict[str, Any]:
             text.count('<!--') + text.count('-->') for text in all_texts
         ),
     }
+    terms = [str(term).strip() for term in (forbidden_terms or []) if str(term or '').strip()]
+    leak_texts = [*all_texts, *footer_texts]
+    identity_leaks: dict[str, int] = {}
+    for term in terms:
+        count = sum(text.count(term) for text in leak_texts)
+        if count:
+            identity_leaks[term] = count
     return {
         'heading_count': len(headings),
         'paragraph_count': len(texts),
@@ -277,6 +319,9 @@ def inspect_docx_structure(content: bytes) -> dict[str, Any]:
         'placeholder_count': placeholder_count,
         'markdown_leak_count': sum(markdown_leaks.values()),
         'markdown_leaks': markdown_leaks,
+        'identity_terms_checked': len(terms),
+        'identity_leak_count': sum(identity_leaks.values()),
+        'identity_leaks': identity_leaks,
         'headings_sample': headings[:12],
     }
 
@@ -318,8 +363,9 @@ def _deviation_description(row: dict) -> str:
 
 
 def _clean_cell(value: Any) -> str:
-    text = str(value or '').replace('\r', ' ').replace('\n', ' ').strip()
-    return text
+    text = clean_internal_markup(str(value or ''))
+    text = text.replace('\r', ' ').replace('\n', ' ')
+    return ' '.join(text.split())
 
 
 def _add_table(doc: Any, headers: list[str], rows: list[list[Any]]) -> Any:
@@ -451,41 +497,63 @@ def _add_toc_field(doc: Any) -> None:
         pass
 
 
-def _add_tree(doc: Any, chapters: list[dict], written_keys: set[str], level: int = 1) -> None:
+def _add_tree(
+    doc: Any,
+    chapters: list[dict],
+    written_keys: set[str],
+    level: int = 1,
+    redact_terms: list[str] | None = None,
+) -> None:
+    terms = redact_terms or []
     for chapter in chapters or []:
-        title = inline_plain_text(chapter.get('title') or '章节')
+        title = inline_plain_text(_redact_identity(chapter.get('title') or '章节', terms))
         doc.add_heading(title, level=min(level, 3))
         key = str(chapter.get('id') or title)
         written_keys.add(key)
         body = clean_internal_markup(chapter.get('body_markdown')).strip()
+        if terms:
+            body = _redact_identity(body, terms)
         rendered = render_markdown_body(doc, body, section_title=title) if body else 0
         if rendered == 0:
             doc.add_paragraph('【待补充】')
         children = chapter.get('children') or []
         if children:
-            _add_tree(doc, children, written_keys, level=level + 1)
+            _add_tree(doc, children, written_keys, level=level + 1, redact_terms=terms)
 
 
-def _append_missing_materials(doc: Any, missing_materials: list[dict]) -> None:
+def _append_missing_materials(
+    doc: Any,
+    missing_materials: list[dict],
+    redact_terms: list[str] | None = None,
+) -> None:
+    terms = redact_terms or []
     doc.add_page_break()
     doc.add_heading('缺失材料与待办清单', level=1)
     doc.add_paragraph('以下条目来自响应矩阵，导出时仍未闭环；定稿前请逐项处理。')
     for index, item in enumerate(missing_materials, start=1):
-        title = inline_plain_text(
-            item.get('requirement_title') or item.get('title') or f'条目 {index}'
-        )
+        title = inline_plain_text(clean_internal_markup(_redact_identity(
+            item.get('requirement_title') or item.get('title') or f'条目 {index}',
+            terms,
+        )))
         status = item.get('response_status') or ''
         mandatory = '强制' if item.get('is_mandatory') else '普通'
         doc.add_heading(f'{index}. [{mandatory}] {title}', level=2)
         if status:
             doc.add_paragraph(f'状态：{status}')
         if item.get('section_title'):
-            doc.add_paragraph(f'关联章节：{inline_plain_text(item["section_title"])}')
+            doc.add_paragraph(
+                '关联章节：' + inline_plain_text(clean_internal_markup(
+                    _redact_identity(item["section_title"], terms)
+                ))
+            )
         materials = item.get('materials') or item.get('missing_materials') or []
         if materials:
             doc.add_paragraph('待补：')
             for material in materials:
-                doc.add_paragraph(str(material), style='List Bullet')
+                doc.add_paragraph(
+                    clean_internal_markup(_redact_identity(str(material), terms)),
+                    style='List Bullet',
+                )
         else:
             doc.add_paragraph('待补：请核对要求与章节响应。')
 

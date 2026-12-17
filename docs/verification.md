@@ -589,3 +589,17 @@ python scripts/eval_requirement_recall.py \
 - 新增 `scripts/eval_layered_baseline.py`、`tests/test_scoring_table.py`、`tests/test_cross_section_check.py`、`tests/test_bid_analysis.py`；新增安徽/海关 golden 并给三份 golden 加 `baseline_slug`；`eval_layered_baseline.py` 实跑生成 `docs/evaluation/2026-12-17-layered-eval.json`；完整报告 `docs/evaluation/2026-12-17-baseline.md`。
 - 全量检查：`pytest -q` **177 passed、4 skipped**；`ruff check backend tests scripts` 通过；`node --check` 通过。
 - 跳过／阻断：PostgreSQL 全套回归与生产切流、恢复演练（无隔离 PG 实例，按路线留作真实试用门槛）；成章规划与 Word 模板填充（按基线失败分布延后）；扫描件 OCR、真实脱敏企业材料、检索 Recall@K 评测、人工修改量统计、浏览器界面验收（无 Playwright）。
+
+## 真实业务质量验收（一）：质量修复与三样例非强制闭环（2026-12-18 01:50）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md)；运行产物在未跟踪目录 `.tmp-e2e/quality-20261218/`。
+
+- 环境：Windows 11 本机、隔离 SQLite＋对象目录（不触碰默认库）、真实模型 `DeepSeek V4.1 Flash`、开启登录认证；三份样例共用模拟资产（6 可用＋1 过期）。
+- 本轮代码修复：`mandatory_star_check` 仅对技术／商务／评分要求、跳过驳回／冲突与内部标题前缀并区分章节级粗要求与真 ★／▲ 缺失；`cross_section_consistency` 跳过日期起始年与业绩表上下文；`evidence_section` 规则拼装去样板占位、LLM 提示仅对真实缺失事实写 `【待补充】` 且不复制多份填空模板；暗标模板按投标人名称与可用资产主体／证书编号脱敏并统计泄漏；Word 表格单元格与缺失材料附录清理 HTML 注释／页标记。
+- 首轮三样例全链路（01 476.2s／14 章／30,352 字；02 664.0s／19 章／27,794 字；03 329.7s／15 章／19,275 字）正文 `【待补充】` 合计 **309**（前序基线 546，-43.4%；分样例 163／91／55），占位密度 5.37／3.27／2.85 每千字；首轮审查发现 6 条（1/4/1，前序 12 条；前三项修复后仅剩 02 的 3 条章节级粗要求误报，脚本以 `waived` 带理由处理）；过期资产发现通过删除项目资产关联＋`fixed` 关闭后，三份样例 **`approve`（force=false）与 `check`（force=false）均 200**，四模板（full／technical／commercial／dark_technical）共 12 份导出全部成功且 `force_skip_gate=0`。
+- 分册隔离：按 `Heading` 样式比对，三份样例的 technical／commercial／dark_technical 无被排除顶级章节标题泄漏；暗标三份均检测 7 个身份词、`identity_leak_count=0`。
+- 发现并修复：首轮 01／02 的 full／technical／commercial 导出残留 PDF 解析器注释（`html_comments` 90/50/40 与 94/38/56）；修复后样例 01 二次重跑四模板 `markdown_leak_count=0`、文本扫描无 `<!--`／`[[page`。
+- 样例 01 收紧提示词二次重跑（589.3s，14 章／43,019 字）：正文占位 163 → **63**（1.46/千字），其中「运维方案（15分）」102 → 7；导出占位 full/tech/comm/dark 为 63/21/53/21；首轮审查仅 `expired_asset`，非强制审批／闸门 200/200，暗标 0 泄漏。02／03 未在新提示词下重跑。
+- 离线复算：以三份样例已保存数据库运行当前 `checks.py`，`mandatory_star_check=0`、`cross_section_consistency=0`。
+- 自动化检查：SQLite 全量 `pytest -q` **243 passed、4 skipped**；`ruff check backend tests scripts`、`node --check frontend/web/workspace.js`、`git diff --check` 通过。
+- 未覆盖：PostgreSQL 全量回归与生产切流；真实浏览器／Word 人工视觉验收；真实企业材料与人工逐字修改量统计；02／03 在新提示词与最新校验代码下的完整重跑；扫描件 OCR。

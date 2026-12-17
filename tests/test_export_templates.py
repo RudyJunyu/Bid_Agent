@@ -463,3 +463,102 @@ def test_scoped_missing_materials_keep_requirement_category_and_section_key():
         '资格缺失材料条目', '商务评分缺失材料条目',
     ):
         assert included in full_text
+
+
+def test_dark_technical_redacts_bidder_and_asset_identity_in_body_and_appendix():
+    sections = [{
+        'section_key': 'technical',
+        'title': '技术方案（示例科技有限公司）',
+        'level': 1,
+        'sort_order': 0,
+        'body_markdown': (
+            '持证单位：示例科技有限公司；项目经理：张三。\n\n'
+            '| 项目 | 内容 |\n| --- | --- |\n'
+            '| 证书编号 | CN-BASE-ISO9001-2026-001 |\n'
+        ),
+    }]
+    missing = [{
+        'requirement_title': '张三的 PMP 证书',
+        'requirement_category': 'technical',
+        'is_mandatory': True,
+        'response_status': 'mapped',
+        'materials': ['示例科技有限公司社保材料'],
+    }]
+    terms = ['示例科技有限公司', '张三', 'CN-BASE-ISO9001-2026-001']
+    content = build_bid_docx(
+        project_name='某项目',
+        sections=sections,
+        cover={'title': '某项目', 'bidder_name': '示例科技有限公司'},
+        missing_materials=missing,
+        template_id='dark_technical',
+        identity_terms=terms,
+    )
+    structure = inspect_docx_structure(content, forbidden_terms=terms)
+    assert structure['identity_terms_checked'] == 3
+    assert structure['identity_leak_count'] == 0
+    assert structure['identity_leaks'] == {}
+
+    doc = Document(io.BytesIO(content))
+    text = '\n'.join(p.text for p in doc.paragraphs)
+    cells = '\n'.join(cell.text for table in doc.tables for row in table.rows for cell in row.cells)
+    combined = f'{text}\n{cells}'
+    assert '示例科技有限公司' not in combined
+    assert '张三' not in combined
+    assert 'CN-BASE-ISO9001-2026-001' not in combined
+    assert '（暗标隐去）' in combined
+
+    full = build_bid_docx(
+        project_name='某项目',
+        sections=sections,
+        cover={'title': '某项目', 'bidder_name': '示例科技有限公司'},
+        template_id='full',
+    )
+    full_structure = inspect_docx_structure(full, forbidden_terms=['示例科技有限公司'])
+    assert full_structure['identity_leak_count'] >= 1
+
+
+def test_export_tables_strip_internal_html_comments_and_page_markers():
+    sections = [{
+        'section_key': 'technical',
+        'title': '技术方案',
+        'level': 1,
+        'sort_order': 0,
+        'body_markdown': '正文',
+    }]
+    matrix_rows = [{
+        'requirement_title': '技术参数 <!-- page:3 -->',
+        'requirement_category': 'technical',
+        'requirement_raw_text': '要求内容 <!-- table page=8 bbox=1 --> [[page:9]] 具体指标',
+        'requirement_value': '',
+        'section_title': '技术方案',
+        'response_status': 'drafted',
+        'is_mandatory': True,
+        'deviation_status': 'pending_review',
+        'deviation_description': '说明 <!-- page:4 -->',
+    }]
+    missing = [{
+        'requirement_title': '待补条款 <!-- page:5 -->',
+        'requirement_category': 'technical',
+        'is_mandatory': True,
+        'response_status': 'mapped',
+        'materials': ['材料 <!-- page:6 -->'],
+    }]
+    content = build_bid_docx(
+        project_name='项目',
+        sections=sections,
+        matrix_rows=matrix_rows,
+        missing_materials=missing,
+        template_id='full',
+    )
+    structure = inspect_docx_structure(content)
+    assert structure['markdown_leak_count'] == 0
+    doc = Document(io.BytesIO(content))
+    all_text = '\n'.join(p.text for p in doc.paragraphs)
+    all_text += '\n' + '\n'.join(
+        cell.text for table in doc.tables for row in table.rows for cell in row.cells
+    )
+    assert '<!--' not in all_text
+    assert '-->' not in all_text
+    assert '[[page' not in all_text
+    assert '要求内容' in all_text
+    assert '具体指标' in all_text

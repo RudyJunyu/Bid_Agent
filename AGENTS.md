@@ -79,6 +79,7 @@ PostgreSQL overlay 增加 postgres 与一次性 migrate；应用账号和 schema
 | Compose、认证、备份恢复与排错 | [Docker 部署手册](docs/deployment/docker.md) |
 | 本轮已验证与未覆盖项 | [验证记录](docs/verification.md) |
 | 三份样例真实业务基线与失败清单（2026-12-17） | [基线报告](docs/evaluation/2026-12-17-baseline.md) |
+| 真实业务质量验收：非强制闭环、占位符、暗标与 Word（2026-12-18） | [质量验收报告](docs/evaluation/2026-12-18-quality-acceptance.md) |
 | 解析评测样例招标文件 | [docs/samples](docs/samples/README.md) |
 | 结构化入库目标表设计（后续） | [库表设计](docs/database/schema-design.md) |
 

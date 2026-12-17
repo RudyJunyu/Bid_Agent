@@ -158,13 +158,50 @@ def test_llm_section_prompt_requires_preserving_existing_facts():
     system_prompt = fake.messages[0]['content']
     assert '必须原样沿用' in system_prompt
     assert '不得改写、删减或写成【待补充】' in system_prompt
-    assert '只有材料里确实没有的信息才写成【待补充】' in system_prompt
+    assert '只有材料里确实没有、且正文必须填写的具体信息才在该处写成【待补充】' in system_prompt
+    assert '不要另列通用“待补充清单”' in system_prompt
     assert 'CN-2026-001' in fake.messages[1]['content']
     assert 'CN-2026-001' in body
     assert '【待补充】' in body
 
 
-def test_generate_section_from_evidence_marks_placeholders(client):
+def test_compose_section_body_omits_boilerplate_placeholders_when_evidence_is_complete():
+    from bid_agent.services import evidence_section
+
+    body = evidence_section._compose_markdown(
+        title='技术方案',
+        evidence={
+            'items': [{
+                'title': '技术参数',
+                'value': '满足要求',
+                'quotes': [{'quote': '原文摘录', 'page': 2, 'section_path': []}],
+                'response_status': 'mapped',
+            }],
+            'assets': [{
+                'title': 'ISO9001 证书',
+                'category': 'qualification',
+                'certificate_no': 'CN-1',
+                'expires_on': '2028-12-31',
+                'evidence_quotes': [{'quote': '证书原文', 'page': 1}],
+            }],
+        },
+    )
+    assert '【待补充】' not in body
+    assert '待补充清单' not in body
+
+    # Missing quotes or asset numbers are notes, not generic placeholder spam.
+    notes_only = evidence_section._compose_markdown(
+        title='技术方案',
+        evidence={
+            'items': [{'title': '技术参数', 'value': '满足要求', 'quotes': [], 'response_status': 'mapped'}],
+            'assets': [{'title': '模板素材', 'category': 'template'}],
+        },
+    )
+    assert '【待补充】' not in notes_only
+    assert '暂无来源摘录' in notes_only
+
+
+def test_generate_section_from_evidence_uses_evidence_without_boilerplate_placeholders(client):
     project_id, _version_id, bid = _seed(client)
     technical = next(item for item in bid['sections'] if item['section_key'] == 'technical')
     generated = client.post(
@@ -173,6 +210,7 @@ def test_generate_section_from_evidence_marks_placeholders(client):
     )
     assert generated.status_code == 200, generated.text
     body = generated.json()['section']['body_markdown']
-    assert '【待补充】' in body or generated.json()['evidence_summary']['requirement_count'] >= 0
-    assert '不编造' in body or '待补充' in body
-    assert generated.json()['evidence_summary']['pending_placeholders'] >= 1
+    assert '技术方案完整性' in body
+    assert '不作推断或编造' in body
+    assert '待补充清单' not in body
+    assert generated.json()['evidence_summary']['pending_placeholders'] == 0

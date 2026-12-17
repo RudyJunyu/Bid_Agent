@@ -71,16 +71,55 @@ def rejection_alignment_check(ctx: CheckContext) -> list[CheckFinding]:
     return findings
 
 
+_MANDATORY_CATEGORIES = {'technical', 'commercial', 'scoring'}
+_CLAUSE_RULE_TITLE_PREFIXES = ('废标条款：', '资格要求：', '资格条件：', '资格限制：')
+
+
+def _is_mandatory_marker_item(item: dict) -> bool:
+    """Whether an item is a concrete ★／▲／实质性 requirement rather than prose.
+
+    Legal rejection/qualification catalogue labels (“废标条款：…”) and generic
+    scoring sentences such as “满足招标文件全部实质性要求” are not concrete
+    mandatory items; treating them as missing requirements produced repeated
+    critical false positives on real samples.
+    """
+    title = str(item.get('title') or '').strip()
+    if title.startswith(_CLAUSE_RULE_TITLE_PREFIXES):
+        return False
+    category = str(item.get('category') or '')
+    if category not in _MANDATORY_CATEGORIES:
+        return False
+    marker_text = f'{title} {item.get("normalized_value") or ""}'
+    if '★' in marker_text or '▲' in marker_text:
+        return True
+    if category == 'scoring':
+        # Scoring criteria routinely mention “★项” in prose; only the item's own
+        # title/value carrying the marker identifies a concrete mandatory item.
+        return False
+    raw_text = str(item.get('raw_text') or '').strip()
+    if str(item.get('normalized_value') or '').strip():
+        if '★' in raw_text or '▲' in raw_text:
+            return True
+    elif raw_text.startswith(('★', '▲')):
+        # Coarse section-level snippets (no normalized_value) often span a
+        # symbol legend table or the next clause; only a leading marker counts.
+        return True
+    return bool(re.search(
+        r'实质性(?:要求|条款)\s*[：:]',
+        f'{title} {item.get("normalized_value") or ""}',
+    ))
+
+
 def mandatory_star_check(ctx: CheckContext) -> list[CheckFinding]:
     findings: list[CheckFinding] = []
     bid_blob = _bid_blob(ctx)
     for item in ctx.requirements:
-        if item.get('review_status') == 'rejected':
+        if item.get('review_status') in {'rejected', 'conflict'}:
             continue
-        text = f'{item.get("title") or ""} {item.get("normalized_value") or item.get("raw_text") or ""}'
-        if '★' not in text and '▲' not in text and '实质性' not in text:
+        if not _is_mandatory_marker_item(item):
             continue
         needle = (item.get('normalized_value') or item.get('title') or '').strip()[:48]
+        needle = re.sub(r'^[★▲\s]+', '', needle)
         if needle and needle not in bid_blob and not _tokens_hit(needle, bid_blob):
             findings.append(CheckFinding(
                 check_name='mandatory_req_check',
@@ -252,6 +291,23 @@ _CONSISTENCY_PATTERNS: tuple[tuple[str, str, str, str], ...] = (
 )
 
 
+_DATE_SUFFIX = re.compile(r'\s*[0-9一二三四五六七八九十]{1,2}\s*[月日]')
+_PERFORMANCE_CONTEXT_TOKENS = (
+    '业绩', '合同编号', '合同相对方', '承接单位', '合同金额', '合同签订', '合同名称',
+)
+
+
+def _is_date_start(blob: str, end: int) -> bool:
+    """Whether a matched “N年” is the start of a calendar date (2024年7月1日)."""
+    return bool(_DATE_SUFFIX.match(blob[end:end + 8]))
+
+
+def _in_performance_context(blob: str, start: int) -> bool:
+    """Past-performance listings name other projects; they are not the tender name."""
+    window = blob[max(0, start - 120):start + 80]
+    return any(token in window for token in _PERFORMANCE_CONTEXT_TOKENS)
+
+
 def _cn_number(text: str) -> float | None:
     """Parse a small integer written in Chinese numerals (e.g. 十二, 二十四) or digits."""
     raw = (text or '').strip()
@@ -351,6 +407,11 @@ def cross_section_consistency_check(ctx: CheckContext) -> list[CheckFinding]:
             for match in re.finditer(pattern, blob):
                 raw = match.group(1) or ''
                 if label == '项目负责人' and any(token in raw for token in _NAME_STOPWORDS):
+                    continue
+                if label == '服务期限' and _is_date_start(blob, match.end()):
+                    # “服务期限：2024年7月1日至…” is a calendar date, not a duration.
+                    continue
+                if label == '项目名称' and _in_performance_context(blob, match.start()):
                     continue
                 display = re.sub(r'\s+', '', raw)
                 if not display or '待补充' in display:

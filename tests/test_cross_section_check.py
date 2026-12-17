@@ -177,6 +177,118 @@ def test_cross_section_consistency_ignores_placeholders_and_linewrap_prefix():
     assert checks.cross_section_consistency_check(ctx) == []
 
 
+def test_cross_section_ignores_date_range_period_and_performance_project_names():
+    ctx = CheckContext(
+        project_id='p16',
+        bid_sections=[
+            _section(
+                's1', 'cover', '封面与投标函',
+                '项目名称：某市政务信息化运维项目\n服务期限：1年\n',
+            ),
+            _section(
+                's2', 'score_1', '业绩（25分）',
+                '### 业绩1\n- 项目名称：政务云平台运维服务项目\n'
+                '- 合同编号：HT-2024-YS-018\n'
+                '- 服务期限：2024年7月1日至2025年6月30日\n',
+            ),
+        ],
+    )
+    assert checks.cross_section_consistency_check(ctx) == []
+
+    conflict = CheckContext(
+        project_id='p17',
+        bid_sections=[
+            _section('s1', 'cover', '封面与投标函', '项目名称：某市政务信息化运维项目\n'),
+            _section('s2', 'commercial', '商务响应', '项目名称：某市政务信息化运维二期项目\n'),
+        ],
+    )
+    findings = checks.cross_section_consistency_check(conflict)
+    assert any('项目名称' in finding.title for finding in findings)
+
+
+def test_mandatory_check_ignores_scoring_prose_and_clause_catalog_labels():
+    ctx = CheckContext(
+        project_id='p14',
+        requirements=[
+            {
+                'category': 'scoring',
+                'review_status': 'conflict',
+                'title': '1. 评标方法',
+                'raw_text': '投标文件满足招标文件全部实质性要求……',
+                'normalized_value': None,
+            },
+            {
+                'category': 'scoring',
+                'review_status': 'draft',
+                'title': '2.3详细审查',
+                'raw_text': '标注★的技术参数及要求，每满足或优于1项得3分……',
+                'normalized_value': None,
+            },
+            {
+                'category': 'commercial',
+                'review_status': 'draft',
+                'title': '（一）货物标识符号',
+                'raw_text': '| 标识符号 | 代表意思 |\n| ★ | 评分项，详见评分办法 |',
+                'normalized_value': None,
+            },
+            {
+                'category': 'technical',
+                'review_status': 'draft',
+                'title': '7.系统扩展性要求：',
+                'raw_text': '7.系统扩展性要求：\n（1）支持开放接口。\n| 1 | ▲文献管理系统升级 |',
+                'normalized_value': None,
+            },
+            {
+                'category': 'rejection',
+                'review_status': 'draft',
+                'title': '废标条款：不满足招标文件★号条款',
+                'raw_text': '不满足招标文件★号条款的，投标无效。',
+                'normalized_value': None,
+            },
+            {
+                'category': 'qualification',
+                'review_status': 'draft',
+                'title': '资格要求：符合政府采购法第二十二条规定',
+                'raw_text': '对招标文件的实质性要求作出响应……',
+                'normalized_value': None,
+            },
+        ],
+        bid_sections=[_section('s1', 'technical', '技术方案', '技术响应正文')],
+    )
+    assert checks.mandatory_star_check(ctx) == []
+
+
+def test_mandatory_check_still_flags_missing_star_technical_requirement():
+    ctx = CheckContext(
+        project_id='p15',
+        requirements=[{
+            'category': 'technical',
+            'review_status': 'draft',
+            'title': '★故障响应时间',
+            'normalized_value': '★故障响应时间不超过2小时',
+            'raw_text': '★故障响应时间不超过2小时',
+        }],
+        bid_sections=[_section('s1', 'technical', '技术方案', '我方承诺快速响应。')],
+    )
+    findings = checks.mandatory_star_check(ctx)
+    assert [finding.check_name for finding in findings] == ['mandatory_req_check']
+    assert findings[0].severity == 'critical'
+
+    structured = CheckContext(
+        project_id='p18',
+        requirements=[{
+            'category': 'technical',
+            'review_status': 'draft',
+            'title': '故障响应时间',
+            'normalized_value': '不超过2小时',
+            'raw_text': '★故障响应时间不超过2小时',
+        }],
+        bid_sections=[_section('s1', 'technical', '技术方案', '我方承诺快速响应。')],
+    )
+    findings = checks.mandatory_star_check(structured)
+    assert [finding.check_name for finding in findings] == ['mandatory_req_check']
+
+
 def test_selfcheck_accepts_draft_requirements_without_false_noise():
     ctx = CheckContext(
         project_id='p11',

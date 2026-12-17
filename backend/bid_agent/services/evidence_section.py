@@ -60,7 +60,10 @@ def draft_section_with_llm(title: str, evidence: dict, llm) -> str:
             'content': (
                 '你是投标章节起草助手。只改写用户给出的材料，不得新增事实。'
                 '材料中已经给出的证书编号、人员姓名、金额、电话、身份证、日期等事实必须原样沿用，'
-                '不得改写、删减或写成【待补充】；只有材料里确实没有的信息才写成【待补充】。'
+                '不得改写、删减或写成【待补充】；只有材料里确实没有、且正文必须填写的具体信息才在该处写成【待补充】。'
+                '同一类缺失资料只集中说明一次，不要按评分项或子项复制多份填空式占位模板；'
+                '材料已有依据的通用内容（流程、制度、保障措施、培训与应急等）应结合要求充分展开。'
+                '不要另列通用“待补充清单”，不要为凑数量生成空白表格行，不要复述输入中的说明性段落。'
                 '输出 Markdown，不要代码围栏。'
             ),
         },
@@ -68,8 +71,6 @@ def draft_section_with_llm(title: str, evidence: dict, llm) -> str:
     ]
     raw = llm.think(messages, temperature=0, stream=False)
     cleaned = scrub_unsupported_facts(str(raw or ''), base)
-    if '【待补充】' not in cleaned:
-        cleaned = cleaned.rstrip() + '\n\n- 【待补充】需人工确认的金额、人员与证书编号。\n'
     return cleaned
 
 
@@ -371,7 +372,7 @@ def _compose_markdown(*, title: str, evidence: dict) -> str:
         f'## {title}',
         '',
         '### 响应说明',
-        '本章依据已确认／已映射要求与可定位原文证据起草；未提供的企业事实一律标注【待补充】，不编造编号或金额。',
+        '本章依据已确认／已映射要求与可定位原文证据起草；材料未提供的事实不作推断或编造。',
         '',
     ]
     items = evidence.get('items') or []
@@ -387,7 +388,7 @@ def _compose_markdown(*, title: str, evidence: dict) -> str:
                     page = f'（p.{quote["page"]}）' if quote.get('page') else ''
                     lines.append(f'   - 原文证据{page}：{quote["quote"]}')
             else:
-                lines.append('   - 原文证据：【待补充】暂无来源摘录，请人工核对招标文件。')
+                lines.append('   - 原文证据：暂无来源摘录，请人工核对招标文件。')
             lines.append(f'   - 响应状态：{item.get("response_status") or "uncovered"}')
         lines.append('')
     else:
@@ -406,19 +407,12 @@ def _compose_markdown(*, title: str, evidence: dict) -> str:
             version_label = f' · 附件 v{version.get("version")}' if version.get('version') else ''
             lines.append(
                 f'- {asset.get("title")}（{asset.get("category")}）{version_label}'
-                + (f' · 编号 {asset.get("certificate_no")}' if asset.get('certificate_no') else ' · 编号【待补充】')
+                + (f' · 编号 {asset.get("certificate_no")}' if asset.get('certificate_no') else '')
                 + (f' · 到期 {asset.get("expires_on")}' if asset.get('expires_on') else '')
             )
             for quote in (asset.get('evidence_quotes') or [])[:2]:
                 page = f'（p.{quote["page"]}）' if quote.get('page') else ''
                 lines.append(f'  - 附件证据{page}：{quote.get("quote")}')
     else:
-        lines.append('- 【待补充】未匹配到可用（未过期）企业资产；请在企业资产面板补充并关联项目。')
-    lines.extend([
-        '',
-        '### 待补充清单',
-        '- 【待补充】本章盖章页／附件页码。',
-        '- 【待补充】需人工确认的金额、人员与证书编号（禁止模型编造）。',
-        '',
-    ])
+        lines.append('- 暂无已匹配且有效的企业材料；请在企业资产面板补充并关联项目。')
     return '\n'.join(lines)

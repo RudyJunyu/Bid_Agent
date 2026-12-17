@@ -8,6 +8,7 @@ from bid_agent.infrastructure.docx_export import build_bid_docx, inspect_docx_st
 from bid_agent.infrastructure.export_templates import TEMPLATE_VERSION, get_template, list_templates
 from bid_agent.infrastructure.object_store import object_store
 from bid_agent.infrastructure.pdf_convert import convert_docx_to_pdf, libreoffice_available
+from bid_agent.repositories import assets as asset_repo
 from bid_agent.repositories import bids, exports, reviews, stages
 from bid_agent.services import approval_content, response_matrix
 from bid_agent.services.approval_content import compute_approval_content_hash
@@ -106,6 +107,16 @@ def export_docx(
     )
     missing = matrix.get('missing_materials') or []
     matrix_rows = matrix.get('rows') or []
+    dark_identity_terms: list[str] = []
+    if template.get('dark_bid'):
+        for value in (bidder_name,):
+            if str(value or '').strip():
+                dark_identity_terms.append(str(value).strip())
+        for asset in asset_repo.list_for_project(project_id, user, usable_only=True):
+            for field in ('subject_name', 'certificate_no'):
+                value = str(asset.get(field) or '').strip()
+                if value and value not in dark_identity_terms:
+                    dark_identity_terms.append(value)
 
     content = build_bid_docx(
         project_name=bid.get('title') or '投标文件',
@@ -115,8 +126,9 @@ def export_docx(
         missing_materials=missing,
         matrix_rows=matrix_rows,
         template_id=template['id'],
+        identity_terms=dark_identity_terms,
     )
-    structure = inspect_docx_structure(content)
+    structure = inspect_docx_structure(content, forbidden_terms=dark_identity_terms)
     checklist = {
         'template_id': template['id'],
         'template_version': template['template_version'],

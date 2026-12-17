@@ -165,17 +165,58 @@ def linked_response_requirement_ids(document_version_id: str, user) -> set[str]:
         return {row['requirement_item_id'] for row in rows}
 
 
-def latest_extractor_version(document_version_id: str, user) -> str | None:
-    version = get_version(document_version_id, user)
+def _require_version_access(conn, document_version_id: str, user) -> None:
+    version = conn.execute(
+        '''SELECT d.project_id FROM document_versions v
+           JOIN documents d ON d.id=v.document_id
+           WHERE v.id=?''',
+        (document_version_id,),
+    ).fetchone()
+    if not version:
+        raise NotFoundError('文档版本不存在')
+    check_access(conn, version['project_id'], user)
+
+
+def _latest_extractor_version_conn(conn, document_version_id: str, user) -> str | None:
+    _require_version_access(conn, document_version_id, user)
+    row = conn.execute(
+        '''SELECT extractor_version FROM requirement_items
+           WHERE document_version_id=?
+           ORDER BY updated_at DESC, created_at DESC LIMIT 1''',
+        (document_version_id,),
+    ).fetchone()
+    return row['extractor_version'] if row else None
+
+
+def latest_extractor_version(document_version_id: str, user, *, conn=None) -> str | None:
+    if conn is not None:
+        return _latest_extractor_version_conn(conn, document_version_id, user)
     with transaction() as conn:
-        check_access(conn, version['project_id'], user)
-        row = conn.execute(
-            '''SELECT extractor_version FROM requirement_items
-               WHERE document_version_id=?
-               ORDER BY updated_at DESC, created_at DESC LIMIT 1''',
-            (document_version_id,),
-        ).fetchone()
-        return row['extractor_version'] if row else None
+        return _latest_extractor_version_conn(conn, document_version_id, user)
+
+
+def _list_for_version_conn(
+    conn,
+    document_version_id: str,
+    user,
+    category: str | None = None,
+    extractor_version: str | None = None,
+) -> list[dict]:
+    _require_version_access(conn, document_version_id, user)
+    clauses = ['document_version_id=?']
+    params: list = [document_version_id]
+    if category:
+        clauses.append('category=?')
+        params.append(category)
+    if extractor_version:
+        clauses.append('extractor_version=?')
+        params.append(extractor_version)
+    rows = conn.execute(
+        f'''SELECT * FROM requirement_items WHERE {' AND '.join(clauses)}
+            ORDER BY category, created_at''',
+        params,
+    ).fetchall()
+    return [public_item(row) for row in rows]
 
 
 def list_for_version(
@@ -183,24 +224,17 @@ def list_for_version(
     user,
     category: str | None = None,
     extractor_version: str | None = None,
+    *,
+    conn=None,
 ) -> list[dict]:
-    version = get_version(document_version_id, user)
+    if conn is not None:
+        return _list_for_version_conn(
+            conn, document_version_id, user, category, extractor_version,
+        )
     with transaction() as conn:
-        check_access(conn, version['project_id'], user)
-        clauses = ['document_version_id=?']
-        params: list = [document_version_id]
-        if category:
-            clauses.append('category=?')
-            params.append(category)
-        if extractor_version:
-            clauses.append('extractor_version=?')
-            params.append(extractor_version)
-        rows = conn.execute(
-            f'''SELECT * FROM requirement_items WHERE {' AND '.join(clauses)}
-                ORDER BY category, created_at''',
-            params,
-        ).fetchall()
-        return [public_item(row) for row in rows]
+        return _list_for_version_conn(
+            conn, document_version_id, user, category, extractor_version,
+        )
 
 
 def list_latest_for_project(project_id: str, user) -> dict[str, list[dict]]:

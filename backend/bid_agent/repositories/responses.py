@@ -468,22 +468,28 @@ MATRIX_ROW_SELECT = '''SELECT rr.*,
    LEFT JOIN bid_sections bs ON bs.id=rr.section_id'''
 
 
-def list_for_bid(bid_version_id: str, user: Principal) -> list[dict]:
+def _list_for_bid_conn(conn, bid_version_id: str, user: Principal) -> list[dict]:
+    bid = conn.execute(
+        'SELECT project_id FROM bid_versions WHERE id=?',
+        (bid_version_id,),
+    ).fetchone()
+    if not bid:
+        raise NotFoundError('标书版本不存在')
+    check_access(conn, bid['project_id'], user)
+    rows = conn.execute(
+        f'''{MATRIX_ROW_SELECT}
+            WHERE rr.bid_version_id=?
+            ORDER BY rr.is_mandatory DESC, ri.category, ri.created_at''',
+        (bid_version_id,),
+    ).fetchall()
+    return _shape_matrix_rows(rows)
+
+
+def list_for_bid(bid_version_id: str, user: Principal, *, conn=None) -> list[dict]:
+    if conn is not None:
+        return _list_for_bid_conn(conn, bid_version_id, user)
     with transaction() as conn:
-        bid = conn.execute(
-            'SELECT project_id FROM bid_versions WHERE id=?',
-            (bid_version_id,),
-        ).fetchone()
-        if not bid:
-            raise NotFoundError('标书版本不存在')
-        check_access(conn, bid['project_id'], user)
-        rows = conn.execute(
-            f'''{MATRIX_ROW_SELECT}
-                WHERE rr.bid_version_id=?
-                ORDER BY rr.is_mandatory DESC, ri.category, ri.created_at''',
-            (bid_version_id,),
-        ).fetchall()
-        return _shape_matrix_rows(rows)
+        return _list_for_bid_conn(conn, bid_version_id, user)
 
 
 def normalize_section_title(value: str | None) -> str:

@@ -915,3 +915,61 @@ def test_deviation_status_is_independent_and_matrix_change_revokes_approval(clie
         json={'deviation_status': 'accepted'},
     )
     assert invalid.status_code == 400
+
+
+def test_export_renders_from_validated_snapshot_despite_concurrent_score_change(
+    client, monkeypatch,
+):
+    from bid_agent.services import bid_export
+
+    project_id, version_id, bid_id, _run_id, _rows = _prepare_approved_bid(client)
+    requirements = client.get(
+        f'/v1/document-versions/{version_id}/requirements',
+    ).json()['items']
+    scoring = next(
+        item for item in requirements
+        if item['category'] == 'scoring' and item['title'] == '技术方案完整性'
+    )
+    queued = client.post(
+        f'/v1/projects/{project_id}/export-jobs',
+        json={'bid_version_id': bid_id},
+    )
+    assert queued.status_code == 202, queued.text
+
+    original_validate = bid_export.validate_export
+    mutation = {'applied': False}
+
+    def racing_validate(*args, **kwargs):
+        result = original_validate(*args, **kwargs)
+        # Simulate another user changing the scoring requirement after the
+        # approval hash was checked but before the old code read the matrix.
+        changed = client.post(
+            f'/v1/requirements/{scoring["id"]}/review',
+            json={'review_status': 'confirmed', 'normalized_value': '77分'},
+        )
+        assert changed.status_code == 200, changed.text
+        mutation['applied'] = True
+        return result
+
+    monkeypatch.setattr(bid_export, 'validate_export', racing_validate)
+    result = _execute_export(queued)
+    assert mutation['applied'] is True
+    # The database now has the unapproved 77分, proving the race happened.
+    current = client.get(
+        f'/v1/document-versions/{version_id}/requirements',
+    ).json()['items']
+    assert next(item for item in current if item['id'] == scoring['id'])['normalized_value'] == '77分'
+
+    artifact = result['artifact']
+    document = Document(str(object_store.path(artifact['object_key'])))
+    texts = [paragraph.text for paragraph in document.paragraphs]
+    texts.extend(
+        cell.text
+        for table in document.tables
+        for table_row in table.rows
+        for cell in table_row.cells
+    )
+    rendered = '\n'.join(texts)
+    assert '20分' in rendered
+    assert '77分' not in rendered
+    assert result['checklist']['matrix_rows'] > 0

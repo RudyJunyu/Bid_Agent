@@ -117,10 +117,12 @@ class Connection:
 
 
 @contextmanager
-def transaction(db_path=DB_PATH, *, immediate=False):
+def transaction(db_path=DB_PATH, *, immediate=False, repeatable_read=False):
     if is_postgres():
         try:
             with postgres_engine().begin() as raw:
+                if repeatable_read:
+                    raw.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
                 if immediate:
                     raw.exec_driver_sql('SELECT pg_advisory_xact_lock(%s)', (WRITE_LOCK,))
                 yield Connection(raw)
@@ -138,6 +140,11 @@ def transaction(db_path=DB_PATH, *, immediate=False):
         try:
             if immediate:
                 connection.execute('BEGIN IMMEDIATE')
+            elif repeatable_read:
+                # Python's legacy sqlite3 mode does not start a read
+                # transaction for SELECT; BEGIN pins one WAL snapshot for all
+                # statements in the block.
+                connection.execute('BEGIN')
             with connection:
                 yield connection
         finally:

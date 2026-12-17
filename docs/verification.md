@@ -1,5 +1,12 @@
 # 0.3.0 验证记录
 
+## 2026-12-18 00:05：导出快照并发一致性修复与缺失材料分册过滤修复
+
+- **P0 导出快照一致性**：新增 `repositories/export_snapshots.py`，在单个事务内读取标书、要求清单与响应矩阵源数据；`transaction(repeatable_read=True)` 在 PostgreSQL 使用 `REPEATABLE READ`，SQLite 显式 `BEGIN` 固定 WAL 读快照。`approval_content.build_export_snapshot` 对该快照计算内容摘要；Worker `export_docx` 在导出前只构建一次快照，`validate_export` 与 Word 渲染（矩阵行、缺失材料、评分索引、偏离表、清单统计）共用同一快照，校验后不再调用 `response_matrix.get_matrix` 重读数据库。回归 `test_export_renders_from_validated_snapshot_despite_concurrent_score_change` 在 `validate_export` 返回后立即将评分要求由 20 分改为 77 分（同时确认数据库已为 77 分），Worker 生成的 DOCX 仅含 20 分、不含 77 分。
+- **P1 缺失材料分册过滤**：`response_matrix.missing_materials_list` 输出统一增加 `requirement_category`（保留 `category` 兼容）、`section_key`、`section_id`；`_scope_missing_materials` 现在能按 `requirement_category` 与评分章节 `section_key` 过滤。回归 `test_scoped_missing_materials_keep_requirement_category_and_section_key` 验证完整标书保留全部 5 类缺失条目，技术标／暗标保留技术与非技术评分缺失项并排除商务／资格项，商务标保留资格／商务及商务评分缺失项并排除技术项。
+- **自动化结果**：SQLite 全量 `python -m pytest -q` **237 passed、4 skipped**；隔离 `postgres:17-alpine` 容器（`127.0.0.1:15434`，非超级用户 `bid_test` 具 `CREATEDB`／`CREATEROLE` 并拥有空库 `bid_test_ci`，未触碰既有容器／业务库）设置 `BID_TEST_DATABASE_URL` 运行全量 pytest **241 passed**（含可重复读快照读取、Alembic `b08_0006` 与离线迁库校验），验证后已移除隔离容器；`ruff check backend tests scripts`、`node --check frontend/web/*.js frontend/desktop/*.js`、`node tests/workspace_matrix_dom.test.mjs`（17 次 PATCH）、`git diff --check`、`docker compose config --quiet` 通过。
+- **未覆盖／限制**：本轮未重跑真实模型三样例、真实浏览器验收与生产容量验证；真实模型三样例技术链路与强制审批口径沿用 2026-12-17 21:35 记录。导出快照只覆盖当前摘要业务源，后续若新增影响对外 Word 的内容源需同步加入 `approval_content.py` 并继续从快照读取。
+
 ## 2026-12-17 23:35：第四轮综合复核修复（3 个 P0、4 个 P1）
 
 - **P0-1 评分身份人工确认**：`scoring_requirements._match_humans_to_payloads` 改为多阶段一对一匹配：先按规范 `field_key` 精确匹配全部 payload，再兼容唯一 legacy `group|title` 身份，最后仅对不带 `score:` 规范身份的旧人工项按唯一标题匹配；已被匹配的人工项不会被另一项占用，两个不同规范 `field_key` 的评分项不会因同名合并。回归 `test_human_review_of_same_title_scoring_item_never_merges_other_identity` 参数化确认第二项、确认第一项、驳回第一项，验证第二次同步幂等、矩阵行数／分值／评分分析总分保持 15 分（或驳回后 10 分）。

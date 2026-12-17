@@ -5,6 +5,7 @@ from docx import Document
 
 from bid_agent.infrastructure.docx_export import build_bid_docx, inspect_docx_structure
 from bid_agent.infrastructure.export_templates import filter_sections, get_template, list_templates
+from bid_agent.services.response_matrix import missing_materials_list
 
 
 def test_builtin_templates_and_section_filter():
@@ -376,7 +377,89 @@ def test_deviation_tables_use_explicit_fields_and_subvolume_scope():
     assert '资格与废标偏离表' in full_text
     assert '报价最高限价100万元' in full_all
     assert '系统可用性不低于99.9%' in full_all
+    # 资格与废标偏离表也保留在完整标书中。
     assert '具备独立法人资格' in full_all
     assert '内部备注' not in full_all
     assert '内部核价未结束' not in full_all
     assert '内部报价核价12345元' not in full_all
+
+
+def test_scoped_missing_materials_keep_requirement_category_and_section_key():
+    sections = [
+        {'section_key': 'technical', 'title': '技术方案', 'level': 1, 'sort_order': 1, 'body_markdown': ''},
+        {'section_key': 'score_1', 'title': '技术评分项', 'level': 2, 'sort_order': 2, 'body_markdown': ''},
+        {'section_key': 'commercial', 'title': '商务响应', 'level': 1, 'sort_order': 3, 'body_markdown': ''},
+        {'section_key': 'score_2', 'title': '商务评分项', 'level': 2, 'sort_order': 4, 'body_markdown': ''},
+    ]
+    matrix_rows = [
+        {'id': 'r1', 'requirement_item_id': 'q1', 'requirement_category': 'technical',
+         'requirement_title': '技术缺失材料条目', 'section_id': 's1', 'section_key': 'technical',
+         'section_title': '技术方案', 'response_status': 'missing_material',
+         'missing_materials': ['技术补充材料'], 'is_mandatory': True},
+        {'id': 'r2', 'requirement_item_id': 'q2', 'requirement_category': 'scoring',
+         'requirement_title': '技术评分缺失材料条目', 'section_id': 's2', 'section_key': 'score_1',
+         'section_title': '技术评分项', 'response_status': 'missing_material',
+         'missing_materials': ['技术评分补充材料'], 'is_mandatory': True},
+        {'id': 'r3', 'requirement_item_id': 'q3', 'requirement_category': 'commercial',
+         'requirement_title': '商务缺失材料条目', 'section_id': 's3', 'section_key': 'commercial',
+         'section_title': '商务响应', 'response_status': 'missing_material',
+         'missing_materials': ['商务补充材料'], 'is_mandatory': True},
+        {'id': 'r4', 'requirement_item_id': 'q4', 'requirement_category': 'qualification',
+         'requirement_title': '资格缺失材料条目', 'section_id': 's3', 'section_key': 'commercial',
+         'section_title': '商务响应', 'response_status': 'missing_material',
+         'missing_materials': ['资格补充材料'], 'is_mandatory': True},
+        {'id': 'r5', 'requirement_item_id': 'q5', 'requirement_category': 'scoring',
+         'requirement_title': '商务评分缺失材料条目', 'section_id': 's4', 'section_key': 'score_2',
+         'section_title': '商务评分项', 'response_status': 'missing_material',
+         'missing_materials': ['商务评分补充材料'], 'is_mandatory': True},
+    ]
+    missing = missing_materials_list(matrix_rows)
+    assert len(missing) == 5
+    for item in missing:
+        assert item['requirement_category']
+        assert item['section_key']
+    by_title = {item['requirement_title']: item for item in missing}
+    assert by_title['技术评分缺失材料条目']['requirement_category'] == 'scoring'
+    assert by_title['技术评分缺失材料条目']['section_key'] == 'score_1'
+    assert by_title['商务评分缺失材料条目']['section_key'] == 'score_2'
+
+    def rendered(template_id):
+        content = build_bid_docx(
+            project_name='缺失材料分册测试',
+            sections=sections,
+            missing_materials=missing,
+            template_id=template_id,
+        )
+        structure = inspect_docx_structure(content)
+        doc = Document(io.BytesIO(content))
+        text = '\n'.join(paragraph.text for paragraph in doc.paragraphs)
+        return structure, text
+
+    technical_structure, technical_text = rendered('technical')
+    assert technical_structure['has_missing_appendix'] is True
+    assert '技术缺失材料条目' in technical_text
+    assert '技术评分缺失材料条目' in technical_text
+    for excluded in ('商务缺失材料条目', '资格缺失材料条目', '商务评分缺失材料条目'):
+        assert excluded not in technical_text
+
+    commercial_structure, commercial_text = rendered('commercial')
+    assert commercial_structure['has_missing_appendix'] is True
+    assert '商务缺失材料条目' in commercial_text
+    assert '资格缺失材料条目' in commercial_text
+    assert '商务评分缺失材料条目' in commercial_text
+    for excluded in ('技术缺失材料条目', '技术评分缺失材料条目'):
+        assert excluded not in commercial_text
+
+    dark_structure, dark_text = rendered('dark_technical')
+    assert dark_structure['has_missing_appendix'] is True
+    assert '技术缺失材料条目' in dark_text
+    assert '技术评分缺失材料条目' in dark_text
+    assert '商务缺失材料条目' not in dark_text
+
+    full_structure, full_text = rendered('full')
+    assert full_structure['has_missing_appendix'] is True
+    for included in (
+        '技术缺失材料条目', '技术评分缺失材料条目', '商务缺失材料条目',
+        '资格缺失材料条目', '商务评分缺失材料条目',
+    ):
+        assert included in full_text

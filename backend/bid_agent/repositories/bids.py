@@ -157,32 +157,38 @@ def list_recent_sections(project_id: str, user: Principal, *, version_limit: int
         return [dict(row) for row in rows]
 
 
-def get_bid_version(bid_version_id: str, user: Principal) -> dict:
+def _get_bid_version_conn(conn, bid_version_id: str, user: Principal) -> dict:
+    row = conn.execute(
+        'SELECT * FROM bid_versions WHERE id=?', (bid_version_id,)
+    ).fetchone()
+    if not row:
+        raise NotFoundError('标书版本不存在')
+    check_access(conn, row['project_id'], user)
+    sections = [
+        dict(item)
+        for item in conn.execute(
+            '''SELECT bs.id,bs.section_key,bs.title,bs.level,bs.sort_order,bs.body_markdown,
+                      bs.updated_at,bs.updated_by,
+                      (SELECT COALESCE(MAX(v.version),0) FROM bid_section_versions v
+                        WHERE v.section_id=bs.id) AS version_no
+               FROM bid_sections bs
+               WHERE bs.bid_version_id=? ORDER BY bs.sort_order,bs.title''',
+            (bid_version_id,),
+        ).fetchall()
+    ]
+    payload = dict(row)
+    payload['outline_tree'] = json.loads(payload.pop('outline_json') or '{}')
+    payload['score_coverage'] = json.loads(payload.pop('score_coverage_json') or '{}')
+    payload['sections'] = sections
+    payload['content_stats'] = _content_stats(sections)
+    return payload
+
+
+def get_bid_version(bid_version_id: str, user: Principal, *, conn=None) -> dict:
+    if conn is not None:
+        return _get_bid_version_conn(conn, bid_version_id, user)
     with transaction() as conn:
-        row = conn.execute(
-            'SELECT * FROM bid_versions WHERE id=?', (bid_version_id,)
-        ).fetchone()
-        if not row:
-            raise NotFoundError('标书版本不存在')
-        check_access(conn, row['project_id'], user)
-        sections = [
-            dict(item)
-            for item in conn.execute(
-                '''SELECT bs.id,bs.section_key,bs.title,bs.level,bs.sort_order,bs.body_markdown,
-                          bs.updated_at,bs.updated_by,
-                          (SELECT COALESCE(MAX(v.version),0) FROM bid_section_versions v
-                            WHERE v.section_id=bs.id) AS version_no
-                   FROM bid_sections bs
-                   WHERE bs.bid_version_id=? ORDER BY bs.sort_order,bs.title''',
-                (bid_version_id,),
-            ).fetchall()
-        ]
-        payload = dict(row)
-        payload['outline_tree'] = json.loads(payload.pop('outline_json') or '{}')
-        payload['score_coverage'] = json.loads(payload.pop('score_coverage_json') or '{}')
-        payload['sections'] = sections
-        payload['content_stats'] = _content_stats(sections)
-        return payload
+        return _get_bid_version_conn(conn, bid_version_id, user)
 
 
 def get_section(section_id: str, user: Principal) -> dict:

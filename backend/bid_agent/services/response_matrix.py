@@ -328,11 +328,15 @@ def missing_materials_list(rows: list[dict]) -> list[dict]:
         if status == 'missing_material' or materials or (
             row.get('is_mandatory') and status in {'uncovered', 'mapped'}
         ):
+            category = row.get('requirement_category')
             result.append({
                 'response_id': row.get('id'),
                 'requirement_item_id': row.get('requirement_item_id'),
                 'requirement_title': row.get('requirement_title'),
-                'category': row.get('requirement_category'),
+                'category': category,
+                'requirement_category': category,
+                'section_id': row.get('section_id'),
+                'section_key': row.get('section_key'),
                 'is_mandatory': bool(row.get('is_mandatory')),
                 'response_status': status,
                 'section_title': row.get('section_title'),

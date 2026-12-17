@@ -9,7 +9,7 @@ from bid_agent.infrastructure.export_templates import TEMPLATE_VERSION, get_temp
 from bid_agent.infrastructure.object_store import object_store
 from bid_agent.infrastructure.pdf_convert import convert_docx_to_pdf, libreoffice_available
 from bid_agent.repositories import bids, exports, reviews, stages
-from bid_agent.services import response_matrix
+from bid_agent.services import approval_content, response_matrix
 from bid_agent.services.approval_content import compute_approval_content_hash
 
 
@@ -28,10 +28,24 @@ def validate_export(
     bid_version_id: str,
     force_skip_gate: bool = False,
     notes: str = '',
+    snapshot: dict | None = None,
 ) -> dict:
-    """Validate gates when queuing and again when the worker executes."""
+    """Validate gates when queuing and again when the worker executes.
+
+    A caller that has already collected ``snapshot`` (the worker does) gets
+    validation against that same immutable snapshot; otherwise a fresh
+    transaction-bound snapshot is collected here.
+    """
     stages.ensure_project_exists(project_id, user)
-    bid = bids.get_bid_version(bid_version_id, user)
+    if snapshot is None:
+        snapshot = approval_content.build_export_snapshot(
+            bid_version_id=bid_version_id,
+            document_version_id=None,
+            user=user,
+        )
+    bid = snapshot.get('bid')
+    if not bid:
+        raise ValueError('标书版本不存在')
     if bid['project_id'] != project_id:
         raise ValueError('标书版本不属于当前项目')
     if force_skip_gate:
@@ -49,6 +63,7 @@ def validate_export(
             bid_version_id=bid_version_id,
             document_version_id=bid.get('document_version_id'),
             user=user,
+            snapshot=snapshot,
         )
         if current_hash != approved_hash:
             raise ValueError(
@@ -68,16 +83,27 @@ def export_docx(
     template_id: str = 'full',
     convert_pdf: bool = False,
 ) -> dict:
+    stages.ensure_project_exists(project_id, user)
+    snapshot = approval_content.build_export_snapshot(
+        bid_version_id=bid_version_id,
+        document_version_id=None,
+        user=user,
+    )
     bid = validate_export(
         project_id,
         user,
         bid_version_id=bid_version_id,
         force_skip_gate=force_skip_gate,
         notes=notes,
+        snapshot=snapshot,
     )
 
     template = get_template(template_id)
-    matrix = response_matrix.get_matrix(bid_version_id, user)
+    matrix = response_matrix.matrix_payload(
+        bid_version_id,
+        user,
+        rows=snapshot.get('responses') or [],
+    )
     missing = matrix.get('missing_materials') or []
     matrix_rows = matrix.get('rows') or []
 

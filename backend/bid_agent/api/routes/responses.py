@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 
 from bid_agent.core.identity import Principal
 from bid_agent.core.security import current_user
+from bid_agent.repositories.platform import ConflictError
 from bid_agent.services import response_matrix
 
 router = APIRouter(prefix='/v1', tags=['responses'])
@@ -16,7 +17,10 @@ class ResponsePatchBody(BaseModel):
     response_summary: str | None = Field(default=None, max_length=4000)
     missing_materials: list[str] | None = Field(default=None, max_length=40)
     notes: str | None = Field(default=None, max_length=2000)
+    deviation_status: str | None = Field(default=None, max_length=32)
+    deviation_description: str | None = Field(default=None, max_length=2000)
     is_mandatory: bool | None = None
+    expected_updated_at: str | None = Field(default=None, max_length=64)
 
 
 @router.post('/bid-versions/{bid_version_id}/response-matrix/rebuild')
@@ -61,7 +65,12 @@ def patch_response(
             response_summary=body.response_summary,
             missing_materials=body.missing_materials,
             notes=body.notes,
+            deviation_status=body.deviation_status,
+            deviation_description=body.deviation_description,
             is_mandatory=body.is_mandatory,
+            expected_updated_at=body.expected_updated_at,
         )
+    except ConflictError:
+        raise
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

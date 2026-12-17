@@ -5,7 +5,8 @@ import json
 import re
 
 from bid_agent.core.identity import Principal
-from bid_agent.repositories.platform import NotFoundError, new_id, now, transaction
+from bid_agent.repositories import reviews
+from bid_agent.repositories.platform import ConflictError, NotFoundError, new_id, now, transaction
 from bid_agent.repositories.workspace import check_access
 
 RESPONSE_STATUSES = (
@@ -16,6 +17,7 @@ RESPONSE_STATUSES = (
     'waived',
     'missing_material',
 )
+DEVIATION_STATUSES = ('pending_review', 'no_deviation', 'positive', 'negative')
 PRESERVED_STATUSES = {'responded', 'waived', 'missing_material'}
 _AUTO_MISSING_PREFIXES = (
     '待映射响应章节',
@@ -96,6 +98,12 @@ def _detect_legacy_manual_fields(previous: dict, item: dict) -> set[str]:
         fields.add('missing_materials')
     if bool(previous.get('is_mandatory')) != bool(item.get('is_mandatory')):
         fields.add('is_mandatory')
+    if (
+        str(previous.get('deviation_status') or 'pending_review') != 'pending_review'
+        or str(previous.get('deviation_description') or '').strip()
+        or previous.get('deviation_confirmed_by')
+    ):
+        fields.update({'deviation_status', 'deviation_description'})
     return fields
 
 
@@ -107,6 +115,8 @@ def public_row(row) -> dict:
     item['manual_fields'] = (
         None if raw_manual is None else sorted(_parse_manual_fields(raw_manual) or set())
     )
+    item['deviation_status'] = item.get('deviation_status') or 'pending_review'
+    item['deviation_description'] = item.get('deviation_description') or ''
     return item
 
 
@@ -171,6 +181,8 @@ def replace_matrix(
             ).fetchall()
         }
         keep_ids: set[str] = set()
+        matrix_changed = False
+        changed_fields: set[str] = set()
         for item in rows:
             req_id = item['requirement_item_id']
             previous = existing.get(req_id)
@@ -216,6 +228,21 @@ def replace_matrix(
             else:
                 notes = item.get('notes') or ''
 
+            if previous is not None and (
+                'deviation_status' in manual_fields or 'deviation_description' in manual_fields
+            ):
+                deviation_status = previous.get('deviation_status') or 'pending_review'
+                if deviation_status not in DEVIATION_STATUSES:
+                    deviation_status = 'pending_review'
+                deviation_description = previous.get('deviation_description') or ''
+                deviation_confirmed_by = previous.get('deviation_confirmed_by')
+                deviation_confirmed_at = previous.get('deviation_confirmed_at')
+            else:
+                deviation_status = 'pending_review'
+                deviation_description = ''
+                deviation_confirmed_by = None
+                deviation_confirmed_at = None
+
             if previous is not None and 'is_mandatory' in manual_fields:
                 is_mandatory = bool(previous.get('is_mandatory'))
             else:
@@ -234,13 +261,33 @@ def replace_matrix(
             created_by = (previous or {}).get('created_by') or user.id
             created_at = (previous or {}).get('created_at') or timestamp
             manual_fields_json = json.dumps(sorted(manual_fields), ensure_ascii=False)
+            next_state = {
+                'section_id': section_id,
+                'response_status': response_status,
+                'is_mandatory': is_mandatory,
+                'response_summary': response_summary,
+                'missing_materials_json': json.dumps(missing_materials, ensure_ascii=False),
+                'notes': notes,
+                'deviation_status': deviation_status,
+                'deviation_description': deviation_description,
+            }
+            if previous is None:
+                matrix_changed = True
+                changed_fields.add('row_added')
+            else:
+                diff = _changed_response_fields(previous, next_state)
+                if diff:
+                    matrix_changed = True
+                    changed_fields.update(diff)
 
             conn.execute(
                 '''INSERT INTO requirement_responses(
                     id,project_id,bid_version_id,requirement_item_id,section_id,
                     response_status,is_mandatory,response_summary,missing_materials_json,
-                    notes,manual_fields_json,created_by,created_at,updated_by,updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    notes,deviation_status,deviation_description,
+                    deviation_confirmed_by,deviation_confirmed_at,
+                    manual_fields_json,created_by,created_at,updated_by,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(bid_version_id, requirement_item_id) DO UPDATE SET
                      section_id=excluded.section_id,
                      response_status=excluded.response_status,
@@ -248,6 +295,10 @@ def replace_matrix(
                      response_summary=excluded.response_summary,
                      missing_materials_json=excluded.missing_materials_json,
                      notes=excluded.notes,
+                     deviation_status=excluded.deviation_status,
+                     deviation_description=excluded.deviation_description,
+                     deviation_confirmed_by=excluded.deviation_confirmed_by,
+                     deviation_confirmed_at=excluded.deviation_confirmed_at,
                      manual_fields_json=excluded.manual_fields_json,
                      updated_by=excluded.updated_by,
                      updated_at=excluded.updated_at''',
@@ -262,6 +313,10 @@ def replace_matrix(
                     response_summary,
                     json.dumps(missing_materials, ensure_ascii=False),
                     notes,
+                    deviation_status,
+                    deviation_description,
+                    deviation_confirmed_by,
+                    deviation_confirmed_at,
                     manual_fields_json,
                     created_by,
                     created_at,
@@ -283,7 +338,85 @@ def replace_matrix(
                    WHERE bid_version_id=? AND requirement_item_id=?''',
                 (bid_version_id, req_id),
             )
+            matrix_changed = True
+            changed_fields.add('row_removed')
+        if matrix_changed:
+            _revoke_matrix_approval(
+                conn,
+                project_id=project_id,
+                bid_version_id=bid_version_id,
+                actor=user,
+                changed_fields=sorted(changed_fields),
+            )
     return list_for_bid(bid_version_id, user)
+
+
+def _material_list(raw) -> list[str]:
+    try:
+        values = json.loads(raw or '[]') if isinstance(raw, str) else (raw or [])
+    except (TypeError, ValueError):
+        values = []
+    if not isinstance(values, list):
+        return []
+    return [str(value) for value in values]
+
+
+def _response_signature(row: dict) -> tuple:
+    """Export/review-relevant content of one response row."""
+    return (
+        row.get('section_id') or None,
+        row.get('response_status') or 'uncovered',
+        bool(row.get('is_mandatory')),
+        str(row.get('response_summary') or ''),
+        tuple(_material_list(row.get('missing_materials_json'))),
+        str(row.get('notes') or ''),
+        row.get('deviation_status') or 'pending_review',
+        str(row.get('deviation_description') or ''),
+    )
+
+
+def _changed_response_fields(before: dict, after: dict) -> list[str]:
+    labels = (
+        ('section_id', 'section_id'),
+        ('response_status', 'response_status'),
+        ('is_mandatory', 'is_mandatory'),
+        ('response_summary', 'response_summary'),
+        ('missing_materials_json', 'missing_materials'),
+        ('notes', 'notes'),
+        ('deviation_status', 'deviation_status'),
+        ('deviation_description', 'deviation_description'),
+    )
+    old = _response_signature(before)
+    new = _response_signature(after)
+    return [label for (_, label), left, right in zip(labels, old, new) if left != right]
+
+
+def _revoke_matrix_approval(
+    conn,
+    *,
+    project_id: str,
+    bid_version_id: str,
+    actor: Principal,
+    changed_fields: list[str] | None = None,
+) -> None:
+    """Matrix content changed: drop approval and reopen the check gate in-transaction."""
+    reviews.revoke_approved_runs_for_bid(
+        conn,
+        project_id=project_id,
+        bid_version_id=bid_version_id,
+        actor=actor,
+        section_id=None,
+        reason=reviews.MATRIX_CHANGE_NOTE,
+        change='matrix',
+        detail={'changed_fields': sorted(changed_fields or [])},
+    )
+    reviews.reopen_check_stage(
+        conn,
+        project_id=project_id,
+        actor=actor,
+        notes=reviews.MATRIX_CHANGE_NOTE,
+        reason_code='matrix_changed',
+    )
 
 
 def _has_manual_response(row: dict) -> bool:
@@ -353,6 +486,54 @@ def list_for_bid(bid_version_id: str, user: Principal) -> list[dict]:
         return _shape_matrix_rows(rows)
 
 
+def normalize_section_title(value: str | None) -> str:
+    return re.sub(r'\s+', '', str(value or ''))
+
+
+def row_matches_section(
+    row: dict,
+    *,
+    section_id: str,
+    section_key: str | None = None,
+    title: str = '',
+    title_ambiguous: bool = True,
+) -> bool:
+    """Explicit section-link matching priority.
+
+    1. A row carrying ``section_id`` matches only that exact id (never a
+       similarly titled sibling section).
+    2. A row without an id may match a unique ``section_key``.
+    3. Only rows missing both may fall back to an exact (not containment)
+       title match, and only when the title is unambiguous.
+    """
+    row_section_id = row.get('section_id') or None
+    if row_section_id:
+        return row_section_id == section_id
+    row_section_key = row.get('section_key') or None
+    if row_section_key:
+        return bool(section_key) and row_section_key == section_key
+    row_title = normalize_section_title(row.get('section_title'))
+    target_title = normalize_section_title(title)
+    if not row_title or not target_title or title_ambiguous:
+        return False
+    return row_title == target_title
+
+
+def _title_is_ambiguous(conn, bid_version_id: str, title: str) -> bool:
+    normalized = normalize_section_title(title)
+    if not normalized:
+        return True
+    rows = conn.execute(
+        'SELECT title FROM bid_sections WHERE bid_version_id=?',
+        (bid_version_id,),
+    ).fetchall()
+    matches = [
+        row for row in rows
+        if normalize_section_title(row['title']) == normalized
+    ]
+    return len(matches) != 1
+
+
 def list_for_section(
     bid_version_id: str,
     user: Principal,
@@ -361,7 +542,12 @@ def list_for_section(
     section_key: str | None = None,
     title: str = '',
 ) -> list[dict]:
-    """Matrix rows linked to one section, by section id/key or contained title."""
+    """Matrix rows explicitly linked to one section.
+
+    Identity priority is exact ``section_id`` → unique ``section_key`` →
+    unambiguous exact title fallback (legacy rows only). Title containment is
+    never used, so ``技术方案`` cannot pull rows bound to ``售后技术方案``.
+    """
     with transaction() as conn:
         bid = conn.execute(
             'SELECT project_id FROM bid_versions WHERE id=?',
@@ -370,22 +556,63 @@ def list_for_section(
         if not bid:
             raise NotFoundError('标书版本不存在')
         check_access(conn, bid['project_id'], user)
-        conditions = ['rr.section_id=?']
-        params: list[object] = [bid_version_id, section_id]
-        if section_key:
-            conditions.append('bs.section_key=?')
-            params.append(section_key)
-        if title:
-            escaped = title.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
-            conditions.append("bs.title LIKE ? ESCAPE '\\'")
-            params.append(f'%{escaped}%')
+        target_title = title
+        if not target_title:
+            target = conn.execute(
+                'SELECT title FROM bid_sections WHERE id=? AND bid_version_id=?',
+                (section_id, bid_version_id),
+            ).fetchone()
+            target_title = target['title'] if target else ''
+        title_ambiguous = _title_is_ambiguous(conn, bid_version_id, target_title)
         rows = conn.execute(
             f'''{MATRIX_ROW_SELECT}
-                WHERE rr.bid_version_id=? AND ({' OR '.join(conditions)})
+                WHERE rr.bid_version_id=? AND (rr.section_id=? OR rr.section_id IS NULL)
                 ORDER BY rr.is_mandatory DESC, ri.category, ri.created_at''',
-            params,
+            (bid_version_id, section_id),
         ).fetchall()
-        return _shape_matrix_rows(rows)
+        shaped = _shape_matrix_rows(rows)
+        return [
+            row for row in shaped
+            if row_matches_section(
+                row,
+                section_id=section_id,
+                section_key=section_key,
+                title=target_title,
+                title_ambiguous=title_ambiguous,
+            )
+        ]
+
+
+def section_ids_for_requirements(
+    bid_version_id: str,
+    user: Principal,
+    requirement_ids: list[str],
+) -> dict[str, str | None]:
+    """Requirement id → human-confirmed (manual) section link inside one bid."""
+    if not requirement_ids:
+        return {}
+    with transaction() as conn:
+        bid = conn.execute(
+            'SELECT project_id FROM bid_versions WHERE id=?',
+            (bid_version_id,),
+        ).fetchone()
+        if not bid:
+            raise NotFoundError('标书版本不存在')
+        check_access(conn, bid['project_id'], user)
+        marks = ','.join('?' for _ in requirement_ids)
+        rows = conn.execute(
+            f'''SELECT requirement_item_id, section_id, manual_fields_json
+                FROM requirement_responses
+                WHERE bid_version_id=? AND requirement_item_id IN ({marks})
+                  AND section_id IS NOT NULL''',
+            (bid_version_id, *requirement_ids),
+        ).fetchall()
+        manual: dict[str, str] = {}
+        for row in rows:
+            parsed = _parse_manual_fields(row['manual_fields_json'])
+            if parsed is not None and 'section_id' in parsed and row['section_id']:
+                manual[row['requirement_item_id']] = row['section_id']
+        return manual
 
 
 def list_response_snapshots(
@@ -460,9 +687,12 @@ def update_response(
     response_summary: str | None = None,
     missing_materials: list[str] | None = None,
     notes: str | None = None,
+    deviation_status: str | None = None,
+    deviation_description: str | None = None,
     is_mandatory: bool | None = None,
     derived_status: str | None = None,
     derived_missing_materials: list[str] | None = None,
+    expected_updated_at: str | None = None,
 ) -> dict:
     timestamp = now()
     with transaction(immediate=True) as conn:
@@ -479,6 +709,12 @@ def update_response(
             raise NotFoundError('响应矩阵条目不存在')
         row = dict(row)
         check_access(conn, row['project_id'], user, write=True)
+        if (
+            expected_updated_at is not None
+            and str(row['updated_at'] or '') != str(expected_updated_at)
+        ):
+            # Optimistic lock: another tab/user changed this row since it was read.
+            raise ConflictError('响应行已被其他人更新，请刷新矩阵后重试')
 
         parsed_manual = _parse_manual_fields(row['manual_fields_json'])
         if parsed_manual is None:
@@ -504,6 +740,12 @@ def update_response(
             manual_fields.add('notes')
         if is_mandatory is not None:
             manual_fields.add('is_mandatory')
+        if deviation_status is not None:
+            if deviation_status not in DEVIATION_STATUSES:
+                raise ValueError(f'非法偏离状态：{deviation_status}')
+            manual_fields.add('deviation_status')
+        if deviation_description is not None:
+            manual_fields.add('deviation_description')
 
         if status_changed:
             status = response_status
@@ -542,6 +784,48 @@ def update_response(
         else:
             materials = row['missing_materials_json']
 
+        next_summary = row['response_summary'] if response_summary is None else response_summary
+        next_notes = row['notes'] if notes is None else notes
+        next_mandatory = row['is_mandatory'] if is_mandatory is None else (1 if is_mandatory else 0)
+        previous_deviation_status = row.get('deviation_status') or 'pending_review'
+        previous_deviation_description = row.get('deviation_description') or ''
+        next_deviation_status = (
+            previous_deviation_status if deviation_status is None else deviation_status
+        )
+        if next_deviation_status not in DEVIATION_STATUSES:
+            raise ValueError(f'非法偏离状态：{next_deviation_status}')
+        next_deviation_description = (
+            previous_deviation_description
+            if deviation_description is None
+            else str(deviation_description).strip()
+        )
+        deviation_changed = (
+            next_deviation_status != previous_deviation_status
+            or next_deviation_description != previous_deviation_description
+        )
+        if deviation_changed:
+            if next_deviation_status == 'pending_review':
+                next_deviation_confirmed_by = None
+                next_deviation_confirmed_at = None
+            else:
+                next_deviation_confirmed_by = user.id
+                next_deviation_confirmed_at = timestamp
+        else:
+            next_deviation_confirmed_by = row.get('deviation_confirmed_by')
+            next_deviation_confirmed_at = row.get('deviation_confirmed_at')
+        changed_fields = _changed_response_fields(
+            row,
+            {
+                'section_id': next_section,
+                'response_status': status,
+                'is_mandatory': bool(next_mandatory),
+                'response_summary': next_summary,
+                'missing_materials_json': materials,
+                'notes': next_notes,
+                'deviation_status': next_deviation_status,
+                'deviation_description': next_deviation_description,
+            },
+        )
         conn.execute(
             '''UPDATE requirement_responses SET
                  response_status=?,
@@ -549,6 +833,10 @@ def update_response(
                  response_summary=?,
                  missing_materials_json=?,
                  notes=?,
+                 deviation_status=?,
+                 deviation_description=?,
+                 deviation_confirmed_by=?,
+                 deviation_confirmed_at=?,
                  is_mandatory=?,
                  manual_fields_json=?,
                  updated_by=?,
@@ -557,14 +845,26 @@ def update_response(
             (
                 status,
                 next_section,
-                row['response_summary'] if response_summary is None else response_summary,
+                next_summary,
                 materials,
-                row['notes'] if notes is None else notes,
-                row['is_mandatory'] if is_mandatory is None else (1 if is_mandatory else 0),
+                next_notes,
+                next_deviation_status,
+                next_deviation_description,
+                next_deviation_confirmed_by,
+                next_deviation_confirmed_at,
+                next_mandatory,
                 json.dumps(sorted(manual_fields), ensure_ascii=False),
                 user.id,
                 timestamp,
                 response_id,
             ),
         )
+        if changed_fields:
+            _revoke_matrix_approval(
+                conn,
+                project_id=row['project_id'],
+                bid_version_id=row['bid_version_id'],
+                actor=user,
+                changed_fields=changed_fields,
+            )
     return get_response(response_id, user)

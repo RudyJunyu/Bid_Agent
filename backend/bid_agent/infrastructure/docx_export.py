@@ -4,7 +4,19 @@ from __future__ import annotations
 import io
 from typing import Any
 
+from bid_agent.infrastructure.docx_markdown import (
+    clean_internal_markup,
+    inline_plain_text,
+    render_markdown_body,
+)
 from bid_agent.infrastructure.export_templates import filter_sections, get_template
+
+_DEVIATION_STATUS_LABELS = {
+    'pending_review': '待核对',
+    'no_deviation': '无偏离',
+    'positive': '正偏离',
+    'negative': '负偏离',
+}
 
 
 def build_bid_docx(
@@ -89,12 +101,11 @@ def build_bid_docx(
     if selected:
         for section in sorted(selected, key=lambda item: int(item.get('sort_order') or 0)):
             level = min(max(int(section.get('level') or 1), 1), 3)
-            doc.add_heading(section.get('title') or '章节', level=level)
-            body = (section.get('body_markdown') or '').strip()
-            if body:
-                for line in body.splitlines() or ['']:
-                    doc.add_paragraph(line)
-            else:
+            section_title = section.get('title') or '章节'
+            doc.add_heading(inline_plain_text(section_title), level=level)
+            body = clean_internal_markup(section.get('body_markdown')).strip()
+            rendered = render_markdown_body(doc, body, section_title=section_title) if body else 0
+            if rendered == 0:
                 doc.add_paragraph('【待补充】')
             written_keys.add(str(section.get('section_key') or ''))
     elif not sections:
@@ -105,10 +116,41 @@ def build_bid_docx(
             chapters = outline_tree
         _add_tree(doc, chapters, written_keys)
 
-    if template.get('include_matrix_appendix') and matrix_rows:
-        _append_matrix(doc, matrix_rows)
-    if template.get('include_missing_appendix') and missing_materials:
-        _append_missing_materials(doc, missing_materials)
+    scoped_rows = _scope_matrix_rows(matrix_rows or [], selected, template)
+    scoped_missing = _scope_missing_materials(missing_materials or [], selected, template)
+    if scoped_rows:
+        if template.get('include_scoring_index'):
+            _append_scoring_index(doc, scoped_rows)
+        if template.get('include_deviation_tables'):
+            deviation_categories = set(template.get('deviation_categories') or ())
+            commercial_categories = tuple(
+                sorted(deviation_categories & {'commercial', 'pricing'})
+            )
+            if commercial_categories and _has_category_rows(scoped_rows, commercial_categories):
+                _append_deviation_table(
+                    doc, scoped_rows, commercial_categories, '商务偏离表',
+                )
+            if (
+                'technical' in deviation_categories
+                and _has_category_rows(scoped_rows, ('technical',))
+            ):
+                _append_deviation_table(
+                    doc, scoped_rows, ('technical',), '技术偏离表',
+                )
+            qualification_categories = tuple(
+                sorted(deviation_categories & {'qualification', 'rejection'})
+            )
+            if (
+                qualification_categories
+                and _has_category_rows(scoped_rows, qualification_categories)
+            ):
+                _append_deviation_table(
+                    doc, scoped_rows, qualification_categories, '资格与废标偏离表',
+                )
+    if template.get('include_matrix_appendix') and scoped_rows:
+        _append_matrix(doc, scoped_rows)
+    if template.get('include_missing_appendix') and scoped_missing:
+        _append_missing_materials(doc, scoped_missing)
 
     core = doc.core_properties
     core.title = title
@@ -120,12 +162,80 @@ def build_bid_docx(
     return buffer.getvalue()
 
 
+def _has_category_rows(rows: list[dict], categories: tuple[str, ...]) -> bool:
+    category_set = set(categories)
+    return any(str(row.get('requirement_category') or '') in category_set for row in rows)
+
+
+def _row_in_template_scope(
+    row: dict,
+    selected: list[dict],
+    template: dict[str, Any],
+) -> bool:
+    categories = template.get('matrix_categories')
+    if categories is None:
+        return True
+    category = str(row.get('requirement_category') or '')
+    if category not in set(categories):
+        return False
+    if category != 'scoring' or not template.get('scoring_index_scoped'):
+        return True
+    selected_keys = {
+        str(section.get('section_key') or '')
+        for section in selected
+        if section.get('section_key')
+    }
+    section_key = str(row.get('section_key') or '')
+    if section_key:
+        return section_key in selected_keys
+    section_title = str(row.get('section_title') or '').strip()
+    if not section_title or section_title == '未映射':
+        return False
+    selected_titles = {
+        inline_plain_text(section.get('title') or '').strip()
+        for section in selected
+        if section.get('title')
+    }
+    return section_title in selected_titles
+
+
+def _scope_matrix_rows(
+    matrix_rows: list[dict],
+    selected: list[dict],
+    template: dict[str, Any],
+) -> list[dict]:
+    if template.get('matrix_categories') is None:
+        return list(matrix_rows)
+    return [
+        row for row in matrix_rows
+        if _row_in_template_scope(row, selected, template)
+    ]
+
+
+def _scope_missing_materials(
+    missing_materials: list[dict],
+    selected: list[dict],
+    template: dict[str, Any],
+) -> list[dict]:
+    if template.get('matrix_categories') is None:
+        return list(missing_materials)
+    return [
+        item for item in missing_materials
+        if _row_in_template_scope(item, selected, template)
+    ]
+
+
 def inspect_docx_structure(content: bytes) -> dict[str, Any]:
     """Lightweight golden-structure checks for exported DOCX bytes."""
     from docx import Document
 
+    from docx.oxml.ns import qn
+
     doc = Document(io.BytesIO(content))
-    headings = [p.text.strip() for p in doc.paragraphs if p.style and str(p.style.name).startswith('Heading')]
+    headings = [
+        p.text.strip() for p in doc.paragraphs
+        if p.style and str(p.style.name).startswith('Heading')
+    ]
     texts = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
     has_footer_page = False
     for section in doc.sections:
@@ -133,60 +243,223 @@ def inspect_docx_structure(content: bytes) -> dict[str, Any]:
         if 'PAGE' in footer_xml or 'w:fldChar' in footer_xml:
             has_footer_page = True
             break
+    has_toc_field = any(
+        'TOC' in (node.text or '')
+        for node in doc.element.body.iter(qn('w:instrText'))
+    )
+    table_texts = [
+        cell.text
+        for table in doc.tables
+        for row in table.rows
+        for cell in row.cells
+    ]
+    all_texts = [*texts, *table_texts]
+    placeholder_count = sum(text.count('【待补充】') for text in all_texts)
+    markdown_leaks = {
+        'bold_markers': sum(text.count('**') for text in all_texts),
+        'heading_markers': sum(
+            sum(1 for line in text.splitlines() if line.lstrip().startswith('##'))
+            for text in all_texts
+        ),
+        'html_comments': sum(
+            text.count('<!--') + text.count('-->') for text in all_texts
+        ),
+    }
     return {
         'heading_count': len(headings),
         'paragraph_count': len(texts),
+        'table_count': len(doc.tables),
         'has_cover_marker': any('投标' in text for text in texts[:8]),
         'has_toc': any(text == '目录' or text.startswith('目录') for text in texts[:30]),
+        'has_toc_field': has_toc_field,
         'has_missing_appendix': any('缺失材料' in text for text in texts),
         'has_page_numbers': has_footer_page,
+        'placeholder_count': placeholder_count,
+        'markdown_leak_count': sum(markdown_leaks.values()),
+        'markdown_leaks': markdown_leaks,
         'headings_sample': headings[:12],
     }
 
 
 def _append_toc(doc: Any, sections: list[dict], outline_tree: dict | list | None) -> None:
+    # Only the real Word TOC field is emitted; a static copy after the field
+    # duplicated the table of contents once Word refreshed it.
     doc.add_heading('目录', level=1)
-    doc.add_paragraph('（打开 Word 后可按需更新域／页码；以下为导出时章节清单。）')
-    if sections:
-        for section in sorted(sections, key=lambda item: int(item.get('sort_order') or 0)):
-            level = int(section.get('level') or 1)
-            indent = '　' * max(level - 1, 0)
-            doc.add_paragraph(f'{indent}{section.get("title") or "章节"}')
-        return
-    chapters = []
-    if isinstance(outline_tree, dict):
-        chapters = outline_tree.get('chapters') or []
-    elif isinstance(outline_tree, list):
-        chapters = outline_tree
-    for chapter in chapters:
-        doc.add_paragraph(chapter.get('title') or '章节')
-        for child in chapter.get('children') or []:
-            doc.add_paragraph(f'　{child.get("title") or "小节"}')
+    _add_toc_field(doc)
+    doc.add_paragraph('（打开 Word 后如目录未自动刷新，请右键选择「更新域」生成目录与页码。）')
+
+
+_STATUS_LABELS = {
+    'uncovered': '未覆盖',
+    'mapped': '已映射',
+    'drafted': '有草稿',
+    'responded': '已响应',
+    'waived': '豁免',
+    'missing_material': '缺材料',
+}
+
+
+def _status_label(status: Any) -> str:
+    code = str(status or '').strip()
+    return _STATUS_LABELS.get(code, code)
+
+
+def _deviation_label(row: dict) -> str:
+    status = str(row.get('deviation_status') or 'pending_review').strip()
+    return _DEVIATION_STATUS_LABELS.get(status, '待核对')
+
+
+def _deviation_description(row: dict) -> str:
+    description = _clean_cell(row.get('deviation_description'))
+    if description:
+        return description
+    status = str(row.get('deviation_status') or 'pending_review').strip()
+    return '待核对' if status not in _DEVIATION_STATUS_LABELS or status == 'pending_review' else ''
+
+
+def _clean_cell(value: Any) -> str:
+    text = str(value or '').replace('\r', ' ').replace('\n', ' ').strip()
+    return text
+
+
+def _add_table(doc: Any, headers: list[str], rows: list[list[Any]]) -> Any:
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    table = doc.add_table(rows=1, cols=len(headers))
+    try:
+        table.style = 'Table Grid'
+    except Exception:
+        pass
+    header_cells = table.rows[0].cells
+    for index, header in enumerate(headers):
+        cell = header_cells[index]
+        cell.text = ''
+        run = cell.paragraphs[0].add_run(str(header))
+        run.bold = True
+    tr_pr = table.rows[0]._tr.get_or_add_trPr()
+    header_flag = OxmlElement('w:tblHeader')
+    header_flag.set(qn('w:val'), 'true')
+    tr_pr.append(header_flag)
+    for row_values in rows:
+        cells = table.add_row().cells
+        for index, value in enumerate(row_values[: len(headers)]):
+            cells[index].text = _clean_cell(value)
+    return table
+
+
+def _append_scoring_index(doc: Any, matrix_rows: list[dict]) -> None:
+    scoring_rows = [
+        row for row in matrix_rows
+        if str(row.get('requirement_category') or '') == 'scoring'
+    ]
+    doc.add_page_break()
+    doc.add_heading('评分索引表', level=1)
+    doc.add_paragraph(f'评分项与响应章节对应关系（共 {len(scoring_rows)} 项，导出时快照）。')
+    rows = []
+    for index, row in enumerate(scoring_rows, start=1):
+        rows.append([
+            index,
+            inline_plain_text(row.get('requirement_title') or ''),
+            inline_plain_text(row.get('requirement_raw_text') or ''),
+            row.get('requirement_value') or row.get('normalized_value') or '',
+            inline_plain_text(row.get('section_title') or '未映射'),
+            _status_label(row.get('response_status')),
+        ])
+    _add_table(doc, ['序号', '评分项', '评分标准', '分值', '响应章节', '响应状态'], rows)
+
+
+def _append_deviation_table(
+    doc: Any,
+    matrix_rows: list[dict],
+    categories: tuple[str, ...],
+    heading: str,
+) -> None:
+    category_set = set(categories)
+    category_rows = [
+        row for row in matrix_rows
+        if str(row.get('requirement_category') or '') in category_set
+    ]
+    doc.add_page_break()
+    doc.add_heading(heading, level=1)
+    doc.add_paragraph(f'招标要求与响应情况对照（共 {len(category_rows)} 项，导出时快照）。')
+    doc.add_paragraph(
+        '偏离结论以「偏离状态」为准；响应状态仅为编制进度，不构成无偏离承诺；对外偏离说明以独立确认字段为准。'
+    )
+    rows = []
+    for index, row in enumerate(category_rows, start=1):
+        rows.append([
+            index,
+            inline_plain_text(row.get('requirement_title') or ''),
+            inline_plain_text(row.get('requirement_raw_text') or ''),
+            inline_plain_text(row.get('section_title') or '未映射'),
+            _status_label(row.get('response_status')),
+            _deviation_label(row),
+            inline_plain_text(_deviation_description(row)),
+        ])
+    _add_table(
+        doc,
+        ['序号', '招标要求', '具体内容', '响应章节', '响应状态', '偏离状态', '偏离说明'],
+        rows,
+    )
 
 
 def _append_matrix(doc: Any, matrix_rows: list[dict]) -> None:
     doc.add_page_break()
     doc.add_heading('响应矩阵摘要', level=1)
-    doc.add_paragraph('要求—章节—状态一览（导出时快照）。')
-    for index, row in enumerate(matrix_rows[:80], start=1):
-        title = row.get('requirement_title') or f'条目 {index}'
-        status = row.get('response_status') or ''
-        section = row.get('section_title') or '未映射'
-        mandatory = '强制' if row.get('is_mandatory') else '普通'
-        doc.add_paragraph(f'{index}. [{mandatory}] {title} → {section}（{status}）')
+    doc.add_paragraph(f'要求—章节—状态一览（共 {len(matrix_rows)} 条，导出时快照）。')
+    rows = []
+    for index, row in enumerate(matrix_rows, start=1):
+        rows.append([
+            index,
+            '强制' if row.get('is_mandatory') else '普通',
+            row.get('requirement_category') or '',
+            inline_plain_text(row.get('requirement_title') or ''),
+            inline_plain_text(row.get('section_title') or '未映射'),
+            _status_label(row.get('response_status')),
+        ])
+    _add_table(doc, ['序号', '约束', '类别', '要求', '关联章节', '响应状态'], rows)
+
+
+def _add_toc_field(doc: Any) -> None:
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    paragraph = doc.add_paragraph()
+    run = paragraph.add_run()
+    r = run._r
+    begin = OxmlElement('w:fldChar')
+    begin.set(qn('w:fldCharType'), 'begin')
+    instr = OxmlElement('w:instrText')
+    instr.set(qn('xml:space'), 'preserve')
+    instr.text = ' TOC \\o "1-3" \\h \\z \\u '
+    separate = OxmlElement('w:fldChar')
+    separate.set(qn('w:fldCharType'), 'separate')
+    placeholder = OxmlElement('w:t')
+    placeholder.text = '目录将在 Word 中更新域后生成。'
+    end = OxmlElement('w:fldChar')
+    end.set(qn('w:fldCharType'), 'end')
+    for node in (begin, instr, separate, placeholder, end):
+        r.append(node)
+    # Ask Word to refresh fields (including the TOC) when the document opens.
+    try:
+        settings = doc.settings.element
+        update = OxmlElement('w:updateFields')
+        update.set(qn('w:val'), 'true')
+        settings.append(update)
+    except Exception:
+        pass
 
 
 def _add_tree(doc: Any, chapters: list[dict], written_keys: set[str], level: int = 1) -> None:
     for chapter in chapters or []:
-        title = chapter.get('title') or '章节'
+        title = inline_plain_text(chapter.get('title') or '章节')
         doc.add_heading(title, level=min(level, 3))
         key = str(chapter.get('id') or title)
         written_keys.add(key)
-        body = (chapter.get('body_markdown') or '').strip()
-        if body:
-            for line in body.splitlines():
-                doc.add_paragraph(line)
-        else:
+        body = clean_internal_markup(chapter.get('body_markdown')).strip()
+        rendered = render_markdown_body(doc, body, section_title=title) if body else 0
+        if rendered == 0:
             doc.add_paragraph('【待补充】')
         children = chapter.get('children') or []
         if children:
@@ -198,14 +471,16 @@ def _append_missing_materials(doc: Any, missing_materials: list[dict]) -> None:
     doc.add_heading('缺失材料与待办清单', level=1)
     doc.add_paragraph('以下条目来自响应矩阵，导出时仍未闭环；定稿前请逐项处理。')
     for index, item in enumerate(missing_materials, start=1):
-        title = item.get('requirement_title') or item.get('title') or f'条目 {index}'
+        title = inline_plain_text(
+            item.get('requirement_title') or item.get('title') or f'条目 {index}'
+        )
         status = item.get('response_status') or ''
         mandatory = '强制' if item.get('is_mandatory') else '普通'
         doc.add_heading(f'{index}. [{mandatory}] {title}', level=2)
         if status:
             doc.add_paragraph(f'状态：{status}')
         if item.get('section_title'):
-            doc.add_paragraph(f'关联章节：{item["section_title"]}')
+            doc.add_paragraph(f'关联章节：{inline_plain_text(item["section_title"])}')
         materials = item.get('materials') or item.get('missing_materials') or []
         if materials:
             doc.add_paragraph('待补：')

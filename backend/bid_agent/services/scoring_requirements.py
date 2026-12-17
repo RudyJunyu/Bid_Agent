@@ -34,11 +34,39 @@ def load_parsed_blocks(document_version_id: str | None, user) -> list[dict]:
         return []
 
 
-def scoring_field_key(entry: dict) -> str:
-    """Stable per-document identity for one parsed scoring item."""
-    group = re.sub(r'\s+', '', entry.get('group') or '') or 'default'
-    title = re.sub(r'\s+', '', entry.get('title') or '')
+def _identity_text(value) -> str:
+    return re.sub(r'\s+', '', str(value or ''))
+
+
+def _legacy_scoring_field_key(entry: dict) -> str:
+    """Pre-upgrade identity (group + title only), used to migrate old drafts."""
+    group = _identity_text(entry.get('group')) or 'default'
+    title = _identity_text(entry.get('title'))
     digest = hashlib.sha1(f'{group}|{title}'.encode('utf-8')).hexdigest()[:10]
+    return f'score:{group}:{digest}'
+
+
+def scoring_field_key(entry: dict) -> str:
+    """Stable per-document identity for one parsed scoring item.
+
+    Includes scoring dimension and clause number so two items sharing a title
+    inside one group/package stay distinct. Entries without those fields keep
+    the legacy digest; genuinely ambiguous duplicates carry an occurrence
+    ordinal assigned by ``scoring_items_from_blocks``.
+    """
+    group = _identity_text(entry.get('group')) or 'default'
+    title = _identity_text(entry.get('title'))
+    parts = [group, title]
+    dimension = _identity_text(entry.get('dimension'))
+    clause = _identity_text(entry.get('clause'))
+    if dimension:
+        parts.append(f'dimension:{dimension}')
+    if clause:
+        parts.append(f'clause:{clause}')
+    occurrence = entry.get('occurrence')
+    if occurrence:
+        parts.append(f'#{int(occurrence)}')
+    digest = hashlib.sha1('|'.join(parts).encode('utf-8')).hexdigest()[:10]
     return f'score:{group}:{digest}'
 
 
@@ -88,9 +116,18 @@ def build_scoring_payloads(entries: list[dict]) -> list[dict]:
             'raw_text': criteria or entry.get('title') or '',
             'normalized_value': _format_score(entry.get('max_score')),
             'confidence': 0.9,
-            'review_status': 'draft',
-            'review_note': '',
+            'review_status': 'conflict' if entry.get('identity_conflict') else 'draft',
+            'review_note': (
+                (entry.get('review_note') or '')
+                or (
+                    '评分项身份存在歧义（同组同名同维度但分值与评分标准不同），待人工核对'
+                    if entry.get('identity_conflict') else ''
+                )
+            )[:500],
             'source_refs': refs,
+            # Private migration aid: lets resolve_scoring_items adopt a draft
+            # persisted under the pre-upgrade (group + title) identity.
+            '_legacy_field_key': _legacy_scoring_field_key(entry),
         })
     return payloads
 
@@ -273,22 +310,106 @@ def _state(item: dict) -> tuple:
     )
 
 
-def _find_human_match(payload: dict, human_items: list[dict], assigned: set[str]) -> dict | None:
-    for item in human_items:
-        if item['id'] in assigned:
+def _match_humans_to_payloads(
+    payloads: list[dict],
+    human_items: list[dict],
+) -> tuple[dict[int, dict], set[str], set[int]]:
+    """One-to-one human→payload matching without cross-identity title theft.
+
+    Pass 1 matches exact canonical ``field_key``; pass 1b only reconciles a
+    unique legacy ``group|title`` key when exactly one unmatched payload and
+    one unmatched human carry it. Pass 2 allows title compatibility solely for
+    legacy human rows that do not yet carry a canonical ``score:`` identity and
+    only when the title is unique across *all* payloads. Any other same-title
+    situation is ambiguous and left for explicit review instead of silently
+    merging two different scoring items.
+    """
+    matched: dict[int, dict] = {}
+    assigned: set[str] = set()
+
+    # Pass 1: exact canonical identity.
+    humans_by_key: dict[str, list[dict]] = {}
+    for human in human_items:
+        field_key = human.get('field_key') or ''
+        if field_key:
+            humans_by_key.setdefault(field_key, []).append(human)
+    for index, payload in enumerate(payloads):
+        field_key = payload.get('field_key')
+        if not field_key:
             continue
-        if item.get('field_key') and item.get('field_key') == payload.get('field_key'):
-            return item
-    title = _norm_title(payload.get('title'))
-    exact = [
-        item for item in human_items
-        if item['id'] not in assigned
-        and item.get('review_status') != 'conflict'
-        and _norm_title(item.get('title')) == title
-    ]
-    if len(exact) == 1:
-        return exact[0]
-    return None
+        candidates = [
+            human for human in humans_by_key.get(field_key, [])
+            if human['id'] not in assigned
+        ]
+        if len(candidates) == 1:
+            matched[index] = candidates[0]
+            assigned.add(candidates[0]['id'])
+
+    # Pass 1b: unique legacy identity compatibility.
+    legacy_payloads: dict[str, list[int]] = {}
+    legacy_humans: dict[str, list[dict]] = {}
+    for index, payload in enumerate(payloads):
+        if index in matched:
+            continue
+        legacy_key = payload.get('_legacy_field_key')
+        if legacy_key and legacy_key != payload.get('field_key'):
+            legacy_payloads.setdefault(legacy_key, []).append(index)
+    for human in human_items:
+        if human['id'] in assigned:
+            continue
+        field_key = human.get('field_key') or ''
+        if field_key:
+            legacy_humans.setdefault(field_key, []).append(human)
+    for legacy_key, indices in legacy_payloads.items():
+        humans = legacy_humans.get(legacy_key) or []
+        if len(indices) == 1 and len(humans) == 1:
+            index = indices[0]
+            if index in matched or humans[0]['id'] in assigned:
+                continue
+            matched[index] = humans[0]
+            assigned.add(humans[0]['id'])
+
+    # Pass 2: legacy (non-score-keyed) human rows by unambiguous exact title.
+    title_counts: dict[str, int] = {}
+    for payload in payloads:
+        title = _norm_title(payload.get('title'))
+        if title:
+            title_counts[title] = title_counts.get(title, 0) + 1
+    for index, payload in enumerate(payloads):
+        if index in matched:
+            continue
+        title = _norm_title(payload.get('title'))
+        if not title or title_counts.get(title) != 1:
+            continue
+        candidates = [
+            human for human in human_items
+            if human['id'] not in assigned
+            and human.get('review_status') != 'conflict'
+            and not str(human.get('field_key') or '').startswith('score:')
+            and _norm_title(human.get('title')) == title
+        ]
+        if len(candidates) == 1:
+            matched[index] = candidates[0]
+            assigned.add(candidates[0]['id'])
+
+    ambiguous: set[int] = set()
+    for index, payload in enumerate(payloads):
+        if index in matched:
+            continue
+        title = _norm_title(payload.get('title'))
+        if not title:
+            continue
+        same_title_humans = [
+            human for human in human_items
+            if human['id'] not in assigned
+            and _norm_title(human.get('title')) == title
+        ]
+        # A same-title human already matched to another payload with its own
+        # canonical key does not make this payload ambiguous: they are two
+        # distinct scoring items that happen to share a title.
+        if same_title_humans:
+            ambiguous.add(index)
+    return matched, assigned, ambiguous
 
 
 def _payload_with_existing_identity(payload: dict, existing: dict) -> dict:
@@ -348,24 +469,43 @@ def resolve_scoring_items(
         if item.get('category') == 'scoring' and item.get('review_status') == 'draft'
     ]
 
-    assigned_human: set[str] = set()
-    unmatched_payloads: list[dict] = []
-    for payload in payloads:
-        human = _find_human_match(payload, human_items, assigned_human)
-        if human:
-            assigned_human.add(human['id'])
-            continue
-        unmatched_payloads.append(payload)
-
     canonical_by_key = {
         item.get('field_key'): item
         for item in draft_items
         if (item.get('field_key') or '').startswith('score:')
     }
+    assigned_human: set[str] = set()
+    payload_matches, assigned_human, ambiguous_payloads = _match_humans_to_payloads(
+        payloads, human_items,
+    )
+    unmatched_payloads: list[dict] = []
+    for index, payload in enumerate(payloads):
+        if index in payload_matches:
+            continue
+        # Existing canonical draft identity stays stable/idempotent even if a
+        # legacy same-title conflict row coexists; only genuinely new
+        # ambiguous identities are escalated.
+        if index in ambiguous_payloads and payload.get('field_key') not in canonical_by_key:
+            payload = dict(payload)
+            payload['review_status'] = 'conflict'
+            payload['review_note'] = (
+                '存在同名人工审核评分项，身份无法唯一匹配，已标记待人工核对'
+            )
+        unmatched_payloads.append(payload)
     drafts_out: list[dict] = []
     selected_draft_ids: set[str] = set()
     for payload in unmatched_payloads:
         existing_draft = canonical_by_key.get(payload.get('field_key'))
+        if existing_draft is not None and existing_draft['id'] in selected_draft_ids:
+            existing_draft = None
+        if existing_draft is None:
+            # Identity upgraded (dimension/clause added): reuse the old
+            # group+title draft so its id, evidence and response links survive.
+            legacy_key = payload.get('_legacy_field_key')
+            if legacy_key and legacy_key != payload.get('field_key'):
+                candidate_draft = canonical_by_key.get(legacy_key)
+                if candidate_draft is not None and candidate_draft['id'] not in selected_draft_ids:
+                    existing_draft = candidate_draft
         if existing_draft:
             selected_draft_ids.add(existing_draft['id'])
             candidate = _payload_with_existing_identity(payload, existing_draft)
@@ -375,9 +515,12 @@ def resolve_scoring_items(
         else:
             drafts_out.append(dict(payload))
 
-    covered_payload_keys = {
-        payload.get('field_key') for payload in payloads if payload.get('field_key')
-    }
+    covered_payload_keys: set[str] = set()
+    for payload in payloads:
+        if payload.get('field_key'):
+            covered_payload_keys.add(payload['field_key'])
+        if payload.get('_legacy_field_key'):
+            covered_payload_keys.add(payload['_legacy_field_key'])
     preserved: list[dict] = []
     for draft in draft_items:
         if draft['id'] in selected_draft_ids:
@@ -419,6 +562,7 @@ def resolve_scoring_items(
         'canonical_payloads': len(payloads),
         'matched_human': len(assigned_human),
         'unmatched_payloads': len(unmatched_payloads),
+        'ambiguous_payloads': len(ambiguous_payloads),
         'preserved_pending_review': len(preserved),
     }
     return merged, diagnostics

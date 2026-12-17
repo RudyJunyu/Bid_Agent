@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from bid_agent.core.identity import Principal
 from bid_agent.repositories import reviews
@@ -35,6 +36,10 @@ class SectionHumanFinalizedConflict(ConflictError):
     def __init__(self, message: str, *, reason: str = 'human_finalized'):
         super().__init__(message)
         self.reason = reason
+
+
+class SectionLeaseLostConflict(ConflictError):
+    """The writing job was cancelled, its lease expired, or it was reclaimed."""
 
 
 def create_bid_version(
@@ -225,9 +230,12 @@ def update_section(
     allowed_human_finalized_ids: tuple[str, ...] = (),
     allowed_human_finalized_snapshots: tuple[dict, ...] = (),
     planned_response_snapshots: tuple[dict, ...] | None = None,
+    lease_token: str | None = None,
 ) -> tuple[dict, dict]:
     if change_source not in CHANGE_SOURCES:
         raise ValueError(f'非法章节变更来源：{change_source}')
+    if lease_token is not None and not job_id:
+        raise ValueError('校验任务租约需要提供 job_id')
     timestamp = now()
     binding = {
         'approvals_revoked': 0,
@@ -237,6 +245,8 @@ def update_section(
     }
     with transaction(immediate=True) as conn:
         section = _load_section(conn, section_id, user, write=True)
+        if lease_token is not None:
+            _require_active_lease(conn, job_id, lease_token)
         if expected_version is not None and _section_version_number(conn, section_id) != int(expected_version):
             raise SectionVersionConflict('章节在生成期间已被修改，已放弃自动写入')
         if protect_human_finalized:
@@ -392,6 +402,22 @@ def _load_section(
         raise NotFoundError('章节不存在')
     check_access(conn, row['project_id'], user, write=write)
     return dict(row)
+
+
+def _require_active_lease(conn, job_id: str, lease_token: str) -> None:
+    """Fence a generated write: the job must still be running under this exact lease."""
+    row = conn.execute(
+        'SELECT status,lease_token,lease_expires_at FROM jobs WHERE id=?',
+        (job_id,),
+    ).fetchone()
+    if (
+        not row
+        or row['status'] != 'running'
+        or row['lease_token'] != lease_token
+        or row['lease_expires_at'] is None
+        or float(row['lease_expires_at']) <= time.time()
+    ):
+        raise SectionLeaseLostConflict('任务已取消、租约已过期或已被重新认领，已放弃自动写入')
 
 
 def _section_version_number(conn, section_id: str) -> int:

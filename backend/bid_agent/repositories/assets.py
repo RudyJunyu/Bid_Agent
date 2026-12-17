@@ -282,7 +282,7 @@ def add_version(
     ensure_writer(user)
     timestamp = now()
     with transaction(immediate=True) as conn:
-        row = conn.execute('SELECT id FROM enterprise_assets WHERE id=?', (asset_id,)).fetchone()
+        row = conn.execute('SELECT * FROM enterprise_assets WHERE id=?', (asset_id,)).fetchone()
         if not row:
             raise NotFoundError('企业资产不存在')
         existing = conn.execute(
@@ -311,10 +311,25 @@ def add_version(
                 user.id, timestamp, notes or '',
             ),
         )
-        conn.execute(
-            'UPDATE enterprise_assets SET updated_by=?, updated_at=? WHERE id=?',
-            (user.id, timestamp, asset_id),
-        )
+        if version_no > 1 and (row['review_status'] or 'approved') == 'approved':
+            # A replacement attachment invalidates the previous approval: master
+            # data must be re-reviewed against the new current attachment.
+            next_status = _project_status(
+                'pending_review', bool(row['enabled']),
+                row['validity_status'] or 'valid', row['expires_on'],
+            )
+            conn.execute(
+                '''UPDATE enterprise_assets
+                   SET review_status='pending_review', status=?,
+                       updated_by=?, updated_at=?
+                   WHERE id=?''',
+                (next_status, user.id, timestamp, asset_id),
+            )
+        else:
+            conn.execute(
+                'UPDATE enterprise_assets SET updated_by=?, updated_at=? WHERE id=?',
+                (user.id, timestamp, asset_id),
+            )
         version = conn.execute(
             'SELECT * FROM enterprise_asset_versions WHERE id=?', (version_id,)
         ).fetchone()

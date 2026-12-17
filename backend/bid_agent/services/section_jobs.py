@@ -436,7 +436,12 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                             expected_version=(
                                 int(planned_version) if planned_version is not None else None
                             ),
+                            lease_token=lease_token,
                         )
+                    except bids.SectionLeaseLostConflict:
+                        # The job was cancelled, recovered or reclaimed mid-generation:
+                        # this worker no longer owns the write and must stop immediately.
+                        return False
                     except bids.SectionHumanFinalizedConflict as exc:
                         skipped.append({
                             'section_id': section_id,

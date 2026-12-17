@@ -422,6 +422,19 @@ def init_platform_schema(db_path: Path = DB_PATH) -> None:
         _ensure_column(conn, 'requirement_responses', 'manual_fields_json', 'TEXT')
         _ensure_column(conn, 'requirement_items', 'review_note', "TEXT NOT NULL DEFAULT ''")
         conn.execute('INSERT OR IGNORE INTO platform_migrations(version,applied_at) VALUES(13,?)', (now(),))
+        # B15+/B13+: approval content fingerprint and independent deviation state.
+        _ensure_column(conn, 'compliance_runs', 'content_hash', "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(
+            conn, 'requirement_responses', 'deviation_status',
+            "TEXT NOT NULL DEFAULT 'pending_review'",
+        )
+        _ensure_column(
+            conn, 'requirement_responses', 'deviation_description',
+            "TEXT NOT NULL DEFAULT ''",
+        )
+        _ensure_column(conn, 'requirement_responses', 'deviation_confirmed_by', 'TEXT')
+        _ensure_column(conn, 'requirement_responses', 'deviation_confirmed_at', 'TEXT')
+        conn.execute('INSERT OR IGNORE INTO platform_migrations(version,applied_at) VALUES(14,?)', (now(),))
     # SQLite cannot drop NOT NULL in place; rebuild jobs outside the transaction with FKs off.
     _upgrade_jobs_for_asset_parse(db_path)
 

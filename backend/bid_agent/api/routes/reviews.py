@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from bid_agent.core.identity import Principal
 from bid_agent.core.security import current_user
 from bid_agent.repositories import audit, reviews
+from bid_agent.services.approval_content import compute_approval_content_hash
 from bid_agent.services.compliance_review import create_review_run
 
 router = APIRouter(prefix='/v1', tags=['reviews'])
@@ -58,12 +59,21 @@ def get_run(run_id: str, user: Principal = Depends(current_user)):
 def approve_run(run_id: str, body: ApproveBody | None = None, user: Principal = Depends(current_user)):
     payload = body or ApproveBody()
     try:
+        content_hash = ''
+        if payload.approval_status == 'approved':
+            run = reviews.get_run(run_id, user)
+            content_hash = compute_approval_content_hash(
+                bid_version_id=run.get('bid_version_id'),
+                document_version_id=run.get('document_version_id'),
+                user=user,
+            )
         return reviews.approve_run(
             run_id,
             user,
             approval_status=payload.approval_status,
             notes=payload.notes,
             force=payload.force,
+            content_hash=content_hash,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

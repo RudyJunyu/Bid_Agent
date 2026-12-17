@@ -1,0 +1,40 @@
+{
+  "description": "资格/废标确定性条款规则的负样本集：每个 case 明确禁止命中的 rule_id 或要求零候选；用于计算规则精确率/误报率，防止为召回率牺牲准确率。",
+  "cases": [
+    {
+      "id": "signature_completed_positive",
+      "text": "投标文件已完成签署、盖章，形式审查通过。",
+      "forbidden_rules": ["signature_seal_missing"]
+    },
+    {
+      "id": "cancelled_project_not_supplier_count",
+      "text": "因采购任务取消，本次招标作废标处理。",
+      "forbidden_rules": ["insufficient_suppliers_void"]
+    },
+    {
+      "id": "contract_article_22_not_procurement_law",
+      "text": "合同第二十二条约定项目质量与付款方式。",
+      "forbidden_rules": ["gov_procurement_law_22"]
+    },
+    {
+      "id": "no_bad_credit_declaration_positive",
+      "text": "供应商提供无不良信用记录声明函，声明其未被列入失信被执行人。",
+      "forbidden_rules": ["bad_credit_invalid_bid"]
+    },
+    {
+      "id": "no_star_clauses_project",
+      "text": "本项目不设★号条款，所有技术指标均为一般指标。",
+      "forbidden_rules": ["star_clause_not_met"]
+    },
+    {
+      "id": "low_price_with_cost_proof",
+      "text": "某投标报价明显低于其他投标人，但该投标人已提供成本证明，评标委员会认为其报价合理。",
+      "forbidden_rules": ["abnormally_low_price"]
+    },
+    {
+      "id": "agency_staff_collusion_not_bidder_rejection",
+      "text": "采购代理机构工作人员不得与采购人、投标人恶意串通损害国家利益。",
+      "forbidden_rules": ["collusive_bidding"]
+    }
+  ]
+}

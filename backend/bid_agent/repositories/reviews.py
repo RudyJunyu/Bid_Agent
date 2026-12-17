@@ -13,6 +13,7 @@ APPROVAL_STATUSES = {'pending', 'approved', 'rejected'}
 BODY_CHANGE_NOTE = '章节正文变更后需重新审批'
 TITLE_CHANGE_NOTE = '章节标题变更后需重新审批'
 FINDING_CHANGE_NOTE = '发现状态变更后需重新审批'
+MATRIX_CHANGE_NOTE = '响应矩阵变更后需重新审批'
 
 
 def create_run(
@@ -88,7 +89,7 @@ def list_runs(project_id: str, user: Principal, *, limit: int = 20) -> list[dict
         rows = conn.execute(
             '''SELECT id,project_id,bid_version_id,document_version_id,checker_version,
                       status,summary_json,created_by,created_at,
-                      approval_status,approved_by,approved_at,approval_notes
+                      approval_status,approved_by,approved_at,approval_notes,content_hash
                FROM compliance_runs WHERE project_id=? ORDER BY created_at DESC LIMIT ?''',
             (project_id, limit),
         ).fetchall()
@@ -217,9 +218,9 @@ def decide_finding(
         if row_run and (row_run['approval_status'] or 'pending') in {'approved', 'countersign'}:
             conn.execute(
                 '''UPDATE compliance_runs
-                   SET approval_status='pending', approved_by=NULL, approved_at=NULL,
-                       approval_notes=?
-                   WHERE id=?''',
+               SET approval_status='pending', approved_by=NULL, approved_at=NULL,
+                   approval_notes=?, content_hash=''
+               WHERE id=?''',
                 (FINDING_CHANGE_NOTE, row['run_id']),
             )
             reopen_check_stage(
@@ -271,6 +272,7 @@ def approve_run(
     approval_status: str = 'approved',
     notes: str = '',
     force: bool = False,
+    content_hash: str = '',
 ) -> dict:
     if approval_status not in APPROVAL_STATUSES:
         raise ValueError('approval_status 无效')
@@ -302,11 +304,13 @@ def approve_run(
             elif approval_levels() >= 2 and current_status == 'countersign':
                 if row['approved_by'] == user.id and not user.is_admin:
                     raise ValueError('会签需要另一位项目成员批准')
+        stored_hash = (content_hash or '').strip() if approval_status == 'approved' else ''
         conn.execute(
             '''UPDATE compliance_runs
-               SET approval_status=?, approved_by=?, approved_at=?, approval_notes=?
+               SET approval_status=?, approved_by=?, approved_at=?, approval_notes=?,
+                   content_hash=?
                WHERE id=?''',
-            (stored_status, user.id, timestamp, notes, run_id),
+            (stored_status, user.id, timestamp, notes, stored_hash, run_id),
         )
         approval_status = stored_status
         audit.record(
@@ -316,7 +320,10 @@ def approve_run(
             object_id=run_id,
             summary=f'审查任务{approval_status}',
             project_id=row['project_id'],
-            detail={'approval_status': approval_status, 'notes': notes, 'force': force, 'open_high_risk': open_count},
+            detail={
+                'approval_status': approval_status, 'notes': notes, 'force': force,
+                'open_high_risk': open_count, 'content_hash': stored_hash,
+            },
             conn=conn,
         )
     return get_run(run_id, user)
@@ -328,8 +335,10 @@ def revoke_approved_runs_for_bid(
     project_id: str,
     bid_version_id: str,
     actor: Principal,
-    section_id: str,
+    section_id: str | None = None,
     reason: str = BODY_CHANGE_NOTE,
+    change: str = 'section',
+    detail: dict | None = None,
 ) -> list[str]:
     """Drop approval on runs that reviewed this bid version. Caller owns the transaction."""
     rows = conn.execute(
@@ -344,29 +353,41 @@ def revoke_approved_runs_for_bid(
     conn.execute(
         '''UPDATE compliance_runs
            SET approval_status='pending', approved_by=NULL, approved_at=NULL,
-               approval_notes=?
+               approval_notes=?, content_hash=''
            WHERE project_id=? AND bid_version_id=? AND approval_status IN ('approved','countersign') ''',
         (reason, project_id, bid_version_id),
     )
+    summary = '响应矩阵变更，审查批准失效' if change == 'matrix' else '章节内容变更，审查批准失效'
     for run_id in run_ids:
+        audit_detail = {
+            'bid_version_id': bid_version_id,
+            'section_id': section_id,
+            'reason': reason,
+            'change': change,
+        }
+        if detail:
+            audit_detail.update(detail)
         audit.record(
             actor=actor,
             action='review.approval_revoked',
             object_type='compliance_run',
             object_id=run_id,
-            summary='章节内容变更，审查批准失效',
+            summary=summary,
             project_id=project_id,
-            detail={
-                'bid_version_id': bid_version_id,
-                'section_id': section_id,
-                'reason': reason,
-            },
+            detail=audit_detail,
             conn=conn,
         )
     return run_ids
 
 
-def reopen_check_stage(conn, *, project_id: str, actor: Principal, notes: str) -> bool:
+def reopen_check_stage(
+    conn,
+    *,
+    project_id: str,
+    actor: Principal,
+    notes: str,
+    reason_code: str = 'section_body_changed',
+) -> bool:
     """Return the check gate to pending inside the caller's transaction."""
     row = conn.execute(
         'SELECT status FROM project_stages WHERE project_id=? AND stage=?',
@@ -385,24 +406,37 @@ def reopen_check_stage(conn, *, project_id: str, actor: Principal, notes: str) -
         object_id=f'{project_id}:check',
         summary='阶段 check → pending',
         project_id=project_id,
-        detail={'stage': 'check', 'status': 'pending', 'notes': notes, 'reason': 'section_body_changed'},
+        detail={'stage': 'check', 'status': 'pending', 'notes': notes, 'reason': reason_code},
         conn=conn,
     )
     return True
 
 
 def latest_bid_approval(project_id: str, bid_version_id: str, user: Principal) -> str | None:
+    record = latest_bid_approval_record(project_id, bid_version_id, user)
+    return (record or {}).get('approval_status') or None
+
+
+def latest_bid_approval_record(
+    project_id: str,
+    bid_version_id: str,
+    user: Principal,
+) -> dict | None:
     with transaction() as conn:
         check_access(conn, project_id, user)
         row = conn.execute(
-            '''SELECT approval_status FROM compliance_runs
+            '''SELECT id,approval_status,approved_by,approved_at,approval_notes,content_hash,created_at
+               FROM compliance_runs
                WHERE project_id=? AND bid_version_id=?
                ORDER BY created_at DESC LIMIT 1''',
             (project_id, bid_version_id),
         ).fetchone()
     if not row:
         return None
-    return row['approval_status'] or 'pending'
+    item = dict(row)
+    item['approval_status'] = item.get('approval_status') or 'pending'
+    item['content_hash'] = item.get('content_hash') or ''
+    return item
 
 
 def review_readiness(project_id: str, user: Principal) -> dict:

@@ -46,7 +46,17 @@ def upload_version(asset_id: str, user: Principal, *, file_obj, filename: str, n
         detail={'version_id': version['id'], 'sha256': version['sha256']},
     )
     asset = assets.get_asset(asset_id, user)
-    return {'asset': asset, 'version': version}
+    requires_review = asset.get('review_status') != 'approved'
+    if requires_review:
+        audit.record(
+            actor=user,
+            action='asset.review_required',
+            object_type='enterprise_asset',
+            object_id=asset_id,
+            summary=f'上传资产附件 v{version["version"]} 后需重新审核：{asset["title"]}',
+            detail={'version_id': version['id'], 'version': version['version']},
+        )
+    return {'asset': asset, 'version': version, 'requires_review': requires_review}
 
 
 def link_asset(project_id: str, asset_id: str, user: Principal) -> dict:
@@ -93,13 +103,25 @@ def update_asset_field(field_id: str, user: Principal, *, value: str | None = No
 
     field = asset_parsing.update_field(field_id, user, value=value, status=status)
     asset = assets.get_asset(field['asset_id'], user)
+    action = 'asset.field_confirmed' if field['status'] == 'confirmed' else 'asset.field_updated'
+    summary = f'资产字段更新：{field["label"]}（{field["status"]}）'
+    if field.get('master_sync_blocked_reason'):
+        action = 'asset.field_annotated'
+        summary = f'历史附件字段留痕：{field["label"]}（{field["status"]}）'
     audit.record(
         actor=user,
-        action='asset.field_confirmed' if field['status'] == 'confirmed' else 'asset.field_updated',
+        action=action,
         object_type='enterprise_asset',
         object_id=field['asset_id'],
-        summary=f'资产字段更新：{field["label"]}（{field["status"]}）',
-        detail={'field_id': field_id, 'field_key': field['field_key'], 'status': field['status']},
+        summary=summary,
+        detail={
+            'field_id': field_id,
+            'field_key': field['field_key'],
+            'status': field['status'],
+            'asset_version_id': field.get('asset_version_id'),
+            'is_current_version': field.get('is_current_version'),
+            'master_synced': field.get('master_synced'),
+        },
     )
     return {'field': field, 'asset': asset}
 

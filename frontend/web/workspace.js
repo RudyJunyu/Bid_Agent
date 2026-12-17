@@ -51,14 +51,41 @@ const matrixStatusLabels = {
   uncovered: "未覆盖", mapped: "已映射", drafted: "有草稿",
   responded: "已响应", waived: "豁免", missing_material: "缺材料",
 };
+const deviationStatusLabels = {
+  pending_review: "待核对", no_deviation: "无偏离",
+  positive: "正偏离", negative: "负偏离",
+};
+const matrixFieldLabels = {
+  status: "响应状态", sectionId: "关联章节", summary: "响应摘要",
+  notes: "备注", deviationStatus: "偏离状态", deviationDescription: "偏离说明",
+};
 let noticeTimer;
 const unsavedSections = new Map();
 const matrixDrafts = new MatrixDraftStore();
 const matrixSaves = new Map();
-const MATRIX_VALUE_FIELDS = ["status", "sectionId", "summary", "notes"];
+const MATRIX_VALUE_FIELDS = [
+  "status", "sectionId", "summary", "notes", "deviationStatus", "deviationDescription",
+];
 
 function matrixSaveKey(projectId, bidId, responseId) {
   return `${projectId || ""}\u0000${bidId || ""}\u0000${responseId || ""}`;
+}
+
+const matrixLoadTokens = new Map();
+
+function matrixBidKey(projectId, bidId) {
+  return `${projectId || ""}\u0000${bidId || ""}`;
+}
+
+function nextMatrixLoadToken(projectId, bidId) {
+  const key = matrixBidKey(projectId, bidId);
+  const token = (matrixLoadTokens.get(key) || 0) + 1;
+  matrixLoadTokens.set(key, token);
+  return { key, token };
+}
+
+function invalidateMatrixLoads(projectId, bidId) {
+  nextMatrixLoadToken(projectId, bidId);
 }
 
 function sectionSkipReasonSummary(result) {
@@ -939,17 +966,26 @@ async function loadMatrix(quiet = true, projectId = state.projectId, bidId = sta
     renderMatrix();
     return;
   }
+  const { key, token } = nextMatrixLoadToken(projectId, bidId);
   try {
     const data = await api.request(`/v1/bid-versions/${bidId}/response-matrix`);
     if (projectId !== state.projectId || bidId !== state.selectedBidId) return;
+    if (matrixLoadTokens.get(key) !== token) return;
     state.matrixRows = data.rows || [];
     state.matrixSummary = data.summary || null;
     state.matrixMissing = data.missing_materials || [];
     state.matrixError = "";
     state.matrixBidId = bidId;
     matrixDrafts.prune(projectId, bidId, state.matrixRows.map((row) => row.id));
+    const hasConflicts = matrixDrafts.reconcile(projectId, bidId, state.matrixRows);
+    renderMatrix();
+    if (hasConflicts) {
+      notify("检测到同一字段在本地和其他标签页同时修改，请先选择保留本地或采用服务器内容", true);
+    }
+    return;
   } catch (error) {
     if (projectId !== state.projectId || bidId !== state.selectedBidId) return;
+    if (matrixLoadTokens.get(key) !== token) return;
     if (!quiet) throw error;
     state.matrixError = state.matrixRows.length
       ? "矩阵刷新失败，当前显示上次成功加载的结果。"
@@ -1645,7 +1681,10 @@ function renderMatrix() {
     }
     if (canEdit()) {
       const rowBidId = row.bid_version_id || bidId;
-      const draft = matrixDrafts.get(projectId, bidId, row.id);
+      const entry = matrixDrafts.getEntry(projectId, bidId, row.id);
+      const draft = entry?.values || null;
+      const conflicts = entry?.conflicts || {};
+      const hasFieldConflict = Object.keys(conflicts).length > 0;
       const values = matrixValuesWithDraft(row, draft);
       const statusSelect = document.createElement("select");
       statusSelect.className = "matrix-select";
@@ -1676,20 +1715,45 @@ function renderMatrix() {
       summaryInput.value = values.summary || "";
       const notesInput = document.createElement("textarea");
       notesInput.className = "matrix-notes";
-      notesInput.placeholder = "备注／豁免理由";
+      notesInput.placeholder = "内部备注／工作草稿（不对外导出）";
       notesInput.value = values.notes || "";
+      const deviationStatusSelect = document.createElement("select");
+      deviationStatusSelect.className = "matrix-select";
+      for (const [value, label] of Object.entries(deviationStatusLabels)) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = label;
+        if (value === (values.deviationStatus || "pending_review")) option.selected = true;
+        deviationStatusSelect.append(option);
+      }
+      const deviationDescriptionInput = document.createElement("textarea");
+      deviationDescriptionInput.className = "matrix-notes";
+      deviationDescriptionInput.placeholder = "对外偏离说明（仅已确认的偏离结论写入正式 Word）";
+      deviationDescriptionInput.value = values.deviationDescription || "";
       const summaryField = element("label", "响应摘要");
       summaryField.append(summaryInput);
-      const notesField = element("label", "备注");
+      const notesField = element("label", "内部备注（不导出）");
       notesField.append(notesInput);
+      const deviationStatusField = element("label", "偏离状态");
+      deviationStatusField.append(deviationStatusSelect);
+      const deviationDescriptionField = element("label", "偏离说明（对外）");
+      deviationDescriptionField.append(deviationDescriptionInput);
+      const editableControls = [
+        statusSelect, sectionSelect, summaryInput, notesInput,
+        deviationStatusSelect, deviationDescriptionInput,
+      ];
+      for (const control of editableControls) control.disabled = hasFieldConflict;
       const saveKey = matrixSaveKey(projectId, bidId, row.id);
       const readValues = () => ({
         status: statusSelect.value,
         sectionId: sectionSelect.value,
         summary: summaryInput.value,
         notes: notesInput.value,
+        deviationStatus: deviationStatusSelect.value,
+        deviationDescription: deviationDescriptionInput.value,
       });
       const updateDraft = () => {
+        if (matrixDrafts.hasConflicts(projectId, bidId, row.id)) return;
         const currentValues = readValues();
         const saving = matrixSaves.get(saveKey);
         if (saving) {
@@ -1708,6 +1772,8 @@ function renderMatrix() {
       sectionSelect.addEventListener("change", updateDraft);
       summaryInput.addEventListener("input", updateDraft);
       notesInput.addEventListener("input", updateDraft);
+      deviationStatusSelect.addEventListener("change", updateDraft);
+      deviationDescriptionInput.addEventListener("input", updateDraft);
       const actions = element("div", "", "actions");
       const saveButton = action("保存", async () => {
         if (projectId !== state.projectId || bidId !== state.selectedBidId || rowBidId !== state.selectedBidId) {
@@ -1716,6 +1782,10 @@ function renderMatrix() {
         }
         if (!state.matrixRows.some((item) => item.id === row.id && (item.bid_version_id || bidId) === state.selectedBidId)) {
           notify("当前响应矩阵已刷新，该响应行不存在，请重试", true);
+          return;
+        }
+        if (matrixDrafts.hasConflicts(projectId, bidId, row.id)) {
+          notify("存在同字段冲突，请先选择保留本地或采用服务器内容", true);
           return;
         }
         if (matrixSaves.has(saveKey)) {
@@ -1729,6 +1799,7 @@ function renderMatrix() {
           notify("没有需要保存的修改");
           return;
         }
+        if (row.updated_at) body.expected_updated_at = row.updated_at;
         const submittedDraft = matrixDrafts.update(projectId, bidId, row.id, row, nextValues);
         const saveState = {
           submittedValues: { ...nextValues },
@@ -1756,6 +1827,9 @@ function renderMatrix() {
             section_id: savedRow.section_id !== undefined ? savedRow.section_id : row.section_id,
             response_summary: savedRow.response_summary !== undefined ? savedRow.response_summary : row.response_summary,
             notes: savedRow.notes !== undefined ? savedRow.notes : row.notes,
+            deviation_status: savedRow.deviation_status !== undefined ? savedRow.deviation_status : row.deviation_status,
+            deviation_description: savedRow.deviation_description !== undefined ? savedRow.deviation_description : row.deviation_description,
+            updated_at: savedRow.updated_at !== undefined ? savedRow.updated_at : row.updated_at,
           };
           const mergedValues = matrixRowValues(baseRow);
           for (const field of saveState.touched) {
@@ -1766,20 +1840,62 @@ function renderMatrix() {
           row.section_id = baseRow.section_id;
           row.response_summary = baseRow.response_summary;
           row.notes = baseRow.notes;
+          row.deviation_status = baseRow.deviation_status;
+          row.deviation_description = baseRow.deviation_description;
+          if (savedRow.updated_at !== undefined) row.updated_at = savedRow.updated_at;
         } else if (matrixDraftEquals(matrixDrafts.get(projectId, bidId, row.id), submittedDraft)) {
           matrixDrafts.clear(projectId, bidId, row.id);
         }
         if (projectId !== state.projectId || bidId !== state.selectedBidId) return;
+        // 保存成功即令此前发出的矩阵刷新失效，避免旧 GET 晚到覆盖刚保存的值。
+        invalidateMatrixLoads(projectId, bidId);
         notify("响应矩阵条目已更新");
         try {
           await loadMatrix(false, projectId, bidId);
         } finally {
           syncMatrixSaveButtons();
         }
-      }, matrixSaves.has(saveKey));
+      }, matrixSaves.has(saveKey) || hasFieldConflict);
       saveButton.dataset.responseId = row.id;
       actions.append(saveButton);
-      card.append(statusSelect, sectionSelect, summaryField, notesField, actions);
+      if (hasFieldConflict) {
+        const conflictBox = element("div", "存在同字段冲突，请逐项选择要保留的内容：", "matrix-conflicts");
+        for (const [field, conflict] of Object.entries(conflicts)) {
+          const item = element(
+            "div",
+            `${matrixFieldLabels[field] || field}：本地「${conflict.local || "（空）"}」／服务器「${conflict.server || "（空）"}」`,
+            "matrix-conflict-item",
+          );
+          const keepLocal = document.createElement("button");
+          keepLocal.type = "button";
+          keepLocal.textContent = "保留本地";
+          keepLocal.addEventListener("click", () => {
+            matrixDrafts.resolveConflict(projectId, bidId, row.id, field, "local", row);
+            renderMatrix();
+            notify("已保留本地内容，请确认其他字段后再保存");
+          });
+          const useServer = document.createElement("button");
+          useServer.type = "button";
+          useServer.textContent = "采用服务器";
+          useServer.addEventListener("click", () => {
+            matrixDrafts.resolveConflict(projectId, bidId, row.id, field, "server", row);
+            renderMatrix();
+            notify("已采用服务器内容");
+          });
+          item.append(keepLocal, useServer);
+          conflictBox.append(item);
+        }
+        card.append(
+          statusSelect, sectionSelect, summaryField, notesField,
+          deviationStatusField, deviationDescriptionField,
+          conflictBox, actions,
+        );
+      } else {
+        card.append(
+          statusSelect, sectionSelect, summaryField, notesField,
+          deviationStatusField, deviationDescriptionField, actions,
+        );
+      }
     }
     rowsBox.append(card);
   }
@@ -2038,6 +2154,7 @@ $("rebuildMatrix").addEventListener("click", async () => {
       method: "POST", body: {},
     });
     if (projectId !== state.projectId || bidVersionId !== state.selectedBidId) return;
+    invalidateMatrixLoads(projectId, bidVersionId);
     state.matrixRows = data.rows || [];
     state.matrixSummary = data.summary || null;
     state.matrixMissing = data.missing_materials || [];

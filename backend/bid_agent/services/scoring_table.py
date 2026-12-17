@@ -33,7 +33,8 @@ _PROOF_HINTS = (
 _HEADER_TITLE = ('评分内容', '评审因素', '评分因素', '评审项目', '评分项目', '评分项', '评标因素', '评审内容')
 _HEADER_CRITERIA = ('评分标准说明', '评分标准', '评审标准', '评分办法', '评标标准', '评审说明')
 _HEADER_SCORE = ('分值范围', '分值', '分数', '满分')
-_HEADER_DIMENSION = ('评分类别', '评分部分', '类别', '部分')
+_HEADER_DIMENSION = ('评分类别', '评分部分', '评分维度', '维度', '类别', '部分')
+_HEADER_CLAUSE = ('条款号', '条款编号', '评标条款', '条款', '序号')
 
 _SUBITEM_RE = re.compile(
     r'([\u4e00-\u9fa5A-Za-z0-9、“”"《》\-/（）()]{2,30}?)\s*[（(]\s*(\d+(?:\.\d+)?)\s*分\s*[）)]'
@@ -200,6 +201,8 @@ def _header_mapping(row: list[str]) -> dict[str, int]:
             mapping['score'] = col
         elif 'dimension' not in mapping and any(hint in cleaned for hint in _HEADER_DIMENSION):
             mapping['dimension'] = col
+        elif 'clause' not in mapping and any(hint in cleaned for hint in _HEADER_CLAUSE):
+            mapping['clause'] = col
     return mapping
 
 
@@ -239,6 +242,18 @@ def _score_from_cell(text: str) -> float | None:
         return float(match.group(1))
     numbers = [float(num) for num in _SCORE_IN_CELL_RE.findall(text)]
     return max(numbers) if numbers else None
+
+
+_BARE_NUMBER_RE = re.compile(r'^\s*(\d+(?:\.\d+)?)\s*$')
+
+
+def _score_from_mapped_cell(text: str) -> float | None:
+    """Score from an explicitly mapped 分值 cell; bare numbers count as points."""
+    value = _score_from_cell(text)
+    if value is not None:
+        return value
+    match = _BARE_NUMBER_RE.match(text or '')
+    return float(match.group(1)) if match else None
 
 
 def _score_from_text(text: str) -> float | None:
@@ -296,6 +311,17 @@ def _package_label(raw: str) -> str:
     return f"第{_CN_NUM.get(raw, raw)}包"
 
 
+_DUPLICATE_IDENTITY_NOTE = '同组同名评分项存在重复或歧义，已分别保留，请人工核对评分身份'
+
+
+def _criteria_compatible(left: str, right: str) -> bool:
+    a = re.sub(r'\s+', '', left or '')
+    b = re.sub(r'\s+', '', right or '')
+    if not a or not b:
+        return True
+    return a in b or b in a
+
+
 def _finalize(entry: dict) -> dict:
     criteria = re.sub(r'\s+', ' ', entry.get('criteria_raw') or '').strip()
     max_score = entry.get('max_score')
@@ -311,6 +337,10 @@ def _finalize(entry: dict) -> dict:
         'max_score': _num(max_score),
         'dimension': _clean_title(entry.get('dimension') or '') if entry.get('dimension') else '',
         'group': entry.get('group') or '',
+        'clause': entry.get('clause') or '',
+        'occurrence': entry.get('occurrence'),
+        'identity_conflict': bool(entry.get('identity_conflict')),
+        'review_note': entry.get('review_note') or '',
         'criteria_raw': criteria[:2000],
         'tiers': tiers,
         'proof_requirements': proofs,
@@ -410,7 +440,7 @@ def _items_from_flat_block(block: dict) -> tuple[list[dict], str]:
 def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
     """Extract scoring items from parsed document blocks (deterministic, no LLM)."""
     entries: list[dict] = []
-    by_key: dict[tuple[str, str], int] = {}
+    by_key: dict[tuple[str, str, str, str], list[int]] = {}
     last_index: int | None = None
     last_block_index = -99
     pending_row: dict | None = None
@@ -429,27 +459,58 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
         pending_package = ''
         pending_row = None
 
-    def _append(title: str, score: float, criteria: str, dimension: str, block: dict, block_index: int) -> None:
+    def _append(
+        title: str, score: float, criteria: str, dimension: str, block: dict,
+        block_index: int, *, clause: str = '',
+    ) -> None:
         nonlocal last_index, last_block_index, group_has_items
-        key = (current_group, re.sub(r'\s+', '', title))
-        if key in by_key:
-            existing = entries[by_key[key]]
-            if len(criteria) > len(existing['criteria_raw']):
-                existing['criteria_raw'] = criteria[:2000]
-            last_index = by_key[key]
-            last_block_index = block_index
-            return
-        by_key[key] = len(entries)
-        entries.append({
+        identity = (
+            current_group,
+            re.sub(r'\s+', '', dimension or ''),
+            re.sub(r'\s+', '', clause or ''),
+            re.sub(r'\s+', '', title or ''),
+        )
+        candidates = by_key.get(identity) or []
+        for idx in candidates:
+            existing = entries[idx]
+            same_score = (
+                existing.get('max_score') is not None
+                and score is not None
+                and float(existing['max_score']) == float(score)
+            )
+            if same_score and _criteria_compatible(existing.get('criteria_raw') or '', criteria):
+                # Clearly the same item (repeated row / page-split duplicate): keep one.
+                if len(criteria) > len(existing['criteria_raw']):
+                    existing['criteria_raw'] = criteria[:2000]
+                last_index = idx
+                last_block_index = block_index
+                return
+        entry = {
             'title': title,
             'max_score': score,
             'dimension': dimension or '',
+            'clause': clause or '',
             'group': current_group,
             'criteria_raw': criteria[:2000],
             'block_id': block.get('id'),
             'page': block.get('page'),
             'section_path': block.get('section_path') or [],
-        })
+        }
+        if candidates:
+            # Same group/dimension/clause/title but incompatible score or criteria:
+            # uncertain duplicate — keep every item and flag both for manual review.
+            for position, idx in enumerate(candidates, start=1):
+                entries[idx]['occurrence'] = position
+                entries[idx]['identity_conflict'] = True
+                if not entries[idx].get('review_note'):
+                    entries[idx]['review_note'] = _DUPLICATE_IDENTITY_NOTE
+            entry['occurrence'] = len(candidates) + 1
+            entry['identity_conflict'] = True
+            entry['review_note'] = _DUPLICATE_IDENTITY_NOTE
+            candidates.append(len(entries))
+        else:
+            by_key[identity] = [len(entries)]
+        entries.append(entry)
         group_has_items = True
         last_index = len(entries) - 1
         last_block_index = block_index
@@ -471,6 +532,7 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
                         _append(
                             entry['title'], entry['max_score'], entry['criteria_raw'],
                             entry.get('dimension') or '', block, block_index,
+                            clause=entry.get('clause') or '',
                         )
             continue
         if '|' not in text:
@@ -501,13 +563,18 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
             title_cell = _cell(cells, mapping.get('title')) if mapping else ''
             score_cell = _cell(cells, mapping.get('score')) if mapping else ''
             dim_cell = _cell(cells, mapping.get('dimension')) if mapping else ''
+            clause_cell = _cell(cells, mapping.get('clause')) if mapping else ''
+            clause = re.sub(r'\s+', '', clause_cell)
             if any(word in title_cell for word in ('分值构成', '总分', '合计')):
                 continue
             if dim_cell.strip():
                 current_dimension = _clean_title(dim_cell)
             criteria_col = mapping.get('criteria') if mapping else None
             if criteria_col is not None and criteria_col < len(cells) and cells[criteria_col].strip():
-                excluded = {mapping.get('title'), mapping.get('score'), mapping.get('dimension')}
+                excluded = {
+                    mapping.get('title'), mapping.get('score'),
+                    mapping.get('dimension'), mapping.get('clause'),
+                }
                 criteria_cells = [
                     cell for index, cell in enumerate(cells)
                     if index >= criteria_col and index not in excluded and cell.strip()
@@ -515,7 +582,10 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
                 if not criteria_cells:
                     criteria_cells = [cells[criteria_col]]
             else:
-                skip_cols = {mapping.get('title'), mapping.get('score'), mapping.get('dimension')} if mapping else set()
+                skip_cols = {
+                    mapping.get('title'), mapping.get('score'),
+                    mapping.get('dimension'), mapping.get('clause'),
+                } if mapping else set()
                 criteria_cells = [
                     cell for index, cell in enumerate(cells)
                     if index not in skip_cols and cell.strip()
@@ -557,11 +627,14 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
                         dimension = row_dimension or current_dimension
                         if any(key in name for key in ('价格', '报价')):
                             dimension = '价格'
-                        _append(name, score, criteria, dimension, block, block_index)
+                        _append(
+                            name, score, criteria, dimension, block, block_index,
+                            clause=clause,
+                        )
                     pending_row = None
                     continue
 
-            score = _score_from_cell(score_cell) if structured_score else None
+            score = _score_from_mapped_cell(score_cell) if structured_score else None
             title = _clean_title(title_cell) if title_cell.strip() else ''
             if score is None or not _valid_title(title):
                 positional_score = _find_score_cell_positional(cells)
@@ -591,6 +664,7 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
                         _append(
                             pending_row['title'], cont_score, merged, dimension,
                             pending_row['block'], block_index,
+                            clause=pending_row.get('clause') or '',
                         )
                         pending_row = None
                         continue
@@ -629,6 +703,7 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
                         'title': title,
                         'criteria': criteria_text[:2000],
                         'dimension': dim_cell.strip() or current_dimension,
+                        'clause': clause,
                         'block': block,
                         'block_index': block_index,
                     }
@@ -637,6 +712,9 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
             criteria = ' '.join(criteria_cells).strip()
             if not criteria:
                 criteria = focus_text if focus_text != title else full_text
-            _append(title, score, criteria, dim_cell.strip() or current_dimension, block, block_index)
+            _append(
+                title, score, criteria, dim_cell.strip() or current_dimension,
+                block, block_index, clause=clause,
+            )
 
     return [_finalize(entry) for entry in entries]

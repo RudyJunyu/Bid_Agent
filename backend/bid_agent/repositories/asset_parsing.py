@@ -173,6 +173,14 @@ def update_field(field_id: str, user, *, value: str | None = None, status: str |
         ).fetchone()
         if not asset_row:
             raise NotFoundError('企业资产不存在')
+        latest_version = conn.execute(
+            '''SELECT id,version FROM enterprise_asset_versions
+               WHERE asset_id=? ORDER BY version DESC LIMIT 1''',
+            (row['asset_id'],),
+        ).fetchone()
+        is_current_version = bool(
+            latest_version and latest_version['id'] == row['asset_version_id']
+        )
         next_value = row['value'] if value is None else str(value).strip()[:500]
         next_status = status if status is not None else row['status']
         if next_status == 'confirmed' and not next_value:
@@ -195,41 +203,66 @@ def update_field(field_id: str, user, *, value: str | None = None, status: str |
                WHERE id=?''',
             (next_value, next_status, confirmed_by, confirmed_at, stamp, field_id),
         )
+        master_synced = False
+        sync_blocked_reason = None
         if next_status == 'confirmed':
-            updates: dict[str, object] = {}
-            field_key = row['field_key']
-            if field_key in {'certificate_no', 'issuer', 'issued_on', 'expires_on'}:
-                updates[field_key] = next_value if (field_key not in DATE_FIELDS or next_value) else None
-            elif field_key in {'holder', 'person_name'}:
-                updates['subject_name'] = next_value
-            if field_key == 'expires_on':
-                next_expires = next_value or None
-                updates['expires_on'] = next_expires
-            if field_key in {'contract_amount', 'counterparty', 'performance_period'}:
+            if not is_current_version:
+                # Historical attachment versions may be reviewed and annotated,
+                # but only the current (latest) attachment may drive master data.
+                sync_blocked_reason = (
+                    '字段来自历史附件版本，仅保存校对记录，不同步资产主数据；请以最新附件的确认字段为准'
+                )
+            else:
+                updates: dict[str, object] = {}
+                field_key = row['field_key']
+                if field_key in {'certificate_no', 'issuer', 'issued_on', 'expires_on'}:
+                    updates[field_key] = next_value if (field_key not in DATE_FIELDS or next_value) else None
+                elif field_key in {'holder', 'person_name'}:
+                    updates['subject_name'] = next_value
+                if field_key == 'expires_on':
+                    next_expires = next_value or None
+                    updates['expires_on'] = next_expires
                 metadata = json.loads(asset_row['metadata_json'] or '{}')
-                confirmed = dict(metadata.get('confirmed_fields') or {})
-                confirmed[field_key] = next_value
-                metadata['confirmed_fields'] = confirmed
-                updates['metadata_json'] = json.dumps(metadata, ensure_ascii=False)
-            if updates:
-                next_expires = updates.get('expires_on', asset_row['expires_on'])
-                review, enabled, validity, status = _resolve_asset_state(
-                    asset_row, requested_status=None, next_expires=next_expires,
-                )
-                updates.update({
-                    'review_status': review,
-                    'enabled': 1 if enabled else 0,
-                    'validity_status': validity,
-                    'status': status,
-                })
-                assignments = ', '.join(f'{column}=?' for column in updates)
-                params = list(updates.values()) + [user.id, stamp, asset_row['id']]
-                conn.execute(
-                    f'''UPDATE enterprise_assets SET {assignments}, updated_by=?, updated_at=?
-                        WHERE id=?''',
-                    params,
-                )
+                if field_key in {'contract_amount', 'counterparty', 'performance_period'}:
+                    confirmed = dict(metadata.get('confirmed_fields') or {})
+                    confirmed[field_key] = next_value
+                    metadata['confirmed_fields'] = confirmed
+                if updates or field_key in {'contract_amount', 'counterparty', 'performance_period'}:
+                    sources = dict(metadata.get('master_field_sources') or {})
+                    sources[field_key] = {
+                        'asset_version_id': row['asset_version_id'],
+                        'asset_version': int(latest_version['version']),
+                        'field_id': row['id'],
+                        'value': next_value,
+                        'confirmed_by': confirmed_by,
+                        'confirmed_at': confirmed_at,
+                    }
+                    metadata['master_field_sources'] = sources
+                    updates['metadata_json'] = json.dumps(metadata, ensure_ascii=False)
+                if updates:
+                    next_expires = updates.get('expires_on', asset_row['expires_on'])
+                    review, enabled, validity, status = _resolve_asset_state(
+                        asset_row, requested_status=None, next_expires=next_expires,
+                    )
+                    updates.update({
+                        'review_status': review,
+                        'enabled': 1 if enabled else 0,
+                        'validity_status': validity,
+                        'status': status,
+                    })
+                    assignments = ', '.join(f'{column}=?' for column in updates)
+                    params = list(updates.values()) + [user.id, stamp, asset_row['id']]
+                    conn.execute(
+                        f'''UPDATE enterprise_assets SET {assignments}, updated_by=?, updated_at=?
+                            WHERE id=?''',
+                        params,
+                    )
+                    master_synced = True
         updated = conn.execute(
             'SELECT * FROM enterprise_asset_fields WHERE id=?', (field_id,)
         ).fetchone()
-    return _public_field(updated)
+    result = _public_field(updated)
+    result['is_current_version'] = is_current_version
+    result['master_synced'] = master_synced
+    result['master_sync_blocked_reason'] = sync_blocked_reason
+    return result

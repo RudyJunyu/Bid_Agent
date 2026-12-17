@@ -1230,7 +1230,7 @@ def test_consecutive_reextract_preserves_uncovered_canonical_scoring_drafts(clie
     assert sum(1 for item in third_scoring.values() if item['review_status'] == 'conflict') == 3
 
 
-def test_sqlite_v13_migration_adds_response_manual_fields_and_review_note(tmp_path, monkeypatch):
+def test_sqlite_v14_migration_adds_content_hash_and_deviation_fields(tmp_path, monkeypatch):
     import sqlite3
 
     from bid_agent.infrastructure import db_connection
@@ -1238,13 +1238,18 @@ def test_sqlite_v13_migration_adds_response_manual_fields_and_review_note(tmp_pa
     from bid_agent.repositories.platform import init_platform_schema
 
     monkeypatch.setattr(db_connection, 'DATABASE_URL', '')
-    path = tmp_path / 'v13.db'
+    path = tmp_path / 'v14.db'
     init_database(path)
     init_platform_schema(path)
     with sqlite3.connect(path) as conn:
         conn.execute('ALTER TABLE requirement_responses DROP COLUMN manual_fields_json')
         conn.execute('ALTER TABLE requirement_items DROP COLUMN review_note')
-        conn.execute('DELETE FROM platform_migrations WHERE version=13')
+        conn.execute('ALTER TABLE compliance_runs DROP COLUMN content_hash')
+        conn.execute('ALTER TABLE requirement_responses DROP COLUMN deviation_status')
+        conn.execute('ALTER TABLE requirement_responses DROP COLUMN deviation_description')
+        conn.execute('ALTER TABLE requirement_responses DROP COLUMN deviation_confirmed_by')
+        conn.execute('ALTER TABLE requirement_responses DROP COLUMN deviation_confirmed_at')
+        conn.execute('DELETE FROM platform_migrations WHERE version IN (13, 14)')
     init_platform_schema(path)
     init_platform_schema(path)
     with sqlite3.connect(path) as conn:
@@ -1254,9 +1259,15 @@ def test_sqlite_v13_migration_adds_response_manual_fields_and_review_note(tmp_pa
         item_columns = {
             row[1] for row in conn.execute('PRAGMA table_info(requirement_items)').fetchall()
         }
+        run_columns = {
+            row[1] for row in conn.execute('PRAGMA table_info(compliance_runs)').fetchall()
+        }
         assert 'manual_fields_json' in response_columns
         assert 'review_note' in item_columns
-        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 13
+        assert {'deviation_status', 'deviation_description', 'deviation_confirmed_by',
+                'deviation_confirmed_at'} <= response_columns
+        assert 'content_hash' in run_columns
+        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 14
 
 
 def test_patch_legacy_response_after_v13_upgrade_without_matrix_rebuild(client):
@@ -1497,3 +1508,225 @@ def test_workspace_matrix_dom_state_contract():
     assert result.returncode == 0, result.stdout + result.stderr
     payload = json.loads(result.stdout.strip().splitlines()[-1])
     assert payload['ok'] is True
+
+
+def _same_title_dimension_blocks():
+    table = "\n".join([
+        "| 评分维度 | 评分项 | 分值 | 评分标准 |",
+        "| --- | --- | --- | --- |",
+        "| 履约能力 | 业绩 | 5 | 企业业绩 |",
+        "| 服务 | 业绩 | 10 | 项目经理个人业绩 |",
+    ])
+    return [_text('第1 包：', bid='p1'), _table(table, bid='t1', page='39')]
+
+
+def test_same_title_different_dimensions_creates_two_requirements_and_matrix_rows(client):
+    project_id, version_id = _seed_project(client)
+    blocks = _same_title_dimension_blocks()
+    _store_parsed_job(project_id, version_id, blocks)
+    saved, _ = extract_and_store(
+        project_id, version_id, None, {'blocks': blocks, 'sections': []}, USER,
+    )
+    scoring = [item for item in saved if item['category'] == 'scoring']
+    assert sorted(
+        (item['title'], item['normalized_value'], item['raw_text']) for item in scoring
+    ) == sorted([
+        ('业绩', '5分', '企业业绩'),
+        ('业绩', '10分', '项目经理个人业绩'),
+    ])
+    assert len({item['field_key'] for item in scoring}) == 2
+    assert sum(parse_score_value(item['normalized_value']) for item in scoring) == 15.0
+
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    )
+    assert outline.status_code == 200, outline.text
+    bid_id = outline.json()['bid_version']['id']
+    rebuilt = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    scoring_rows = [
+        row for row in rebuilt.json()['rows'] if row['requirement_category'] == 'scoring'
+    ]
+    assert len(scoring_rows) == 2
+    analysis = client.get(f'/v1/bid-versions/{bid_id}/scoring-analysis').json()
+    assert analysis['summary']['total_items'] == 2
+    assert analysis['summary']['total_score'] == 15.0
+
+
+def test_identity_upgrade_reuses_legacy_group_title_draft(client):
+    import hashlib
+
+    project_id, version_id = _seed_project(client)
+    legacy_key = 'score:第1包:' + hashlib.sha1('第1包|业绩'.encode('utf-8')).hexdigest()[:10]
+    requirement_repo.replace_drafts(
+        project_id=project_id,
+        document_version_id=version_id,
+        job_id=None,
+        extractor_version='b07-rule-v2',
+        user=USER,
+        items=[{
+            'id': 'legacy_perf',
+            'category': 'scoring',
+            'field_key': legacy_key,
+            'title': '业绩',
+            'raw_text': '企业业绩',
+            'normalized_value': '5分',
+            'confidence': 0.9,
+            'review_status': 'draft',
+            'source_refs': [],
+        }],
+    )
+    blocks = _same_title_dimension_blocks()
+    _store_parsed_job(project_id, version_id, blocks)
+    saved, _ = extract_and_store(
+        project_id, version_id, None, {'blocks': blocks, 'sections': []}, USER,
+    )
+    scoring = [item for item in saved if item['category'] == 'scoring']
+    assert len(scoring) == 2
+    reused = next(item for item in scoring if item['id'] == 'legacy_perf')
+    assert reused['field_key'] != legacy_key
+    assert reused['raw_text'] == '企业业绩'
+    assert reused['normalized_value'] == '5分'
+    assert all(item['review_status'] == 'draft' for item in scoring)
+    assert not any(item['review_status'] == 'conflict' for item in scoring)
+
+
+@pytest.mark.parametrize('target', ['second', 'first', 'reject_first'])
+def test_human_review_of_same_title_scoring_item_never_merges_other_identity(client, target):
+    project_id, version_id = _seed_project(client)
+    blocks = _same_title_dimension_blocks()
+    _store_parsed_job(project_id, version_id, blocks)
+    saved, _ = extract_and_store(
+        project_id, version_id, None, {'blocks': blocks, 'sections': []}, USER,
+    )
+    scoring = [item for item in saved if item['category'] == 'scoring']
+    first = next(item for item in scoring if item['raw_text'] == '企业业绩')
+    second = next(item for item in scoring if item['raw_text'] == '项目经理个人业绩')
+    assert first['id'] != second['id']
+    assert first['field_key'] != second['field_key']
+    if target == 'first':
+        reviewed = first
+        status = 'confirmed'
+    elif target == 'second':
+        reviewed = second
+        status = 'confirmed'
+    else:
+        reviewed = first
+        status = 'rejected'
+    response = client.post(
+        f'/v1/requirements/{reviewed["id"]}/review',
+        json={'review_status': status, 'normalized_value': reviewed['normalized_value']},
+    )
+    assert response.status_code == 200, response.text
+
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    )
+    assert outline.status_code == 200, outline.text
+    bid_id = outline.json()['bid_version']['id']
+    rebuilt = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    scoring_rows = [
+        row for row in rebuilt.json()['rows'] if row['requirement_category'] == 'scoring'
+    ]
+    analysis = client.get(f'/v1/bid-versions/{bid_id}/scoring-analysis').json()
+    items = client.get(f'/v1/document-versions/{version_id}/requirements').json()['items']
+    scoring_after = [item for item in items if item['category'] == 'scoring']
+    if target == 'reject_first':
+        assert len(scoring_rows) == 1
+        assert scoring_rows[0]['requirement_title'] == '业绩'
+        assert analysis['summary']['total_score'] == 10.0
+        assert analysis['summary']['rejected_items'] == 1
+    else:
+        assert len(scoring_rows) == 2
+        assert sorted(row['requirement_value'] for row in scoring_rows) == ['10分', '5分']
+        assert analysis['summary']['total_items'] == 2
+        assert analysis['summary']['total_score'] == 15.0
+        assert analysis['summary']['estimated_total_score'] == 15.0
+        confirmed_id = second['id'] if target == 'second' else first['id']
+        confirmed = next(item for item in scoring_after if item['id'] == confirmed_id)
+        assert confirmed['review_status'] == 'confirmed'
+        # The human-confirmed row keeps its exact 10/5 value and is never
+        # duplicated by the other same-title item.
+        expected_value = '10分' if target == 'second' else '5分'
+        assert confirmed['normalized_value'] == expected_value
+    assert sync_scoring_requirements(
+        project_id=project_id, document_version_id=version_id, user=USER,
+    ) is None
+
+
+def _identity_conflict_blocks():
+    table = "\n".join([
+        "| 评分维度 | 评分项 | 分值 | 评分标准 |",
+        "| --- | --- | --- | --- |",
+        "| 技术 | 业绩 | 5 | 企业业绩 |",
+        "| 技术 | 业绩 | 10 | 项目经理个人业绩 |",
+    ])
+    return [_text('第1 包：', bid='p1'), _table(table, bid='t1', page='39')]
+
+
+def test_identity_conflict_scoring_items_require_human_review_before_generation(client):
+    project_id, version_id = _seed_project(client)
+    blocks = _identity_conflict_blocks()
+    _store_parsed_job(project_id, version_id, blocks)
+    saved, _ = extract_and_store(
+        project_id, version_id, None, {'blocks': blocks, 'sections': []}, USER,
+    )
+    scoring = [item for item in saved if item['category'] == 'scoring']
+    assert len(scoring) == 2
+    assert all(item['review_status'] == 'conflict' for item in scoring)
+    assert all('歧义' in (item.get('review_note') or '') for item in scoring)
+
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    )
+    assert outline.status_code == 200, outline.text
+    assert not any(
+        str(section.get('section_key') or '').startswith('score_')
+        for section in outline.json()['bid_version']['sections']
+    )
+    bid_id = outline.json()['bid_version']['id']
+    rebuilt = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    assert not any(
+        row['requirement_category'] == 'scoring' for row in rebuilt.json()['rows']
+    )
+    analysis = client.get(f'/v1/bid-versions/{bid_id}/scoring-analysis').json()
+    assert analysis['summary']['total_items'] == 0
+    assert analysis['summary']['total_score'] == 0
+    assert analysis['summary']['estimated_total_score'] == 15.0
+    assert analysis['summary']['confirmed_total_score'] == 0
+    assert analysis['summary']['pending_review_items'] == 2
+    assert analysis['summary']['pending_review_total_score'] == 15.0
+    assert len(analysis['pending_review_scoring']) == 2
+    assert any(
+        warning['code'] == 'scoring_identity_conflict_pending_review'
+        for warning in analysis['summary']['warnings']
+    )
+
+    first = next(item for item in scoring if item['raw_text'] == '企业业绩')
+    confirmed = client.post(
+        f'/v1/requirements/{first["id"]}/review',
+        json={'review_status': 'confirmed', 'normalized_value': '5分'},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    rebuilt = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    scoring_rows = [
+        row for row in rebuilt.json()['rows'] if row['requirement_category'] == 'scoring'
+    ]
+    assert len(scoring_rows) == 1
+    assert scoring_rows[0]['requirement_value'] == '5分'
+    analysis = client.get(f'/v1/bid-versions/{bid_id}/scoring-analysis').json()
+    assert analysis['summary']['total_items'] == 1
+    assert analysis['summary']['total_score'] == 5.0
+    assert analysis['summary']['confirmed_total_score'] == 5.0
+    assert analysis['summary']['estimated_total_score'] == 15.0
+    assert analysis['summary']['pending_review_items'] == 1
+    assert len(analysis['pending_review_scoring']) == 1

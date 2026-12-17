@@ -255,6 +255,50 @@ def score_scoring(items: list[dict[str, Any]], specs: list[dict[str, Any]]) -> d
     }
 
 
+def evaluate_clause_rule_negatives(cases: list[dict[str, Any]]) -> dict[str, Any]:
+    """Precision / false-positive metric for deterministic clause rules.
+
+    Each negative case names the rule ids that must *not* fire on that text.
+    """
+    from types import SimpleNamespace
+
+    root = Path(__file__).resolve().parents[1]
+    backend = str(root / 'backend')
+    if backend not in sys.path:
+        sys.path.insert(0, backend)
+    from bid_agent.analysis.clause_rules import extract_clause_candidates
+
+    false_positives = []
+    for case in cases:
+        block = SimpleNamespace(
+            id='neg_block',
+            text=case.get('text') or '',
+            section_index=None,
+            section_path=[],
+            page=1,
+        )
+        hits = {
+            candidate['rule_id']
+            for candidate in extract_clause_candidates([block], [])
+        }
+        forbidden_hits = sorted(hits & set(case.get('forbidden_rules') or []))
+        if forbidden_hits:
+            false_positives.append({
+                'id': case.get('id'),
+                'forbidden_hits': forbidden_hits,
+                'all_hits': sorted(hits),
+            })
+    total = len(cases)
+    fp_cases = len(false_positives)
+    return {
+        'cases': total,
+        'false_positive_cases': fp_cases,
+        'false_positive_rate': (fp_cases / total) if total else 0.0,
+        'precision': ((total - fp_cases) / total) if total else 1.0,
+        'false_positives': false_positives,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--golden', required=True, type=Path)

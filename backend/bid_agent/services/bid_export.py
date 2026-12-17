@@ -10,6 +10,7 @@ from bid_agent.infrastructure.object_store import object_store
 from bid_agent.infrastructure.pdf_convert import convert_docx_to_pdf, libreoffice_available
 from bid_agent.repositories import bids, exports, reviews, stages
 from bid_agent.services import response_matrix
+from bid_agent.services.approval_content import compute_approval_content_hash
 
 
 def available_templates() -> dict:
@@ -30,17 +31,29 @@ def validate_export(
 ) -> dict:
     """Validate gates when queuing and again when the worker executes."""
     stages.ensure_project_exists(project_id, user)
+    bid = bids.get_bid_version(bid_version_id, user)
+    if bid['project_id'] != project_id:
+        raise ValueError('标书版本不属于当前项目')
     if force_skip_gate:
         if not (user.is_admin or notes.strip()):
             raise ValueError('强制跳过检查闸门需要管理员身份或填写备注')
     else:
         stages.require_passed(project_id, 'check', user)
-        approval = reviews.latest_bid_approval(project_id, bid_version_id, user)
-        if approval != 'approved':
+        approval = reviews.latest_bid_approval_record(project_id, bid_version_id, user)
+        if not approval or approval.get('approval_status') != 'approved':
             raise ValueError('该标书版本尚未完成审查批准，请先对本版本执行审查、批准并通过合规审查后再导出')
-    bid = bids.get_bid_version(bid_version_id, user)
-    if bid['project_id'] != project_id:
-        raise ValueError('标书版本不属于当前项目')
+        approved_hash = (approval.get('content_hash') or '').strip()
+        if not approved_hash:
+            raise ValueError('该标书版本的审查批准未绑定内容摘要，请重新提交审查并批准后再导出')
+        current_hash = compute_approval_content_hash(
+            bid_version_id=bid_version_id,
+            document_version_id=bid.get('document_version_id'),
+            user=user,
+        )
+        if current_hash != approved_hash:
+            raise ValueError(
+                '标书内容在审查批准后发生变化（要求清单／评分标准／章节正文／响应矩阵／偏离结论），请重新审查并批准后再导出'
+            )
     return bid
 
 

@@ -5,6 +5,7 @@ import os
 import re
 from typing import Any
 
+from bid_agent.analysis.clause_rules import extract_clause_candidates
 from bid_agent.analysis.rule_extractor import PROFILE_FIELDS, extract_rule_project_profile
 from bid_agent.parsing.document_parser import BidDocumentSection
 from bid_agent.repositories import requirements as requirement_repo
@@ -119,8 +120,37 @@ def extract_requirements_from_parsed(
             timestamp=timestamp,
         ))
 
+    # Deterministic statutory clause recall supplements section-level and LLM
+    # extraction so high-frequency qualification / rejection clauses are not
+    # lost when the LLM context window misses them.
+    for candidate in extract_clause_candidates(blocks, sections):
+        refs = [_clause_ref(candidate)]
+        items.append(_item(
+            project_id=project_id,
+            document_version_id=document_version_id,
+            job_id=job_id,
+            category=candidate['category'],
+            field_key=None,
+            title=str(candidate.get('title') or '')[:200],
+            raw_text=str(candidate.get('raw_text') or '')[:800],
+            normalized_value=None,
+            confidence=0.72 if candidate.get('block_id') else 0.55,
+            source_refs=refs,
+            timestamp=timestamp,
+        ))
+
     # Deduplicate near-identical titles within a category.
     return _dedupe(items)
+
+
+def _clause_ref(candidate: dict[str, Any]) -> SourceRef:
+    return SourceRef(
+        block_id=candidate.get('block_id'),
+        section_index=candidate.get('section_index'),
+        section_path=[str(part) for part in (candidate.get('section_path') or [])],
+        page=candidate.get('page'),
+        quote=str(candidate.get('quote') or '')[:240],
+    )
 
 
 def _item(**kwargs) -> RequirementItem:

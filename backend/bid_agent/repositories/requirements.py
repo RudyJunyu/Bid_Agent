@@ -31,18 +31,27 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
         ).fetchone()
         if not version:
             raise NotFoundError('文档版本不存在')
-        existing = {
-            _draft_key(row['category'], row['field_key'], row['title']): row
-            for row in conn.execute(
+        existing_rows = conn.execute(
                 'SELECT * FROM requirement_items WHERE document_version_id=?',
                 (document_version_id,),
             ).fetchall()
+        existing = {
+            _draft_key(row['category'], row['field_key'], row['title']): row
+            for row in existing_rows
         }
+        existing_by_id = {row['id']: row for row in existing_rows}
         timestamp = now()
         saved: list[str] = []
         for item in items:
             key = _draft_key(item['category'], item.get('field_key'), item['title'])
             previous = existing.get(key)
+            if previous is None and item.get('id'):
+                # Identity upgrades (e.g. scoring dimension/clause added to the
+                # field_key) keep the persisted row id so its evidence and
+                # response links survive the key change.
+                candidate = existing_by_id.get(item['id'])
+                if candidate and (candidate['review_status'] or 'draft') not in _HUMAN_REVIEW:
+                    previous = candidate
             if previous and (previous['review_status'] or 'draft') in _HUMAN_REVIEW:
                 # Keep the human decision and the id that matrix rows point at.
                 conn.execute(

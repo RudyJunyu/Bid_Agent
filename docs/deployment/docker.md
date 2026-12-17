@@ -219,7 +219,7 @@ Remove-Item Env:BID_HTTP_PORT
 5. 检查 health、ready、项目列表、知识库和一份样本解析。
 6. 回滚时使用上一镜像；涉及数据库结构变化则按迁移文档恢复对应备份。
 
-SQLite schema 仍由 API 追加维护，当前 platform_migrations v13。PostgreSQL 使用显式 Alembic `b08_0005`，API 不执行 DDL；部署 overlay 在应用启动前完成 migrate。禁止对旧草稿／非空库直接 stamp。PostgreSQL 已接收新写入后不能直接切回旧 SQLite；回滚边界见 B08 手册。
+SQLite schema 仍由 API 追加维护，当前 platform_migrations v14。PostgreSQL 使用显式 Alembic `b08_0006`，API 不执行 DDL；部署 overlay 在应用启动前完成 migrate。禁止对旧草稿／非空库直接 stamp。PostgreSQL 已接收新写入后不能直接切回旧 SQLite；回滚边界见 B08 手册。
 
 ## 8. 排错与验证
 

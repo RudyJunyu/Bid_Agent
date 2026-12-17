@@ -565,3 +565,353 @@ def test_section_edit_revokes_approval_and_blocks_export(client):
         f'/v1/projects/{project_id}/export-jobs',
         json={'bid_version_id': bid_id},
     ).status_code == 400
+
+
+def test_response_matrix_change_revokes_approval_and_blocks_export(client):
+    project_id, version_id = _seed_project_with_version(client)
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    )
+    assert outline.status_code == 200, outline.text
+    bid_id = outline.json()['bid_version']['id']
+    section = next(
+        item for item in outline.json()['bid_version']['sections']
+        if item['section_key'] == 'technical'
+    )
+    assert client.patch(
+        f'/v1/bid-sections/{section["id"]}',
+        json={'body_markdown': '技术方案完整性响应：提供运维值班与应急预案。【矩阵审批绑定】'},
+    ).status_code == 200
+    matrix = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    assert matrix.status_code == 200, matrix.text
+    row = next(
+        item for item in matrix.json()['rows'] if item['requirement_category'] == 'technical'
+    )
+    patched = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'response_status': 'responded', 'response_summary': '已在技术章节响应'},
+    )
+    assert patched.status_code == 200, patched.text
+
+    review = client.post(
+        f'/v1/projects/{project_id}/review-runs',
+        json={'bid_version_id': bid_id, 'document_version_id': version_id, 'use_llm': False},
+    )
+    assert review.status_code == 201, review.text
+    run_id = review.json()['id']
+    _close_open_high_findings(client, review.json()['findings'])
+    approved = client.post(
+        f'/v1/review-runs/{run_id}/approve',
+        json={'approval_status': 'approved', 'notes': '矩阵已核对'},
+    )
+    assert approved.status_code == 200, approved.text
+    passed = client.post(
+        f'/v1/projects/{project_id}/stages/check',
+        json={'status': 'passed', 'notes': '审查已批准'},
+    )
+    assert passed.status_code == 200, passed.text
+
+    # 未改变矩阵内容的重建不得撤销审批。
+    unchanged = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    assert unchanged.status_code == 200, unchanged.text
+    assert client.get(f'/v1/review-runs/{run_id}').json()['approval_status'] == 'approved'
+
+    # 审批后将响应行改回 uncovered：审批失效、检查闸门重开、导出被阻止。
+    changed = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'response_status': 'uncovered'},
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()['row']['response_status'] == 'uncovered'
+    assert client.get(f'/v1/review-runs/{run_id}').json()['approval_status'] == 'pending'
+    check_stage = next(
+        item for item in client.get(f'/v1/projects/{project_id}/stages').json()['stages']
+        if item['stage'] == 'check'
+    )
+    assert check_stage['passed'] is False
+    blocked = client.post(
+        f'/v1/projects/{project_id}/export-jobs',
+        json={'bid_version_id': bid_id},
+    )
+    assert blocked.status_code == 400
+    assert '批准' in blocked.json()['detail'] or '闸门' in blocked.json()['detail']
+
+    # 重新批准并通过检查闸门后，矩阵重建带来的新增行同样使审批失效。
+    client.post(
+        f'/v1/review-runs/{run_id}/approve',
+        json={'approval_status': 'approved', 'notes': '改后矩阵已重新核对'},
+    )
+    assert client.post(
+        f'/v1/projects/{project_id}/stages/check',
+        json={'status': 'passed', 'notes': '重新批准后通过'},
+    ).status_code == 200
+    user = Principal('local', '__local__', True)
+    requirement_repo.replace_drafts(
+        project_id=project_id,
+        document_version_id=version_id,
+        job_id=None,
+        extractor_version='test-v1',
+        user=user,
+        items=[
+            {
+                'category': 'technical',
+                'title': '新增实施要求',
+                'raw_text': '新增实施要求：需提供实施方案',
+                'normalized_value': '新增实施要求：需提供实施方案',
+                'confidence': 0.8,
+                'review_status': 'confirmed',
+                'source_refs': [],
+            },
+        ],
+    )
+    rebuilt = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    assert client.get(f'/v1/review-runs/{run_id}').json()['approval_status'] == 'pending'
+    check_after_rebuild = next(
+        item for item in client.get(f'/v1/projects/{project_id}/stages').json()['stages']
+        if item['stage'] == 'check'
+    )
+    assert check_after_rebuild['passed'] is False
+    assert client.post(
+        f'/v1/projects/{project_id}/export-jobs',
+        json={'bid_version_id': bid_id},
+    ).status_code == 400
+    logs = client.get(f'/v1/projects/{project_id}/audit-logs').json()['logs']
+    matrix_revokes = [
+        item for item in logs
+        if item['action'] == 'review.approval_revoked'
+        and '响应矩阵' in (item.get('summary') or '')
+    ]
+    assert matrix_revokes
+
+
+def test_response_matrix_patch_optimistic_lock_rejects_stale_version(client):
+    project_id, version_id = _seed_project_with_version(client)
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    )
+    assert outline.status_code == 200, outline.text
+    bid_id = outline.json()['bid_version']['id']
+    matrix = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    assert matrix.status_code == 200, matrix.text
+    row = matrix.json()['rows'][0]
+    token = row['updated_at']
+    assert token
+
+    first = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'notes': '标签页A保存', 'expected_updated_at': token},
+    )
+    assert first.status_code == 200, first.text
+    latest = first.json()['row']['updated_at']
+    assert latest != token
+
+    # 另一个标签页仍携带旧版本号提交：返回 409，且不覆盖已有内容。
+    stale = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'notes': '标签页B过时保存', 'expected_updated_at': token},
+    )
+    assert stale.status_code == 409
+    assert '已被其他人更新' in stale.json()['detail']
+    current = next(
+        item
+        for item in client.get(f'/v1/bid-versions/{bid_id}/response-matrix').json()['rows']
+        if item['id'] == row['id']
+    )
+    assert current['notes'] == '标签页A保存'
+    assert current['updated_at'] == latest
+
+    # 未携带版本号的请求保持兼容；刷新拿到新版本号后可正常写入。
+    compatible = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'notes': '兼容写入'},
+    )
+    assert compatible.status_code == 200, compatible.text
+    fresh_token = compatible.json()['row']['updated_at']
+    fresh = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'notes': '刷新后写入', 'expected_updated_at': fresh_token},
+    )
+    assert fresh.status_code == 200, fresh.text
+    assert fresh.json()['row']['notes'] == '刷新后写入'
+
+
+def _prepare_approved_bid(client):
+    project_id, version_id = _seed_project_with_version(client)
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    )
+    assert outline.status_code == 200, outline.text
+    bid_id = outline.json()['bid_version']['id']
+    section = next(
+        item for item in outline.json()['bid_version']['sections']
+        if item['section_key'] == 'technical'
+    )
+    saved = client.patch(
+        f'/v1/bid-sections/{section["id"]}',
+        json={'body_markdown': '## 技术方案\n**响应正文**，提供运维值班。'},
+    )
+    assert saved.status_code == 200, saved.text
+    matrix = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    assert matrix.status_code == 200, matrix.text
+    review = client.post(
+        f'/v1/projects/{project_id}/review-runs',
+        json={'bid_version_id': bid_id, 'document_version_id': version_id, 'use_llm': False},
+    )
+    assert review.status_code == 201, review.text
+    run_id = review.json()['id']
+    _close_open_high_findings(client, review.json()['findings'])
+    approved = client.post(
+        f'/v1/review-runs/{run_id}/approve',
+        json={'approval_status': 'approved', 'notes': '内容已核对'},
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()['content_hash']
+    passed = client.post(
+        f'/v1/projects/{project_id}/stages/check',
+        json={'status': 'passed', 'notes': '审查已批准'},
+    )
+    assert passed.status_code == 200, passed.text
+    return project_id, version_id, bid_id, run_id, matrix.json()['rows']
+
+
+def test_requirement_change_after_approval_is_rejected_by_content_hash(client):
+    project_id, version_id, bid_id, run_id, _rows = _prepare_approved_bid(client)
+    requirements = client.get(
+        f'/v1/document-versions/{version_id}/requirements',
+    ).json()['items']
+    scoring = next(
+        item for item in requirements
+        if item['category'] == 'scoring' and item['title'] == '技术方案完整性'
+    )
+    # Saving the identical requirement content does not invalidate approval.
+    unchanged = client.post(
+        f'/v1/requirements/{scoring["id"]}/review',
+        json={'review_status': 'confirmed', 'normalized_value': scoring['normalized_value']},
+    )
+    assert unchanged.status_code == 200, unchanged.text
+    exportable = client.post(
+        f'/v1/projects/{project_id}/export-jobs',
+        json={'bid_version_id': bid_id},
+    )
+    assert exportable.status_code == 202, exportable.text
+
+    # Changing a scoring value after approval must block export even though
+    # no dedicated requirement-revoke hook touched the approval row.
+    mutated = client.post(
+        f'/v1/requirements/{scoring["id"]}/review',
+        json={'review_status': 'confirmed', 'normalized_value': '77分'},
+    )
+    assert mutated.status_code == 200, mutated.text
+    blocked = client.post(
+        f'/v1/projects/{project_id}/export-jobs',
+        json={'bid_version_id': bid_id},
+    )
+    assert blocked.status_code == 400, blocked.text
+    assert '发生变化' in blocked.json()['detail']
+
+    reapproved = client.post(
+        f'/v1/review-runs/{run_id}/approve',
+        json={'approval_status': 'approved', 'notes': '77分变更重新批准'},
+    )
+    assert reapproved.status_code == 200, reapproved.text
+    passed = client.post(
+        f'/v1/projects/{project_id}/stages/check',
+        json={'status': 'passed', 'notes': '重新批准后通过'},
+    )
+    assert passed.status_code == 200, passed.text
+    exported = client.post(
+        f'/v1/projects/{project_id}/export-jobs',
+        json={'bid_version_id': bid_id},
+    )
+    assert exported.status_code == 202, exported.text
+    artifact = _execute_export(exported)['artifact']
+    path = object_store.path(artifact['object_key'])
+    document = Document(str(path))
+    scoring_tables = [
+        table for table in document.tables
+        if table.rows and table.rows[0].cells[1].text == '评分项'
+    ]
+    assert scoring_tables
+    scoring_text = '\n'.join(
+        cell.text for row in scoring_tables[0].rows for cell in row.cells
+    )
+    assert '77分' in scoring_text
+
+    # Re-extraction changing requirement content while the matrix stays as-is
+    # is also detected by the content fingerprint.
+    user = Principal('local', '__local__', True)
+    reextracted = requirement_repo.replace_drafts(
+        project_id=project_id,
+        document_version_id=version_id,
+        job_id=None,
+        extractor_version='test-v1',
+        user=user,
+        items=[{
+            'category': 'qualification',
+            'title': '新增资格要求：重新抽取新增条目',
+            'raw_text': '投标人须具备新的资质条件。',
+            'confidence': 0.9,
+            'review_status': 'draft',
+            'source_refs': [],
+        }],
+    )
+    assert reextracted
+    drift = client.post(
+        f'/v1/projects/{project_id}/export-jobs',
+        json={'bid_version_id': bid_id},
+    )
+    assert drift.status_code == 400, drift.text
+    assert '发生变化' in drift.json()['detail']
+
+
+def test_deviation_status_is_independent_and_matrix_change_revokes_approval(client):
+    project_id, version_id, bid_id, run_id, rows = _prepare_approved_bid(client)
+    row = next(
+        item for item in rows
+        if item['requirement_category'] == 'technical'
+    )
+    # Changing deviation state after approval revokes approval/check and blocks export.
+    changed = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={
+            'response_status': 'responded',
+            'notes': '内部备注：成本未核算',
+            'deviation_status': 'negative',
+            'deviation_description': '交付周期晚5个工作日，负偏离',
+        },
+    )
+    assert changed.status_code == 200, changed.text
+    changed_row = changed.json()['row']
+    assert changed_row['response_status'] == 'responded'
+    assert changed_row['deviation_status'] == 'negative'
+    assert changed_row['deviation_description'] == '交付周期晚5个工作日，负偏离'
+    assert changed_row['deviation_confirmed_by']
+    assert changed_row['notes'] == '内部备注：成本未核算'
+    assert client.get(f'/v1/review-runs/{run_id}').json()['approval_status'] == 'pending'
+    assert client.post(
+        f'/v1/projects/{project_id}/export-jobs',
+        json={'bid_version_id': bid_id},
+    ).status_code == 400
+
+    rebuilt = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    preserved = next(
+        item for item in rebuilt.json()['rows'] if item['id'] == row['id']
+    )
+    assert preserved['response_status'] == 'responded'
+    assert preserved['deviation_status'] == 'negative'
+    assert preserved['deviation_description'] == '交付周期晚5个工作日，负偏离'
+    assert preserved['deviation_confirmed_by'] == changed_row['deviation_confirmed_by']
+
+    invalid = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'deviation_status': 'accepted'},
+    )
+    assert invalid.status_code == 400

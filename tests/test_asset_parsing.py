@@ -381,6 +381,112 @@ def test_unknown_expiry_cannot_reactivate_expired_asset(client):
     assert fixed.json()['asset']['usable'] is True
 
 
+def test_historical_attachment_field_cannot_override_current_master_data(client):
+    project = _project(client, '历史附件字段隔离样例')
+    project_id = project['id']
+    asset = client.post(
+        '/v1/enterprise-assets',
+        json={
+            'category': 'qualification',
+            'title': '双版本证书（历史字段样例）',
+            'status': 'active',
+            'expires_on': (date.today() + timedelta(days=180)).isoformat(),
+        },
+    ).json()
+    v1 = _upload_asset_version(
+        client, asset['id'],
+        ['证书编号：CERT-V1', '有效期至：2024-06-30'], filename='v1.docx',
+    )
+    client.post(f'/v1/projects/{project_id}/assets/{asset["id"]}/link')
+    job1 = _start_parse(client, project_id, asset['id'], version_id=v1['id']).json()['job']
+    _run_job(job1['id'])
+    fields_v1 = client.get(f'/v1/enterprise-asset-versions/{v1["id"]}/fields').json()['fields']
+    expires_v1 = next(item for item in fields_v1 if item['field_key'] == 'expires_on')
+    confirmed_v1 = client.patch(
+        f'/v1/enterprise-asset-fields/{expires_v1["id"]}',
+        json={'status': 'confirmed', 'value': '2024-06-30'},
+    )
+    assert confirmed_v1.status_code == 200, confirmed_v1.text
+    assert confirmed_v1.json()['field']['is_current_version'] is True
+    assert confirmed_v1.json()['field']['master_synced'] is True
+    expired_asset = client.get(f'/v1/enterprise-assets/{asset["id"]}').json()
+    assert expired_asset['expires_on'] == '2024-06-30'
+    assert expired_asset['status'] == 'expired'
+    assert expired_asset['usable'] is False
+    source_v1 = expired_asset['metadata']['master_field_sources']['expires_on']
+    assert source_v1['asset_version_id'] == v1['id']
+    assert source_v1['field_id'] == expires_v1['id']
+
+    # 上传 V2 新附件：明确要求重新审核，旧主数据不再视为已审核可用。
+    uploaded_v2 = client.post(
+        f'/v1/enterprise-assets/{asset["id"]}/versions',
+        files={
+            'file': (
+                'v2.docx',
+                _docx_bytes(['证书编号：CERT-V2', '有效期至：2035-12-31']),
+                'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            ),
+        },
+        data={'notes': '新附件 v2'},
+    )
+    assert uploaded_v2.status_code == 201, uploaded_v2.text
+    v2 = uploaded_v2.json()['version']
+    assert uploaded_v2.json()['requires_review'] is True
+    asset_after_v2 = client.get(f'/v1/enterprise-assets/{asset["id"]}').json()
+    assert asset_after_v2['latest_version']['id'] == v2['id']
+    assert asset_after_v2['review_status'] == 'pending_review'
+    assert asset_after_v2['usable'] is False
+
+    # 历史 V1 字段允许确认留痕，但不同步主数据、不恢复可用。
+    old_edit = client.patch(
+        f'/v1/enterprise-asset-fields/{expires_v1["id"]}',
+        json={'status': 'confirmed', 'value': '2035-12-31'},
+    )
+    assert old_edit.status_code == 200, old_edit.text
+    assert old_edit.json()['field']['status'] == 'confirmed'
+    assert old_edit.json()['field']['value'] == '2035-12-31'
+    assert old_edit.json()['field']['is_current_version'] is False
+    assert old_edit.json()['field']['master_synced'] is False
+    assert old_edit.json()['field']['master_sync_blocked_reason']
+    after_old_edit = client.get(f'/v1/enterprise-assets/{asset["id"]}').json()
+    assert after_old_edit['expires_on'] == '2024-06-30'
+    assert after_old_edit['validity_status'] == 'expired'
+    assert after_old_edit['review_status'] == 'pending_review'
+    assert after_old_edit['usable'] is False
+    assert after_old_edit['latest_version']['id'] == v2['id']
+    assert (
+        after_old_edit['metadata']['master_field_sources']['expires_on']['asset_version_id']
+        == v1['id']
+    )
+
+    # 最新附件 V2 的确认字段才可同步主数据，并记录新的来源版本与字段 ID。
+    job2 = _start_parse(client, project_id, asset['id'], version_id=v2['id']).json()['job']
+    _run_job(job2['id'])
+    fields_v2 = client.get(f'/v1/enterprise-asset-versions/{v2["id"]}/fields').json()['fields']
+    expires_v2 = next(item for item in fields_v2 if item['field_key'] == 'expires_on')
+    confirmed_v2 = client.patch(
+        f'/v1/enterprise-asset-fields/{expires_v2["id"]}',
+        json={'status': 'confirmed', 'value': '2035-12-31'},
+    )
+    assert confirmed_v2.status_code == 200, confirmed_v2.text
+    assert confirmed_v2.json()['field']['master_synced'] is True
+    after_v2_confirm = client.get(f'/v1/enterprise-assets/{asset["id"]}').json()
+    assert after_v2_confirm['expires_on'] == '2035-12-31'
+    assert after_v2_confirm['validity_status'] == 'valid'
+    assert after_v2_confirm['review_status'] == 'pending_review'
+    assert after_v2_confirm['usable'] is False
+    source_v2 = after_v2_confirm['metadata']['master_field_sources']['expires_on']
+    assert source_v2['asset_version_id'] == v2['id']
+    assert source_v2['field_id'] == expires_v2['id']
+    # 重新审核通过后恢复可用。
+    approved = client.patch(
+        f'/v1/enterprise-assets/{asset["id"]}',
+        json={'status': 'active'},
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()['usable'] is True
+
+
 def test_asset_field_confirmation_requires_writer_and_worker_dispatch(monkeypatch):
     from bid_agent import worker
     from bid_agent.repositories import asset_parsing
@@ -480,7 +586,7 @@ def test_sqlite_v10_jobs_table_migrates_to_v11_preserving_rows(tmp_path, monkeyp
         assert not_null['document_version_id'] == 0
         row = conn.execute("SELECT id,kind,document_version_id,asset_version_id FROM jobs WHERE id='j_old'").fetchone()
         assert row == ('j_old', 'parse', 'dv_old', None)
-        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 13
+        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 14
         assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
 
 

@@ -560,7 +560,7 @@ def test_sqlite_v10_migration_is_idempotent_and_backfills_history(tmp_path, monk
     init_database(path)
     init_platform_schema(path)
     with sqlite3.connect(path) as conn:
-        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 13
+        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 14
         conn.execute("INSERT INTO users VALUES('local','__local__','disabled',1,'2026-12-16')")
         conn.execute(
             "INSERT INTO projects(id,project_name,created_at,updated_at) VALUES('prj','旧项目','2026-12-16','2026-12-16')"
@@ -607,6 +607,7 @@ def test_postgres_alembic_heads_match_schema_revision():
     assert revisions['b08_0003'] == 'b08_0002'
     assert revisions['b08_0004'] == 'b08_0003'
     assert revisions['b08_0005'] == 'b08_0004'
+    assert revisions['b08_0006'] == 'b08_0005'
 
 
 def test_get_section_state_reads_body_and_version_in_one_statement(client, monkeypatch):
@@ -1170,6 +1171,178 @@ def test_section_generation_recovers_after_worker_loss_without_duplicate_writes(
     assert '【待补充】' in client.get(
         f'/v1/bid-sections/{qualification["id"]}'
     ).json()['body_markdown']
+
+
+def _one_shot_evidence_hook(monkeypatch, section_id, hook):
+    original_collect = evidence_section.collect_evidence
+    fired = {'done': False}
+
+    def collect(project_id, user, *, bid, section):
+        if section['id'] == section_id and not fired['done']:
+            fired['done'] = True
+            hook()
+        return original_collect(project_id, user, bid=bid, section=section)
+
+    monkeypatch.setattr(evidence_section, 'collect_evidence', collect)
+    return fired
+
+
+def test_cancelled_job_cannot_write_section_after_generation(client, monkeypatch):
+    _project_id, _version_id, bid = _seed(client)
+    cover = _section(bid, 'cover')
+    created = _start_batch(client, bid['id'], body={'section_ids': [cover['id']]})
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+    claimed = jobs.claim_job(job['id'])
+    assert claimed is not None
+
+    def cancel_during_generation():
+        jobs.cancel_job(job['id'], USER)
+
+    fired = _one_shot_evidence_hook(monkeypatch, cover['id'], cancel_during_generation)
+    assert section_jobs.execute_job(job['id'], claimed['lease_token']) is False
+    assert fired['done'] is True
+    assert jobs.get_job(job['id'], USER)['status'] == 'cancelling'
+    section = client.get(f'/v1/bid-sections/{cover["id"]}').json()
+    assert section['body_markdown'] == ''
+    assert client.get(f'/v1/bid-sections/{cover["id"]}/versions').json()['versions'] == []
+
+
+def test_expired_lease_job_cannot_write_section_after_recovery(client, monkeypatch):
+    _project_id, _version_id, bid = _seed(client)
+    cover = _section(bid, 'cover')
+    created = _start_batch(client, bid['id'], body={'section_ids': [cover['id']]})
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+    claimed = jobs.claim_job(job['id'])
+    assert claimed is not None
+
+    def expire_and_recover():
+        with transaction(immediate=True) as conn:
+            conn.execute('UPDATE jobs SET lease_expires_at=0 WHERE id=?', (job['id'],))
+        assert jobs.recover_stale_jobs() >= 1
+
+    fired = _one_shot_evidence_hook(monkeypatch, cover['id'], expire_and_recover)
+    assert section_jobs.execute_job(job['id'], claimed['lease_token']) is False
+    assert fired['done'] is True
+    assert jobs.get_job(job['id'], USER)['status'] == 'queued'
+    section = client.get(f'/v1/bid-sections/{cover["id"]}').json()
+    assert section['body_markdown'] == ''
+    assert client.get(f'/v1/bid-sections/{cover["id"]}/versions').json()['versions'] == []
+
+
+def test_stale_worker_cannot_write_section_after_job_reclaimed(client, monkeypatch):
+    _project_id, _version_id, bid = _seed(client)
+    cover = _section(bid, 'cover')
+    created = _start_batch(client, bid['id'], body={'section_ids': [cover['id']]})
+    assert created.status_code == 202, created.text
+    job = created.json()['job']
+    claimed = jobs.claim_job(job['id'])
+    assert claimed is not None
+    reclaimed = {'token': None}
+
+    def expire_recover_and_reclaim():
+        with transaction(immediate=True) as conn:
+            conn.execute('UPDATE jobs SET lease_expires_at=0 WHERE id=?', (job['id'],))
+        assert jobs.recover_stale_jobs() >= 1
+        fresh = jobs.claim_job(job['id'])
+        assert fresh is not None
+        assert fresh['lease_token'] != claimed['lease_token']
+        reclaimed['token'] = fresh['lease_token']
+
+    fired = _one_shot_evidence_hook(monkeypatch, cover['id'], expire_recover_and_reclaim)
+    # 旧 Worker 返回生成结果：租约持有者已变化，必须拒绝写入。
+    assert section_jobs.execute_job(job['id'], claimed['lease_token']) is False
+    assert fired['done'] is True
+    assert reclaimed['token']
+    assert jobs.owned_job(job['id'], reclaimed['token']) is not None
+    assert client.get(f'/v1/bid-sections/{cover["id"]}').json()['body_markdown'] == ''
+    assert client.get(f'/v1/bid-sections/{cover["id"]}/versions').json()['versions'] == []
+
+    # 新租约持有者仍可正常完成该章节。
+    assert section_jobs.execute_job(job['id'], reclaimed['token']) is True
+    section = client.get(f'/v1/bid-sections/{cover["id"]}').json()
+    assert '【待补充】' in section['body_markdown']
+    versions = client.get(f'/v1/bid-sections/{cover["id"]}/versions').json()['versions']
+    assert len(versions) == 1
+    assert versions[0]['job_id'] == job['id']
+
+
+def test_row_matches_section_priority_and_title_ambiguity():
+    legacy = {'section_id': None, 'section_key': None, 'section_title': '技术方案'}
+    assert responses.row_matches_section(
+        legacy, section_id='s1', section_key='technical', title='技术方案', title_ambiguous=False,
+    )
+    assert not responses.row_matches_section(
+        legacy, section_id='s1', section_key='technical', title='技术方案', title_ambiguous=True,
+    )
+    assert not responses.row_matches_section(
+        legacy, section_id='s1', section_key='technical', title='售后技术方案', title_ambiguous=False,
+    )
+    # 已显式绑定其他章节的行只能按 section_id 精确匹配，相似标题不得命中。
+    bound_other = {'section_id': 's2', 'section_key': 'after_sales', 'section_title': '售后技术方案'}
+    assert not responses.row_matches_section(
+        bound_other, section_id='s1', section_key='technical', title='技术方案', title_ambiguous=False,
+    )
+    assert responses.row_matches_section(
+        bound_other, section_id='s2', section_key='technical', title='技术方案', title_ambiguous=True,
+    )
+
+
+def test_similar_section_titles_do_not_leak_bound_requirements(client):
+    project_id, _version_id, bid = _seed(client)
+    technical = _section(bid, 'technical')
+    other_title = f'售后{technical["title"]}'
+    with transaction(immediate=True) as conn:
+        conn.execute(
+            '''INSERT INTO bid_sections(
+                   id,bid_version_id,section_key,title,level,sort_order,
+                   body_markdown,updated_at,updated_by
+               ) VALUES(?,?,?,?,?,?,?,?,?)''',
+            (
+                'sec_after_sales', bid['id'], 'after_sales', other_title,
+                1, 99, '', now(), 'local',
+            ),
+        )
+    rebuilt = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    row = next(
+        item for item in rebuilt.json()['rows'] if item['requirement_category'] == 'technical'
+    )
+    moved = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'section_id': 'sec_after_sales'},
+    )
+    assert moved.status_code == 200, moved.text
+    assert moved.json()['row']['section_id'] == 'sec_after_sales'
+
+    refreshed = client.get(f'/v1/bid-versions/{bid["id"]}').json()
+    tech_section = next(item for item in refreshed['sections'] if item['id'] == technical['id'])
+    other_section = next(item for item in refreshed['sections'] if item['id'] == 'sec_after_sales')
+
+    first_evidence = evidence_section.collect_evidence(
+        project_id, USER, bid=refreshed, section=tech_section,
+    )
+    assert not any(
+        item['id'] == row['requirement_item_id'] for item in first_evidence['items']
+    )
+    second_evidence = evidence_section.collect_evidence(
+        project_id, USER, bid=refreshed, section=other_section,
+    )
+    assert any(item['id'] == row['requirement_item_id'] for item in second_evidence['items'])
+
+    first_rows = responses.list_for_section(
+        bid['id'], USER,
+        section_id=technical['id'],
+        section_key=technical['section_key'],
+        title=technical['title'],
+    )
+    assert all(item['requirement_item_id'] != row['requirement_item_id'] for item in first_rows)
+    second_rows = responses.list_for_section(
+        bid['id'], USER,
+        section_id='sec_after_sales', section_key='after_sales', title=other_title,
+    )
+    assert any(item['requirement_item_id'] == row['requirement_item_id'] for item in second_rows)
 
 
 def test_export_uses_current_section_body_not_history(client):

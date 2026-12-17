@@ -416,7 +416,7 @@ def _table_scoring_row(
             {'title': display_title, 'field_key': field_key}, None, ctx,
         )
         requirement_item_id = row_identity
-        review_status = 'draft'
+        review_status = 'conflict' if entry.get('identity_conflict') else 'draft'
     probe_item = {'title': display_title, 'raw_text': entry.get('criteria_raw') or ''}
     return _build_scoring_row(
         ctx,
@@ -482,7 +482,13 @@ def _expected_total_from_blocks(blocks: list[dict]) -> float | None:
     return None
 
 
-def _scoring_summary_extras(rows: list[dict], req_scoring: list[dict], ctx: dict) -> dict:
+def _scoring_summary_extras(
+    rows: list[dict],
+    req_scoring: list[dict],
+    ctx: dict,
+    *,
+    pending_matched_ids: set[str] | None = None,
+) -> dict:
     groups: dict[str, dict] = {}
     for row in rows:
         if row.get('source') != 'parsed_table':
@@ -520,6 +526,7 @@ def _scoring_summary_extras(rows: list[dict], req_scoring: list[dict], ctx: dict
         for row in rows
         if row.get('source') == 'parsed_table' and row.get('matched_requirement_item_id')
     }
+    matched_ids.update(pending_matched_ids or set())
     unmatched = [
         {
             'id': item['id'],
@@ -588,12 +595,43 @@ def scoring_analysis(bid_version_id: str, user: Principal) -> dict:
     else:
         rows = [_scoring_row(item, ctx) for item in req_scoring]
         source = 'requirements'
+    pending_rows = [row for row in rows if row.get('review_status') == 'conflict']
+    active_rows = [row for row in rows if row.get('review_status') != 'conflict']
+    rows = active_rows
     known_scores = [row['max_score'] for row in rows if row['max_score'] is not None]
     total_score = round(sum(known_scores), 2) if known_scores else 0
+    pending_scores = [
+        row['max_score'] for row in pending_rows if row['max_score'] is not None
+    ]
+    pending_total_score = round(sum(pending_scores), 2) if pending_scores else 0
+    estimated_total_score = round(total_score + pending_total_score, 2)
     by_gap: dict[str, int] = {}
     for row in rows:
         by_gap[row['gap_status']] = by_gap.get(row['gap_status'], 0) + 1
-    extras = _scoring_summary_extras(table_rows, req_scoring, ctx)
+    extras = _scoring_summary_extras(
+        rows,
+        req_scoring,
+        ctx,
+        pending_matched_ids={
+            row.get('matched_requirement_item_id')
+            for row in pending_rows
+            if row.get('matched_requirement_item_id')
+        },
+    )
+    if pending_rows:
+        pending_titles = '、'.join(
+            str(row.get('title') or '未命名') for row in pending_rows[:5]
+        )
+        extras['warnings'].append({
+            'code': 'scoring_identity_conflict_pending_review',
+            'count': len(pending_rows),
+            'items': [row.get('title') for row in pending_rows],
+            'pending_total_score': pending_total_score,
+            'message': (
+                f'有 {len(pending_rows)} 个评分项身份存在歧义（{pending_titles}），'
+                '已从目录／响应矩阵／成章排除，请人工确认或驳回后再生成'
+            ),
+        })
     rejected_items = _rejected_scoring_items(ctx)
     return {
         'bid_version_id': bid_version_id,
@@ -603,6 +641,13 @@ def scoring_analysis(bid_version_id: str, user: Principal) -> dict:
             'source': source,
             'total_items': len(rows),
             'total_score': total_score,
+            'estimated_total_score': estimated_total_score,
+            'confirmed_total_score': round(sum(
+                row['max_score'] for row in rows
+                if row.get('review_status') == 'confirmed' and row['max_score'] is not None
+            ), 2),
+            'pending_review_items': len(pending_rows),
+            'pending_review_total_score': pending_total_score,
             'items_with_score': len(known_scores),
             'covered_sections': sum(1 for row in rows if row['section_id']),
             'drafted_sections': sum(1 for row in rows if row['section_has_body']),
@@ -618,6 +663,7 @@ def scoring_analysis(bid_version_id: str, user: Principal) -> dict:
             'unmatched_requirement_scoring': len(extras['unmatched_requirement_scoring']),
         },
         'items': rows,
+        'pending_review_scoring': pending_rows,
         'unmatched_requirement_scoring': extras['unmatched_requirement_scoring'],
         'rejected_requirement_scoring': rejected_items,
     }

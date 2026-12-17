@@ -37,6 +37,7 @@ def test_docx_structure_has_toc_page_numbers_and_dark_cover():
     ]
     missing = [{
         'requirement_title': '★响应时间',
+        'requirement_category': 'technical',
         'is_mandatory': True,
         'response_status': 'uncovered',
         'materials': ['待映射响应章节'],
@@ -48,6 +49,7 @@ def test_docx_structure_has_toc_page_numbers_and_dark_cover():
         missing_materials=missing,
         matrix_rows=[{
             'requirement_title': '技术方案完整性',
+            'requirement_category': 'technical',
             'section_title': '技术方案',
             'response_status': 'drafted',
             'is_mandatory': True,
@@ -57,6 +59,7 @@ def test_docx_structure_has_toc_page_numbers_and_dark_cover():
     structure = inspect_docx_structure(content)
     assert structure['has_cover_marker']
     assert structure['has_toc']
+    assert structure['has_toc_field']
     assert structure['has_page_numbers']
     assert structure['has_missing_appendix']
     assert structure['heading_count'] >= 2
@@ -69,6 +72,68 @@ def test_docx_structure_has_toc_page_numbers_and_dark_cover():
     assert '缺失材料与待办清单' in text
 
 
+def test_full_export_contains_tables_toc_field_and_all_matrix_rows():
+    sections = [{
+        'section_key': 'technical',
+        'title': '技术方案',
+        'level': 1,
+        'sort_order': 0,
+        'body_markdown': '技术响应正文',
+    }]
+    matrix_rows = []
+    for index in range(1, 86):
+        if index == 1:
+            category = 'scoring'
+            title = '评分项：实施能力'
+        elif index % 2 == 0:
+            category = 'technical'
+            title = f'技术要求 {index}'
+        else:
+            category = 'commercial'
+            title = f'商务要求 {index}'
+        matrix_rows.append({
+            'requirement_title': title,
+            'requirement_category': category,
+            'requirement_raw_text': f'具体要求 {index}',
+            'requirement_value': '10分' if category == 'scoring' else '',
+            'section_title': '技术方案',
+            'response_status': 'drafted',
+            'response_summary': '已响应',
+            'is_mandatory': True,
+        })
+    content = build_bid_docx(
+        project_name='完整导出测试',
+        sections=sections,
+        matrix_rows=matrix_rows,
+        template_id='full',
+    )
+    structure = inspect_docx_structure(content)
+    assert structure['has_toc_field'] is True
+    # 评分索引表、商务偏离表、技术偏离表、响应矩阵摘要四张表。
+    assert structure['table_count'] >= 4
+
+    doc = Document(io.BytesIO(content))
+    text = '\n'.join(p.text for p in doc.paragraphs)
+    assert '评分索引表' in text
+    assert '商务偏离表' in text
+    assert '技术偏离表' in text
+    assert '响应矩阵摘要' in text
+    all_cells = [
+        cell.text
+        for table in doc.tables
+        for row in table.rows
+        for cell in row.cells
+    ]
+    # 超过旧 80 行截断上限的条目也必须进入导出结果。
+    assert any('商务要求 85' in cell for cell in all_cells)
+    assert any('技术要求 84' in cell for cell in all_cells)
+    matrix_table = next(
+        table for table in doc.tables
+        if [cell.text for cell in table.rows[0].cells][:3] == ['序号', '约束', '类别']
+    )
+    assert len(matrix_table.rows) == 1 + len(matrix_rows)
+
+
 def test_export_templates_api_and_template_export(client):
     # Lightweight API smoke: templates listing does not require a project.
     listed = client.get('/v1/export-templates')
@@ -77,3 +142,241 @@ def test_export_templates_api_and_template_export(client):
     assert payload['template_version']
     assert any(item['id'] == 'full' for item in payload['templates'])
     assert 'pdf_converter_available' in payload
+
+
+def test_markdown_body_is_rendered_to_word_and_internal_markers_removed():
+    sections = [{
+        'section_key': 'technical',
+        'title': '技术方案',
+        'level': 1,
+        'sort_order': 0,
+        'body_markdown': '\n'.join([
+            '# 技术方案',
+            '## 一、实施方案',
+            '**加粗重点**与普通文字',
+            '- 列表项一',
+            '- 列表项二',
+            '1. 编号项一',
+            '| 指标 | 响应 |',
+            '| --- | --- |',
+            '| 并发 | **100** |',
+            '<!-- page:12 -->',
+            '正文结尾 [[page:13]]',
+        ]),
+    }]
+    content = build_bid_docx(
+        project_name='Markdown 渲染测试',
+        sections=sections,
+        template_id='technical',
+    )
+    structure = inspect_docx_structure(content)
+    assert structure['has_toc_field'] is True
+    assert structure['placeholder_count'] == 0
+    assert structure['markdown_leak_count'] == 0
+    assert structure['table_count'] == 1
+
+    doc = Document(io.BytesIO(content))
+    texts = [paragraph.text for paragraph in doc.paragraphs]
+    combined = '\n'.join(texts)
+    assert '##' not in combined
+    assert '**' not in combined
+    assert '<!--' not in combined
+    assert 'page:12' not in combined
+    assert '[[page:13]]' not in combined
+    # 目录只保留真实 Word TOC 域，不再追加重复的静态章节清单。
+    assert sum(1 for text in texts if text.strip() == '技术方案') == 1
+    assert any(text.strip() == '一、实施方案' for text in texts)
+    bold_paragraph = next(paragraph for paragraph in doc.paragraphs if '加粗重点' in paragraph.text)
+    assert any(run.bold and '加粗重点' in run.text for run in bold_paragraph.runs)
+    bullet = next(paragraph for paragraph in doc.paragraphs if paragraph.text == '列表项一')
+    assert bullet.style.name.startswith('List Bullet')
+    numbered = next(paragraph for paragraph in doc.paragraphs if paragraph.text == '编号项一')
+    assert numbered.style.name.startswith('List Number')
+    assert len(doc.tables) == 1
+    assert [cell.text for cell in doc.tables[0].rows[0].cells] == ['指标', '响应']
+    assert [cell.text for cell in doc.tables[0].rows[1].cells] == ['并发', '100']
+    assert doc.tables[0].rows[1].cells[1].paragraphs[0].runs[0].bold is True
+
+
+def test_deviation_tables_use_explicit_fields_and_subvolume_scope():
+    sections = [
+        {'section_key': 'technical', 'title': '技术方案', 'level': 1, 'sort_order': 1, 'body_markdown': ''},
+        {'section_key': 'score_1', 'title': '技术评分项', 'level': 2, 'sort_order': 2, 'body_markdown': ''},
+        {'section_key': 'commercial', 'title': '商务响应', 'level': 1, 'sort_order': 3, 'body_markdown': ''},
+        {'section_key': 'score_2', 'title': '商务评分项', 'level': 2, 'sort_order': 4, 'body_markdown': ''},
+        {'section_key': 'pricing', 'title': '报价文件', 'level': 1, 'sort_order': 5, 'body_markdown': ''},
+    ]
+    matrix_rows = [
+        {
+            'requirement_category': 'technical',
+            'requirement_title': '技术要求A',
+            'requirement_raw_text': '系统可用性不低于99.9%',
+            'requirement_value': '',
+            'section_key': 'technical',
+            'section_title': '技术方案',
+            'response_status': 'waived',
+            'response_summary': '响应摘要不应替代偏离结论',
+            'notes': '内部备注：无法满足，报价为12345元，状态为豁免',
+            'deviation_status': 'pending_review',
+            'deviation_description': '',
+            'is_mandatory': True,
+        },
+        {
+            'requirement_category': 'technical',
+            'requirement_title': '技术要求B',
+            'requirement_raw_text': '交付周期不超过30日',
+            'requirement_value': '',
+            'section_key': 'technical',
+            'section_title': '技术方案',
+            'response_status': 'responded',
+            'response_summary': '',
+            'notes': '内部核价未结束，有负偏离',
+            'deviation_status': 'negative',
+            'deviation_description': '交付周期晚5个工作日，负偏离',
+            'deviation_confirmed_by': 'u_reviewer',
+            'is_mandatory': True,
+        },
+        {
+            'requirement_category': 'commercial',
+            'requirement_title': '商务要求A',
+            'requirement_raw_text': '报价最高限价100万元',
+            'requirement_value': '',
+            'section_key': 'commercial',
+            'section_title': '商务响应',
+            'response_status': 'responded',
+            'response_summary': '已按商务要求响应',
+            'notes': '内部报价核价12345元，不对外',
+            'deviation_status': 'pending_review',
+            'deviation_description': '',
+            'is_mandatory': True,
+        },
+        {
+            'requirement_category': 'qualification',
+            'requirement_title': '资格要求A',
+            'requirement_raw_text': '具备独立法人资格',
+            'requirement_value': '',
+            'section_key': 'commercial',
+            'section_title': '商务响应',
+            'response_status': 'responded',
+            'notes': '内部资格备注不应导出',
+            'deviation_status': 'no_deviation',
+            'deviation_description': '已提供营业执照，无偏离',
+            'is_mandatory': True,
+        },
+        {
+            'requirement_category': 'scoring',
+            'requirement_title': '技术评分A',
+            'requirement_raw_text': '技术评分标准A',
+            'requirement_value': '5分',
+            'section_key': 'score_1',
+            'section_title': '技术评分项',
+            'response_status': 'drafted',
+            'deviation_status': 'pending_review',
+        },
+        {
+            'requirement_category': 'scoring',
+            'requirement_title': '商务评分B',
+            'requirement_raw_text': '商务评分标准B',
+            'requirement_value': '10分',
+            'section_key': 'score_2',
+            'section_title': '商务评分项',
+            'response_status': 'drafted',
+            'deviation_status': 'pending_review',
+        },
+    ]
+    technical = build_bid_docx(
+        project_name='分册隔离测试',
+        sections=sections,
+        matrix_rows=matrix_rows,
+        template_id='technical',
+    )
+    technical_doc = Document(io.BytesIO(technical))
+    technical_text = '\n'.join(p.text for p in technical_doc.paragraphs)
+    technical_cells = [
+        cell.text
+        for table in technical_doc.tables
+        for row in table.rows
+        for cell in row.cells
+    ]
+    technical_all = '\n'.join([technical_text, *technical_cells])
+    assert '技术偏离表' in technical_text
+    assert '商务偏离表' not in technical_text
+    assert '技术评分A' in technical_all
+    assert '商务评分B' not in technical_all
+    assert '报价最高限价100万元' not in technical_all
+    assert '内部报价核价12345元' not in technical_all
+    assert '内部备注：无法满足' not in technical_all
+    assert '内部核价未结束' not in technical_all
+    assert '报价为12345元' not in technical_all
+    deviation_table = next(
+        table for table in technical_doc.tables
+        if table.rows[0].cells[0].text == '序号'
+        and [cell.text for cell in table.rows[0].cells][4:6] == ['响应状态', '偏离状态']
+    )
+    assert [cell.text for cell in deviation_table.rows[0].cells] == [
+        '序号', '招标要求', '具体内容', '响应章节', '响应状态', '偏离状态', '偏离说明',
+    ]
+    technical_row_a = deviation_table.rows[1].cells
+    assert technical_row_a[4].text == '豁免'
+    assert technical_row_a[5].text == '待核对'
+    assert technical_row_a[6].text == '待核对'
+    assert '无偏离' not in [cell.text for cell in technical_row_a]
+    technical_row_b = deviation_table.rows[2].cells
+    assert technical_row_b[4].text == '已响应'
+    assert technical_row_b[5].text == '负偏离'
+    assert technical_row_b[6].text == '交付周期晚5个工作日，负偏离'
+
+    commercial = build_bid_docx(
+        project_name='分册隔离测试',
+        sections=sections,
+        matrix_rows=matrix_rows,
+        template_id='commercial',
+    )
+    commercial_doc = Document(io.BytesIO(commercial))
+    commercial_text = '\n'.join(p.text for p in commercial_doc.paragraphs)
+    commercial_cells = [
+        cell.text
+        for table in commercial_doc.tables
+        for row in table.rows
+        for cell in row.cells
+    ]
+    commercial_all = '\n'.join([commercial_text, *commercial_cells])
+    assert '商务偏离表' in commercial_text
+    assert '技术偏离表' not in commercial_text
+    assert '资格与废标偏离表' in commercial_text
+    assert '资格要求A' in commercial_all
+    assert '内部资格备注不应导出' not in commercial_all
+    assert '具备独立法人资格' not in technical_all
+    assert '内部资格备注不应导出' not in technical_all
+    assert '报价最高限价100万元' in commercial_all
+    assert '内部报价核价12345元' not in commercial_all
+    assert '商务评分B' in commercial_all
+    assert '技术评分A' not in commercial_all
+    assert '交付周期晚5个工作日' not in commercial_all
+    assert '内部核价未结束' not in commercial_all
+    assert '系统可用性不低于99.9%' not in commercial_all
+
+    full = build_bid_docx(
+        project_name='分册隔离测试',
+        sections=sections,
+        matrix_rows=matrix_rows,
+        template_id='full',
+    )
+    full_doc = Document(io.BytesIO(full))
+    full_text = '\n'.join(p.text for p in full_doc.paragraphs)
+    full_cells = [
+        cell.text
+        for table in full_doc.tables
+        for row in table.rows
+        for cell in row.cells
+    ]
+    full_all = '\n'.join([full_text, *full_cells])
+    assert '商务偏离表' in full_text
+    assert '技术偏离表' in full_text
+    assert '资格与废标偏离表' in full_text
+    assert '报价最高限价100万元' in full_all
+    assert '系统可用性不低于99.9%' in full_all
+    assert '具备独立法人资格' in full_all
+    assert '内部备注' not in full_all
+    assert '内部核价未结束' not in full_all
+    assert '内部报价核价12345元' not in full_all

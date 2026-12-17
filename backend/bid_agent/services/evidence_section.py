@@ -86,6 +86,7 @@ def generate_from_evidence(
     allowed_human_finalized_snapshots: tuple[dict, ...] = (),
     planned_response_snapshots: tuple[dict, ...] | None = None,
     expected_version: int | None = None,
+    lease_token: str | None = None,
 ) -> dict:
     current, snapshot_version = bids.get_section_state(section_id, user)
     if expected_version is not None and snapshot_version != int(expected_version):
@@ -115,6 +116,7 @@ def generate_from_evidence(
         allowed_human_finalized_ids=allowed_human_finalized_ids,
         allowed_human_finalized_snapshots=allowed_human_finalized_snapshots,
         planned_response_snapshots=planned_response_snapshots,
+        lease_token=lease_token,
     )
     return {
         **saved,
@@ -127,6 +129,19 @@ def generate_from_evidence(
         },
         'evidence': evidence,
     }
+
+
+def _section_title_ambiguous(bid: dict, title: str) -> bool:
+    normalized = responses.normalize_section_title(title)
+    if not normalized:
+        return True
+    titles = [
+        responses.normalize_section_title(item.get('title'))
+        for item in (bid.get('sections') or [])
+    ]
+    if not titles:
+        return True
+    return titles.count(normalized) != 1
 
 
 def collect_evidence(project_id: str, user: Principal, *, bid: dict, section: dict) -> dict:
@@ -145,14 +160,16 @@ def collect_evidence(project_id: str, user: Principal, *, bid: dict, section: di
     except Exception:  # noqa: BLE001
         matrix_rows = []
     section_group = group_from_title(title)
+    title_ambiguous = _section_title_ambiguous(bid, title)
     linked = []
     for row in matrix_rows:
-        matches = (
-            row.get('section_id') == section_id
-            or (section_key and row.get('section_key') == section_key)
-            or (title and title in (row.get('section_title') or ''))
-        )
-        if not matches:
+        if not responses.row_matches_section(
+            row,
+            section_id=section_id,
+            section_key=section_key,
+            title=title,
+            title_ambiguous=title_ambiguous,
+        ):
             continue
         # Historical rows stay in the matrix for audit, but rejected/conflict
         # requirements must not become current generation evidence.
@@ -175,6 +192,9 @@ def collect_evidence(project_id: str, user: Principal, *, bid: dict, section: di
         ]
         version_id = bid.get('document_version_id')
         if version_id and req_ids:
+            bound_sections = responses.section_ids_for_requirements(
+                bid['id'], user, req_ids,
+            )
             extractor = requirement_repo.latest_extractor_version(version_id, user)
             items = requirement_repo.list_for_version(
                 version_id, user, extractor_version=extractor,
@@ -185,6 +205,11 @@ def collect_evidence(project_id: str, user: Principal, *, bid: dict, section: di
                 if req_id in seen_req_ids:
                     continue
                 seen_req_ids.add(req_id)
+                bound_section_id = bound_sections.get(req_id)
+                if bound_section_id and bound_section_id != section_id:
+                    # Human-confirmed link to another section: the title search must not
+                    # pull it into this chapter. Auto links stay advisory.
+                    continue
                 item = by_id.get(req_id)
                 if not item or not is_active_for_generation(item):
                     continue

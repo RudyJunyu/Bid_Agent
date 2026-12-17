@@ -154,6 +154,8 @@ const requests = [];
 let failNextPatch = false;
 let holdNextPatch = false;
 let pendingPatchRelease = null;
+let holdNextMatrixGet = false;
+let pendingMatrixGetRelease = null;
 let afterPatchHook = null;
 let handler = (pathname, method) => {
   if (pathname === "/auth/status") return { enabled: false, oidc: false };
@@ -181,6 +183,17 @@ globalThis.fetch = async (url, options = {}) => {
   if (method === "PATCH" && holdNextPatch) {
     holdNextPatch = false;
     await new Promise((resolve) => { pendingPatchRelease = resolve; });
+  }
+  if (method === "GET" && holdNextMatrixGet && pathname.endsWith("/response-matrix")) {
+    holdNextMatrixGet = false;
+    // 立即按当前服务端数据生成响应并挂起，模拟旧刷新读取旧值后延迟返回。
+    const stalePayload = await handler(pathname, method, body);
+    await new Promise((resolve) => { pendingMatrixGetRelease = resolve; });
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(stalePayload),
+    };
   }
   const payload = await handler(pathname, method, body);
   if (method === "PATCH" && afterPatchHook) {
@@ -295,6 +308,8 @@ try {
       else if (body.section_id !== undefined) row.section_id = body.section_id;
       if (body.response_summary !== undefined) row.response_summary = body.response_summary;
       if (body.notes !== undefined) row.notes = body.notes;
+      if (body.deviation_status !== undefined) row.deviation_status = body.deviation_status;
+      if (body.deviation_description !== undefined) row.deviation_description = body.deviation_description;
       return { row: clone(row), summary: { total: rowsByBid[bid].length } };
     }
     throw new Error(`未预期的请求 ${method} ${pathname}`);
@@ -517,7 +532,104 @@ try {
   assert.equal(rowsByBid.A.find((item) => item.id === "A2").notes, "second");
   assert.equal(textareas(cardFor("A2价格"))[1].value, "second");
 
+  // 4e) 刷新矩阵 GET 乱序：保存成功后此前发出的旧刷新最后返回，不得把界面覆盖回旧值。
+  const staleServerA2 = rowsByBid.A.find((item) => item.id === "A2");
+  assert.equal(staleServerA2.notes, "second");
+  holdNextMatrixGet = true;
+  const staleRefresh = loadMatrix(true, "p1", "A");
+  for (let attempt = 0; attempt < 50 && !pendingMatrixGetRelease; attempt += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.ok(pendingMatrixGetRelease, "旧矩阵刷新 GET 应处于挂起状态");
+  input(textareas(cardFor("A2价格"))[1], "fresh-1");
+  await saveButton(cardFor("A2价格")).click();
+  assert.equal(staleServerA2.notes, "fresh-1");
+  assert.equal(textareas(cardFor("A2价格"))[1].value, "fresh-1");
+  input(textareas(cardFor("A2价格"))[1], "fresh-2");
+  await saveButton(cardFor("A2价格")).click();
+  assert.equal(staleServerA2.notes, "fresh-2");
+  assert.equal(textareas(cardFor("A2价格"))[1].value, "fresh-2");
+  const releaseStaleMatrixGet = pendingMatrixGetRelease;
+  pendingMatrixGetRelease = null;
+  releaseStaleMatrixGet();
+  await staleRefresh;
+  assert.equal(textareas(cardFor("A2价格"))[1].value, "fresh-2");
+  assert.equal(matrixDrafts.get("p1", "A", "A2"), null);
+
+  // 4f) 三方合并：本地保留旧基准草稿，刷新时同字段服务器也变化必须提示冲突并阻断保存；
+  // 用户明确选择「采用服务器」或「保留本地」后才更新保存基准。
+  const conflictServerA3 = rowsByBid.A.find((item) => item.id === "A3");
+  // 清除此前测试遗留的 A3 本地草稿，再从服务端 v1 开始编辑。
+  input(textareas(cardFor("A3服务"))[1], "");
+  conflictServerA3.updated_at = "v1";
+  assert.equal(conflictServerA3.notes, "");
+  await loadMatrix(true, "p1", "A");
+  input(textareas(cardFor("A3服务"))[1], "local draft");
+  const entryBeforeConflict = matrixDrafts.getEntry("p1", "A", "A3");
+  assert.equal(entryBeforeConflict.baseUpdatedAt, "v1");
+  assert.equal(entryBeforeConflict.baseValues.notes, "");
+  conflictServerA3.notes = "server v2";
+  conflictServerA3.updated_at = "v2";
+  await loadMatrix(true, "p1", "A");
+  const conflictedCard = cardFor("A3服务");
+  assert.equal(textareas(conflictedCard)[1].value, "local draft");
+  assert.equal(saveButton(conflictedCard).disabled, true);
+  assert.deepEqual(matrixDrafts.conflicts("p1", "A", "A3").notes, {
+    local: "local draft",
+    server: "server v2",
+  });
+  const beforeConflictSave = patchRequests().length;
+  await saveButton(conflictedCard).click();
+  assert.equal(patchRequests().length, beforeConflictSave);
+  assert.match(byId("notice").textContent, /同字段冲突/);
+  const conflictButtons = (card) => descendants(card, (node) => node.tagName === "BUTTON");
+  const useServerButton = conflictButtons(conflictedCard).find((node) => node.textContent === "采用服务器");
+  assert.ok(useServerButton, "应提供采用服务器按钮");
+  useServerButton.click();
+  assert.equal(textareas(cardFor("A3服务"))[1].value, "server v2");
+  assert.equal(matrixDrafts.get("p1", "A", "A3"), null);
+  assert.equal(saveButton(cardFor("A3服务")).disabled, false);
+
+  input(textareas(cardFor("A3服务"))[1], "local v2");
+  conflictServerA3.notes = "server v3";
+  conflictServerA3.updated_at = "v3";
+  await loadMatrix(true, "p1", "A");
+  const conflictedCard2 = cardFor("A3服务");
+  assert.equal(textareas(conflictedCard2)[1].value, "local v2");
+  assert.equal(saveButton(conflictedCard2).disabled, true);
+  const keepLocalButton = conflictButtons(conflictedCard2).find((node) => node.textContent === "保留本地");
+  assert.ok(keepLocalButton, "应提供保留本地按钮");
+  keepLocalButton.click();
+  const resolvedCard = cardFor("A3服务");
+  assert.equal(textareas(resolvedCard)[1].value, "local v2");
+  assert.equal(saveButton(resolvedCard).disabled, false);
+  const resolvedEntry = matrixDrafts.getEntry("p1", "A", "A3");
+  assert.equal(resolvedEntry.baseUpdatedAt, "v3");
+  assert.equal(resolvedEntry.serverValues.notes, "server v3");
+  await saveButton(resolvedCard).click();
+  assert.deepEqual(patchRequests().at(-1).body, {
+    notes: "local v2",
+    expected_updated_at: "v3",
+  });
+  assert.equal(conflictServerA3.notes, "local v2");
+
+  // 4g) 偏离状态与对外偏离说明独立提交，内部备注不出现在偏离字段中。
+  const deviationCard = cardFor("A2价格");
+  const deviationSelects = descendants(deviationCard, (node) => node.tagName === "SELECT");
+  assert.equal(deviationSelects.length, 3);
+  deviationSelects[2].value = "negative";
+  deviationSelects[2].dispatch("change");
+  input(textareas(deviationCard)[2], "交付周期晚5个工作日，负偏离");
+  await saveButton(deviationCard).click();
+  assert.equal(patchRequests().at(-1).body.deviation_status, "negative");
+  assert.equal(
+    patchRequests().at(-1).body.deviation_description,
+    "交付周期晚5个工作日，负偏离",
+  );
+  assert.equal(rowsByBid.A.find((item) => item.id === "A2").deviation_status, "negative");
+
   // 5) 未保存草稿随版本隔离：切走保留提示，切回恢复输入。
+  input(textareas(cardFor("A3服务"))[1], "three");
   const beforeSwitch = requests.length;
   await selectBidVersion("B");
   assert.equal(state.selectedBidId, "B");

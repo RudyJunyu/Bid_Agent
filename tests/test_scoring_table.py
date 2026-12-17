@@ -4,6 +4,7 @@ from bid_agent.services.scoring_table import (
     parse_tiers,
     scoring_items_from_blocks,
 )
+from bid_agent.services.scoring_requirements import scoring_field_key
 
 
 def _table(text, *, bid="b1", page="39", path=("第四章 评标办法（综合评分法）", "2.2")):
@@ -156,3 +157,68 @@ def test_tiers_and_proofs():
     assert proofs and "证书" in proofs[0]
     fallback = extract_proof_requirements("类似项目业绩合同")
     assert fallback
+
+
+def test_same_title_in_different_dimensions_stays_distinct():
+    table = "\n".join([
+        "| 评分维度 | 评分项 | 分值 | 评分标准 |",
+        "| --- | --- | --- | --- |",
+        "| 履约能力 | 业绩 | 5 | 企业业绩 |",
+        "| 服务 | 业绩 | 10 | 项目经理个人业绩 |",
+    ])
+    items = scoring_items_from_blocks([_table(table)])
+    assert [
+        (item["dimension"], item["title"], item["max_score"], item["criteria_raw"])
+        for item in items
+    ] == [
+        ("履约能力", "业绩", 5.0, "企业业绩"),
+        ("服务", "业绩", 10.0, "项目经理个人业绩"),
+    ]
+    assert sum(item["max_score"] for item in items) == 15
+    assert len({scoring_field_key(item) for item in items}) == 2
+    assert not any(item["identity_conflict"] for item in items)
+
+
+def test_ambiguous_same_identity_items_are_kept_and_flagged():
+    table = "\n".join([
+        "| 评分维度 | 评分项 | 分值 | 评分标准 |",
+        "| --- | --- | --- | --- |",
+        "| 履约能力 | 业绩 | 5 | 企业类似项目业绩 |",
+        "| 履约能力 | 业绩 | 10 | 项目经理个人业绩 |",
+    ])
+    items = scoring_items_from_blocks([_table(table)])
+    assert [(item["max_score"], item["criteria_raw"]) for item in items] == [
+        (5.0, "企业类似项目业绩"),
+        (10.0, "项目经理个人业绩"),
+    ]
+    assert [item["occurrence"] for item in items] == [1, 2]
+    assert all(item["identity_conflict"] for item in items)
+    assert all(item["review_note"] for item in items)
+    assert len({scoring_field_key(item) for item in items}) == 2
+
+
+def test_repeated_identical_scoring_row_is_merged():
+    table = "\n".join([
+        "| 评分维度 | 评分项 | 分值 | 评分标准 |",
+        "| --- | --- | --- | --- |",
+        "| 服务 | 业绩 | 10 | 项目经理个人业绩 |",
+        "| 服务 | 业绩 | 10 | 项目经理个人业绩 |",
+    ])
+    items = scoring_items_from_blocks([_table(table)])
+    assert [(item["title"], item["max_score"]) for item in items] == [("业绩", 10.0)]
+    assert not items[0]["identity_conflict"]
+
+
+def test_clause_number_keeps_same_title_items_apart():
+    table = "\n".join([
+        "| 条款号 | 评分因素 | 评分标准 | 分值 |",
+        "| --- | --- | --- | --- |",
+        "| 2.2.2.3 | 业绩 | 企业业绩每提供1个得5分 | 5 |",
+        "| 2.2.2.4 | 业绩 | 项目经理业绩每提供1个得5分 | 5 |",
+    ])
+    items = scoring_items_from_blocks([_table(table)])
+    assert [(item["clause"], item["criteria_raw"]) for item in items] == [
+        ("2.2.2.3", "企业业绩每提供1个得5分"),
+        ("2.2.2.4", "项目经理业绩每提供1个得5分"),
+    ]
+    assert len({scoring_field_key(item) for item in items}) == 2

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-TEMPLATE_VERSION = 'export-template-v1'
+TEMPLATE_VERSION = 'export-template-v2'
 
 TEMPLATES: dict[str, dict[str, Any]] = {
     'full': {
@@ -14,7 +14,14 @@ TEMPLATES: dict[str, dict[str, Any]] = {
         'include_page_numbers': True,
         'include_matrix_appendix': True,
         'include_missing_appendix': True,
+        'include_deviation_tables': True,
+        'include_scoring_index': True,
         'section_keys': None,  # all
+        'matrix_categories': None,
+        'deviation_categories': (
+            'qualification', 'commercial', 'pricing', 'technical', 'rejection',
+        ),
+        'scoring_index_scoped': False,
         'dark_bid': False,
     },
     'technical': {
@@ -25,8 +32,13 @@ TEMPLATES: dict[str, dict[str, Any]] = {
         'include_page_numbers': True,
         'include_matrix_appendix': True,
         'include_missing_appendix': True,
+        'include_deviation_tables': True,
+        'include_scoring_index': True,
         'section_keys': {'cover', 'technical', 'other'},
         'section_key_prefixes': ('score_',),
+        'matrix_categories': {'technical', 'scoring'},
+        'deviation_categories': ('technical',),
+        'scoring_index_scoped': True,
         'dark_bid': False,
     },
     'commercial': {
@@ -37,8 +49,13 @@ TEMPLATES: dict[str, dict[str, Any]] = {
         'include_page_numbers': True,
         'include_matrix_appendix': True,
         'include_missing_appendix': True,
+        'include_deviation_tables': True,
+        'include_scoring_index': True,
         'section_keys': {'cover', 'qualification', 'commercial', 'pricing', 'other'},
-        'section_key_prefixes': (),
+        'section_key_prefixes': ('score_',),
+        'matrix_categories': {'qualification', 'commercial', 'pricing', 'rejection', 'scoring'},
+        'deviation_categories': ('qualification', 'commercial', 'pricing', 'rejection'),
+        'scoring_index_scoped': True,
         'dark_bid': False,
     },
     'dark_technical': {
@@ -49,8 +66,13 @@ TEMPLATES: dict[str, dict[str, Any]] = {
         'include_page_numbers': True,
         'include_matrix_appendix': False,
         'include_missing_appendix': True,
+        'include_deviation_tables': False,
+        'include_scoring_index': False,
         'section_keys': {'cover', 'technical', 'other'},
         'section_key_prefixes': ('score_',),
+        'matrix_categories': {'technical', 'scoring'},
+        'deviation_categories': (),
+        'scoring_index_scoped': True,
         'dark_bid': True,
     },
 }
@@ -84,16 +106,29 @@ def get_template(template_id: str | None) -> dict[str, Any]:
 
 
 def filter_sections(sections: list[dict], template: dict[str, Any]) -> list[dict]:
+    """Filter sections by template scope, attaching scoring children to parents.
+
+    ``score_*`` children do not encode their parent chapter in the key, so they
+    follow the most recent top-level chapter (sections arrive in sort order).
+    This keeps commercial scoring sections out of the technical volume and vice
+    versa.
+    """
     allowed = template.get('section_keys')
     prefixes = tuple(template.get('section_key_prefixes') or ())
     if allowed is None:
         return list(sections)
     result = []
-    for section in sections:
+    current_parent = ''
+    for section in sorted(
+        sections,
+        key=lambda item: int(item.get('sort_order') or 0),
+    ):
         key = str(section.get('section_key') or '')
-        if key in allowed or any(key.startswith(prefix) for prefix in prefixes):
+        level = int(section.get('level') or 1)
+        if level == 1 and key:
+            current_parent = key
+        if key in allowed:
             result.append(section)
-        elif int(section.get('level') or 1) == 1 and key in allowed:
+        elif any(key.startswith(prefix) for prefix in prefixes) and current_parent in allowed:
             result.append(section)
-    # Keep scoring children whose parent technical is included even if prefix missed.
     return result

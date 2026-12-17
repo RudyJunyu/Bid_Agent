@@ -201,7 +201,10 @@ def update_row(
     response_summary: str | None = None,
     missing_materials: list[str] | None = None,
     notes: str | None = None,
+    deviation_status: str | None = None,
+    deviation_description: str | None = None,
     is_mandatory: bool | None = None,
+    expected_updated_at: str | None = None,
 ) -> dict:
     row = responses.get_response(response_id, user)
     derived_status = None
@@ -253,9 +256,12 @@ def update_row(
         response_summary=response_summary,
         missing_materials=missing_materials,
         notes=notes,
+        deviation_status=deviation_status,
+        deviation_description=deviation_description,
         is_mandatory=is_mandatory,
         derived_status=derived_status,
         derived_missing_materials=derived_missing,
+        expected_updated_at=expected_updated_at,
     )
     summary = matrix_payload(row['bid_version_id'], user)['summary']
     return {'row': row, 'summary': summary}

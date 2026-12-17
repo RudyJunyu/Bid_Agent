@@ -1,6 +1,7 @@
 """B10 retrieval eval + B12 evidence-constrained section generation."""
 import io
 
+import pytest
 from docx import Document
 
 from bid_agent.core.identity import Principal
@@ -214,3 +215,36 @@ def test_generate_section_from_evidence_uses_evidence_without_boilerplate_placeh
     assert '不作推断或编造' in body
     assert '待补充清单' not in body
     assert generated.json()['evidence_summary']['pending_placeholders'] == 0
+
+
+@pytest.mark.parametrize(
+    'model_output',
+    ['', '   \n\t ', '```markdown\n```', '## 技术方案', '# 技术方案\n### 响应说明',
+     '**', '---\n***', '【待补充】', '## 技术方案\n\n【待补充】\n- 【待补充】'],
+)
+def test_draft_section_with_llm_rejects_empty_or_markup_only_output(model_output):
+    from bid_agent.services import evidence_section
+
+    class EmptyLLM:
+        def think(self, messages, **kwargs):
+            return model_output
+
+    with pytest.raises(ValueError, match='空内容或无效正文'):
+        evidence_section.draft_section_with_llm(
+            '技术方案',
+            {'items': [], 'assets': []},
+            EmptyLLM(),
+        )
+
+
+def test_draft_section_with_llm_accepts_substantive_output():
+    from bid_agent.services import evidence_section
+
+    class GoodLLM:
+        def think(self, messages, **kwargs):
+            return '## 技术方案\n\n我们提供 7×24 小时运维值班服务。'
+
+    body = evidence_section.draft_section_with_llm(
+        '技术方案', {'items': [], 'assets': []}, GoodLLM(),
+    )
+    assert '7×24 小时运维值班服务' in body

@@ -73,6 +73,34 @@ def validate_export(
     return bid
 
 
+def _collect_dark_identity_terms(project_id: str, user: Principal, bidder_name: str) -> list[str]:
+    """Gather bidder and asset identity terms hidden by dark-bid templates.
+
+    Includes disabled/expired project assets and the whole organization library:
+    historical chapters may still mention assets no longer usable or linked.
+    """
+    terms: list[str] = []
+
+    def add(value) -> None:
+        text = str(value or '').strip()
+        if len(text) >= 2 and text not in terms:
+            terms.append(text)
+
+    add(bidder_name)
+    try:
+        project_assets = asset_repo.list_for_project(project_id, user, usable_only=False)
+    except Exception:  # noqa: BLE001 — fall back to explicit bidder name only
+        project_assets = []
+    try:
+        org_assets = asset_repo.list_assets(user, limit=500)
+    except Exception:  # noqa: BLE001
+        org_assets = []
+    for asset in [*project_assets, *org_assets]:
+        add(asset.get('subject_name'))
+        add(asset.get('certificate_no'))
+    return terms
+
+
 def export_docx(
     project_id: str,
     user: Principal,
@@ -107,16 +135,9 @@ def export_docx(
     )
     missing = matrix.get('missing_materials') or []
     matrix_rows = matrix.get('rows') or []
-    dark_identity_terms: list[str] = []
+    dark_identity_terms = []
     if template.get('dark_bid'):
-        for value in (bidder_name,):
-            if str(value or '').strip():
-                dark_identity_terms.append(str(value).strip())
-        for asset in asset_repo.list_for_project(project_id, user, usable_only=True):
-            for field in ('subject_name', 'certificate_no'):
-                value = str(asset.get(field) or '').strip()
-                if value and value not in dark_identity_terms:
-                    dark_identity_terms.append(value)
+        dark_identity_terms = _collect_dark_identity_terms(project_id, user, bidder_name)
 
     content = build_bid_docx(
         project_name=bid.get('title') or '投标文件',
@@ -129,6 +150,10 @@ def export_docx(
         identity_terms=dark_identity_terms,
     )
     structure = inspect_docx_structure(content, forbidden_terms=dark_identity_terms)
+    if template.get('dark_bid') and structure.get('identity_leak_count', 0) > 0:
+        raise ValueError(
+            f'暗标导出检测到投标人身份信息泄漏（{structure["identity_leak_count"]} 处），已阻断导出'
+        )
     checklist = {
         'template_id': template['id'],
         'template_version': template['template_version'],

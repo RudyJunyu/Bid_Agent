@@ -1,6 +1,7 @@
 """Stage gates, scoring outline, compliance review, and DOCX export."""
 import io
 
+import pytest
 from docx import Document
 
 from bid_agent.core.identity import Principal
@@ -973,3 +974,35 @@ def test_export_renders_from_validated_snapshot_despite_concurrent_score_change(
     assert '20分' in rendered
     assert '77分' not in rendered
     assert result['checklist']['matrix_rows'] > 0
+
+
+def test_dark_export_blocks_when_identity_leak_remains(client, monkeypatch):
+    from bid_agent.infrastructure.docx_export import build_bid_docx as real_build_bid_docx
+    from bid_agent.services import bid_export
+
+    project_id, _version_id, bid_id, _run_id, _rows = _prepare_approved_bid(client)
+    leaky_content = real_build_bid_docx(
+        project_name='暗标阻断测试',
+        sections=[{
+            'section_key': 'technical',
+            'title': '技术方案',
+            'level': 1,
+            'sort_order': 0,
+            'body_markdown': '联系单位：示例科技有限公司',
+        }],
+        cover={'title': '暗标阻断测试', 'bidder_name': '示例科技有限公司'},
+        template_id='full',
+    )
+    before = client.get(f'/v1/projects/{project_id}/exports').json()['exports']
+    monkeypatch.setattr(bid_export, 'build_bid_docx', lambda **kwargs: leaky_content)
+    user = Principal('local', '__local__', True)
+    with pytest.raises(ValueError, match='暗标导出检测到投标人身份信息泄漏'):
+        bid_export.export_docx(
+            project_id,
+            user,
+            bid_version_id=bid_id,
+            template_id='dark_technical',
+            bidder_name='示例科技有限公司',
+        )
+    after = client.get(f'/v1/projects/{project_id}/exports').json()['exports']
+    assert len(after) == len(before)

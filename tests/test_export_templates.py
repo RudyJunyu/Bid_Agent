@@ -1,5 +1,6 @@
 """B14 export templates and DOCX structure checklist."""
 import io
+import re
 
 from docx import Document
 
@@ -528,7 +529,10 @@ def test_export_tables_strip_internal_html_comments_and_page_markers():
     matrix_rows = [{
         'requirement_title': '技术参数 <!-- page:3 -->',
         'requirement_category': 'technical',
-        'requirement_raw_text': '要求内容 <!-- table page=8 bbox=1 --> [[page:9]] 具体指标',
+        'requirement_raw_text': (
+            '要求内容 <!-- table page=8 bbox=1 --> [[page:9]] 具体指标 '
+            ':20-->完成 <!-- page:81'
+        ),
         'requirement_value': '',
         'section_title': '技术方案',
         'response_status': 'drafted',
@@ -562,3 +566,100 @@ def test_export_tables_strip_internal_html_comments_and_page_markers():
     assert '[[page' not in all_text
     assert '要求内容' in all_text
     assert '具体指标' in all_text
+
+
+def test_dark_export_redacts_cover_title_and_spaced_markdown_variants():
+    sections = [{
+        'section_key': 'technical',
+        'title': '技术方案（甲乙科技有限公司）',
+        'level': 1,
+        'sort_order': 0,
+        'body_markdown': (
+            '投标人为甲乙**科技**有限公司，协作单位为甲乙科技 有限公司。\n\n'
+            '另一处：甲乙科技\n有限公司承接实施。\n'
+        ),
+    }]
+    terms = ['甲乙科技有限公司']
+    content = build_bid_docx(
+        project_name='某项目',
+        sections=sections,
+        cover={'title': '甲乙科技有限公司投标文件', 'bidder_name': '甲乙科技有限公司'},
+        template_id='dark_technical',
+        identity_terms=terms,
+    )
+    structure = inspect_docx_structure(content, forbidden_terms=terms)
+    assert structure['identity_terms_checked'] == 1
+    assert structure['identity_leak_count'] == 0
+    assert structure['identity_leaks'] == {}
+
+    doc = Document(io.BytesIO(content))
+    all_texts = [paragraph.text for paragraph in doc.paragraphs]
+    all_texts += [
+        cell.text for table in doc.tables for row in table.rows for cell in row.cells
+    ]
+    all_texts += [
+        paragraph.text
+        for section in doc.sections
+        for story in (section.header, section.footer)
+        for paragraph in story.paragraphs
+    ]
+    core = doc.core_properties
+    all_texts += [
+        str(getattr(core, attr) or '')
+        for attr in (
+            'title', 'subject', 'author', 'last_modified_by', 'keywords',
+            'category', 'comments', 'content_status', 'identifier', 'language',
+        )
+    ]
+    joined = '\n'.join(all_texts)
+    compact = re.sub(r'[\s*_`~]+', '', joined)
+    assert '甲乙科技有限公司' not in compact
+    assert '（暗标隐去）' in joined
+    assert '投标文件' in joined
+    assert '暗标隐去' in (core.title or '')
+
+    # Detection catches spaced and Markdown-split variants in non-dark files.
+    full = build_bid_docx(
+        project_name='某项目',
+        sections=sections,
+        cover={'title': '甲乙科技有限公司投标文件', 'bidder_name': '甲乙科技有限公司'},
+        template_id='full',
+        identity_terms=terms,
+    )
+    full_structure = inspect_docx_structure(full, forbidden_terms=terms)
+    assert full_structure['identity_leak_count'] >= 4
+    assert full_structure['identity_leaks']['甲乙科技有限公司'] >= 4
+
+    # Document properties are part of the leak scan.
+    manual = Document()
+    manual.add_paragraph('无关正文')
+    manual.core_properties.title = '甲乙科技有限公司'
+    manual.core_properties.author = '甲乙科技有限公司'
+    buffer = io.BytesIO()
+    manual.save(buffer)
+    manual_structure = inspect_docx_structure(buffer.getvalue(), forbidden_terms=terms)
+    assert manual_structure['identity_leak_count'] == 2
+
+
+def test_dark_identity_terms_include_expired_and_unlinked_assets(monkeypatch):
+    from bid_agent.core.identity import Principal
+    from bid_agent.services import bid_export
+
+    user = Principal('local', '__local__', True)
+    monkeypatch.setattr(
+        bid_export.asset_repo,
+        'list_for_project',
+        lambda project_id, user, **kwargs: [
+            {'subject_name': '停用公司', 'certificate_no': 'OLD-001'},
+        ],
+    )
+    monkeypatch.setattr(
+        bid_export.asset_repo,
+        'list_assets',
+        lambda user, **kwargs: [
+            {'subject_name': '历史公司', 'certificate_no': None},
+            {'subject_name': '停用公司', 'certificate_no': 'OLD-001'},
+        ],
+    )
+    terms = bid_export._collect_dark_identity_terms('p1', user, '投标公司')
+    assert terms == ['投标公司', '停用公司', 'OLD-001', '历史公司']

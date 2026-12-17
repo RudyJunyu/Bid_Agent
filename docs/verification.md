@@ -603,3 +603,14 @@ python scripts/eval_requirement_recall.py \
 - 离线复算：以三份样例已保存数据库运行当前 `checks.py`，`mandatory_star_check=0`、`cross_section_consistency=0`。
 - 自动化检查：SQLite 全量 `pytest -q` **243 passed、4 skipped**；`ruff check backend tests scripts`、`node --check frontend/web/workspace.js`、`git diff --check` 通过。
 - 未覆盖：PostgreSQL 全量回归与生产切流；真实浏览器／Word 人工视觉验收；真实企业材料与人工逐字修改量统计；02／03 在新提示词与最新校验代码下的完整重跑；扫描件 OCR。
+
+## 真实业务质量验收（二）：复核边界修复与三样例统一重跑（2026-12-18 02:36）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md) 第 8 节；运行目录 `.tmp-e2e/quality-20261218/round2/`，指标明细 `round2/quality-metrics.json`。
+
+- 修复复核发现的 2 个 P0＋2 个 P1：`draft_section_with_llm` 拒绝空输出／纯空白／纯 Markdown／仅标题／仅占位符并保留原文与版本（批量计 `failed`）；暗标脱敏改为容忍空格、换行、Markdown 标记的弹性匹配，覆盖封面标题、正文、表格、目录回退、缺失材料附录与文档属性，`inspect_docx_structure` 扫描正文／表格／页眉页脚／文档属性及 `docProps/app.xml`，残留泄漏时在 `build_bid_docx` 与 `bid_export.export_docx` 双重阻断，身份词扩展为项目资产（含停用／过期）＋组织资产库主体／证书编号；`mandatory_star_check` 支持 `1. ★…`、`（一）★…`、`3.2.1 ▲…`、`| 12 | ★ | … |` 等编号前缀并保留符号说明表过滤；`cross_section_consistency_check` 按章节类型（封面／投标函强制参与）、同行显式业绩标签与表头识别历史业绩，不再因下一行出现「业绩证明见附件」跳过真实冲突。
+- 额外修复：`clean_internal_markup` 清理未闭合 `<!--…` 与孤立 `-->` 残片（round2 首跑 02 样例 full／commercial 各 2 处注释泄漏），并用最新代码从 round2 数据库重导出 02 四模板，最终 12 份导出 `markdown_leak_count=0`。
+- 三样例最新代码统一重跑（真实模型 `DeepSeek V4.1 Flash`、隔离 SQLite、开启认证）：01 571.7s／14 章／37,354 字；02 610.4s／19 章／42,732 字；03 612.8s／15 章／38,504 字；正文 `【待补充】` 合计 **168**（44／57／67；首轮 309，密度 1.42/千字）；三份首轮审查发现均仅 1 条 `expired_asset`（02 的 3 条 mandatory 噪声未再出现），均 `force=false` 审批 / check 返回 200/200；12 份导出 `force_skip_gate=0`、`markdown_leak_count=0`；分册按 `Heading` 比对无跨册泄漏；暗标 8 个身份词 0 泄漏；以 round2 数据库离线复算 `mandatory_star_check=0`、`cross_section_consistency_check=0`。
+- 新增离线质量指标脚本 `scripts/eval_quality_metrics.py`（含 4 项单测）：第一轮 → 本轮：必填事实缺失率 18.18% → 17.65%（4/22 → 3/17）；强制要求有效响应率 100% → 100%；无证据事实 39 → 50（每万字 5.04 → 4.22）；重复段落比例 3.36% → 0.46%；空／无效章节 0 → 0；暗标泄漏 0 → 0；自动化流程人工修改比例 0%。
+- 自动化检查：SQLite 全量 `pytest -q` **264 passed、4 skipped**；`ruff check backend tests scripts`、`node --check frontend/web/*.js frontend/desktop/*.js`、`git diff --check` 通过。
+- 未覆盖：真实企业材料与人工逐字修改量对照；Word 人工视觉与业务内容终审；暗标自然语言变体（简称／曾用名／图片／文本框）与模板页眉自带的身份信息（当前阻断而非自动脱敏）；PostgreSQL 全量回归、真实浏览器与扫描件 OCR。

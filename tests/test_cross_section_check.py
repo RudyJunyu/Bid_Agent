@@ -315,3 +315,115 @@ def test_selfcheck_accepts_draft_requirements_without_false_noise():
     )
     findings = checks.selfcheck_list(missing)
     assert [finding.title for finding in findings] == ['自查未通过：废标条款已抽取']
+
+def test_mandatory_check_flags_numbered_table_and_dotted_markers():
+    ctx = CheckContext(
+        project_id='p19',
+        requirements=[
+            {
+                'category': 'technical',
+                'review_status': 'draft',
+                'title': '数据库双机热备',
+                'raw_text': '1. ★数据库必须支持双机热备',
+                'normalized_value': None,
+            },
+            {
+                'category': 'technical',
+                'review_status': 'draft',
+                'title': '容灾能力',
+                'raw_text': '3.2.1 ▲系统应具备容灾能力',
+                'normalized_value': None,
+            },
+            {
+                'category': 'commercial',
+                'review_status': 'draft',
+                'title': '（一）★数据库必须支持双机热备',
+                'raw_text': '（一）★数据库必须支持双机热备',
+                'normalized_value': None,
+            },
+            {
+                'category': 'technical',
+                'review_status': 'draft',
+                'title': '安全要求',
+                'raw_text': '| 12 | ★ | 必须满足…… |',
+                'normalized_value': None,
+            },
+        ],
+        bid_sections=[_section('s1', 'technical', '技术方案', '我方承诺快速响应。')],
+    )
+    findings = checks.mandatory_star_check(ctx)
+    assert len(findings) == 4
+    assert {finding.check_name for finding in findings} == {'mandatory_req_check'}
+    assert all(finding.severity == 'critical' for finding in findings)
+    assert all(not finding.detail.startswith(('1.', '3.2.1', '（一）', '|')) for finding in findings)
+
+    # Numbered requirements that appear in drafted text are considered responded.
+    responded = CheckContext(
+        project_id='p20',
+        requirements=[{
+            'category': 'technical',
+            'review_status': 'draft',
+            'title': '数据库双机热备',
+            'raw_text': '1. ★数据库必须支持双机热备',
+            'normalized_value': '1. ★数据库必须支持双机热备',
+        }],
+        bid_sections=[_section('s1', 'technical', '技术方案', '数据库必须支持双机热备。')],
+    )
+    assert checks.mandatory_star_check(responded) == []
+
+
+def test_cross_section_performance_context_does_not_mask_cover_or_bid_letter_conflict():
+    ctx = CheckContext(
+        project_id='p21',
+        bid_sections=[
+            _section('s1', 'cover', '封面', '项目名称：甲市运维项目\n'),
+            _section(
+                's2', 'cover', '投标函',
+                '项目名称：乙市运维项目\n业绩证明见附件\n',
+            ),
+        ],
+    )
+    findings = checks.cross_section_consistency_check(ctx)
+    assert any('项目名称' in finding.title for finding in findings)
+
+    same_line = CheckContext(
+        project_id='p22',
+        bid_sections=[
+            _section('s1', 'cover', '封面', '项目名称：甲市运维项目\n'),
+            _section(
+                's2', 'cover', '投标函',
+                '项目名称：乙市运维项目，业绩证明见附件\n',
+            ),
+        ],
+    )
+    assert any(
+        '项目名称' in finding.title
+        for finding in checks.cross_section_consistency_check(same_line)
+    )
+
+    labeled_performance = CheckContext(
+        project_id='p23',
+        bid_sections=[
+            _section('s1', 'cover', '封面与投标函', '项目名称：甲市运维项目\n'),
+            _section(
+                's2', 'technical', '技术方案',
+                '- 业绩项目名称：丙市政务云运维项目（合同编号：HT-2024-001）\n',
+            ),
+        ],
+    )
+    assert checks.cross_section_consistency_check(labeled_performance) == []
+
+
+def test_mandatory_check_ignores_leading_pipe_symbol_legend():
+    ctx = CheckContext(
+        project_id='p24',
+        requirements=[{
+            'category': 'technical',
+            'review_status': 'draft',
+            'title': '符号说明',
+            'raw_text': '| ★ | 符号说明：表示实质性要求，不满足按无效投标处理 |',
+            'normalized_value': None,
+        }],
+        bid_sections=[_section('s1', 'technical', '技术方案', '我方响应全部要求。')],
+    )
+    assert checks.mandatory_star_check(ctx) == []

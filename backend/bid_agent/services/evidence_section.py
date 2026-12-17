@@ -52,6 +52,32 @@ def scrub_unsupported_facts(body: str, corpus: str) -> str:
     return _PERSON_ROLE.sub(replace_role, cleaned)
 
 
+def _has_effective_content(body: str) -> bool:
+    """Whether model output carries prose beyond blank lines, Markdown or headings."""
+    raw = str(body or '').strip()
+    if not raw:
+        return False
+    lines: list[str] = []
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('```'):
+            continue
+        if line.startswith('#'):
+            # Heading-only lines do not count as drafted body content.
+            continue
+        if re.fullmatch(r'[-*_~\s|:]+', line):
+            continue
+        lines.append(line)
+    if not lines:
+        return False
+    cleaned = '\n'.join(lines).replace('【待补充】', '')
+    cleaned = re.sub(r'(?m)^\s*(?:[-*+•]|\d+[.)])\s+', '', cleaned)
+    cleaned = re.sub(r'[*_`~>#|]', '', cleaned)
+    cleaned = re.sub(r'\s+', '', cleaned)
+    cleaned = cleaned.strip('。，、；：-—()（）[]【】')
+    return bool(cleaned)
+
+
 def draft_section_with_llm(title: str, evidence: dict, llm) -> str:
     base = _compose_markdown(title=title, evidence=evidence)
     messages = [
@@ -71,6 +97,11 @@ def draft_section_with_llm(title: str, evidence: dict, llm) -> str:
     ]
     raw = llm.think(messages, temperature=0, stream=False)
     cleaned = scrub_unsupported_facts(str(raw or ''), base)
+    if not _has_effective_content(cleaned):
+        raise ValueError(
+            '模型返回空内容或无效正文（仅空白、Markdown 标记、标题或占位符），'
+            '已拒绝写入并保留原有章节正文'
+        )
     return cleaned
 
 

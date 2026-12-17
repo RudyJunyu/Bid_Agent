@@ -75,6 +75,39 @@ _MANDATORY_CATEGORIES = {'technical', 'commercial', 'scoring'}
 _CLAUSE_RULE_TITLE_PREFIXES = ('废标条款：', '资格要求：', '资格条件：', '资格限制：')
 
 
+def _strip_clause_prefixes(text: str) -> str:
+    """Remove heading/list/table/clause numbering before a leading requirement marker."""
+    value = str(text or '').strip()
+    for _ in range(4):
+        before = value
+        value = re.sub(r'^#{1,6}\s*', '', value)
+        value = re.sub(r'^[-*+•]\s+', '', value)
+        # Table numbering cell like “12 | ★…” or numbered clause like “1. ★…”.
+        value = re.sub(r'^\|?\s*\d+(?:\.\d+)*\s*(?:[.)、．:：]\s*|\|\s*)', '', value)
+        # Dotted clause id with whitespace-only separator, e.g. “3.2.1 ▲…”.
+        value = re.sub(r'^(\|?\s*)\d+(?:\.\d+)*\s+(?=[★▲])', '', value)
+        value = re.sub(
+            r'^\|?\s*[（(]\s*(?:[一二三四五六七八九十]+|\d+)\s*[)）]\s*[、.．:：]?\s*',
+            '',
+            value,
+        )
+        value = re.sub(r'^\|?\s*[一二三四五六七八九十]+\s*[、.．]\s*', '', value)
+        value = re.sub(
+            r'^\|?\s*第[一二三四五六七八九十\d]+[章节条款项]\s*[、.．:：]?\s*',
+            '',
+            value,
+        )
+        value = value.strip()
+        if value == before:
+            break
+    return value
+
+
+def _starts_with_mandatory_marker(text: str) -> bool:
+    """True when a coarse section snippet leads with a numbered ★／▲ requirement."""
+    return _strip_clause_prefixes(text).startswith(('★', '▲'))
+
+
 def _is_mandatory_marker_item(item: dict) -> bool:
     """Whether an item is a concrete ★／▲／实质性 requirement rather than prose.
 
@@ -100,9 +133,10 @@ def _is_mandatory_marker_item(item: dict) -> bool:
     if str(item.get('normalized_value') or '').strip():
         if '★' in raw_text or '▲' in raw_text:
             return True
-    elif raw_text.startswith(('★', '▲')):
+    elif _starts_with_mandatory_marker(raw_text):
         # Coarse section-level snippets (no normalized_value) often span a
-        # symbol legend table or the next clause; only a leading marker counts.
+        # symbol legend table or the next clause; require a leading marker
+        # after any clause/table numbering, and ignore legends/overviews.
         return True
     return bool(re.search(
         r'实质性(?:要求|条款)\s*[：:]',
@@ -118,8 +152,10 @@ def mandatory_star_check(ctx: CheckContext) -> list[CheckFinding]:
             continue
         if not _is_mandatory_marker_item(item):
             continue
-        needle = (item.get('normalized_value') or item.get('title') or '').strip()[:48]
-        needle = re.sub(r'^[★▲\s]+', '', needle)
+        needle = _strip_clause_prefixes(
+            (item.get('normalized_value') or item.get('title') or '').strip()
+        )
+        needle = re.sub(r'^[★▲\s|]+', '', needle)[:48]
         if needle and needle not in bid_blob and not _tokens_hit(needle, bid_blob):
             findings.append(CheckFinding(
                 check_name='mandatory_req_check',
@@ -294,6 +330,14 @@ _CONSISTENCY_PATTERNS: tuple[tuple[str, str, str, str], ...] = (
 _DATE_SUFFIX = re.compile(r'\s*[0-9一二三四五六七八九十]{1,2}\s*[月日]')
 _PERFORMANCE_CONTEXT_TOKENS = (
     '业绩', '合同编号', '合同相对方', '承接单位', '合同金额', '合同签订', '合同名称',
+    '类似项目', '历史项目',
+)
+_PERFORMANCE_SECTION_TOKENS = (
+    '业绩', '类似项目', '同类项目', '案例', '项目经验', '履约能力', '过往项目',
+)
+_STRICT_PROJECT_SECTION_TOKENS = ('封面', '投标函', '开标一览表', '投标一览表')
+_PERFORMANCE_LINE_RE = re.compile(
+    r'(?:' + '|'.join(re.escape(token) for token in _PERFORMANCE_CONTEXT_TOKENS) + r')'
 )
 
 
@@ -302,10 +346,43 @@ def _is_date_start(blob: str, end: int) -> bool:
     return bool(_DATE_SUFFIX.match(blob[end:end + 8]))
 
 
-def _in_performance_context(blob: str, start: int) -> bool:
-    """Past-performance listings name other projects; they are not the tender name."""
-    window = blob[max(0, start - 120):start + 80]
-    return any(token in window for token in _PERFORMANCE_CONTEXT_TOKENS)
+def _performance_table_header(blob: str, line_start: int) -> str:
+    """Return the header line of the Markdown table containing ``line_start``."""
+    header = ''
+    cursor = line_start
+    while cursor > 0:
+        previous_end = cursor - 1
+        previous_start = blob.rfind('\n', 0, previous_end) + 1
+        previous_line = blob[previous_start:previous_end].strip()
+        if not previous_line.startswith('|'):
+            break
+        header = previous_line
+        cursor = previous_start
+    return header
+
+
+def _in_performance_context(blob: str, start: int, section: dict) -> bool:
+    """Past-performance listings name other projects; they are not the tender name.
+
+    Cover/tender-letter project names always participate in consistency checks.
+    Other sections opt out only when the section is a performance listing or the
+    same line / Markdown table header carries an explicit performance label.
+    """
+    title = str(section.get('title') or '')
+    if any(token in title for token in _STRICT_PROJECT_SECTION_TOKENS):
+        return False
+    if any(token in title for token in _PERFORMANCE_SECTION_TOKENS):
+        return True
+    line_start = blob.rfind('\n', 0, start) + 1
+    line_end = blob.find('\n', start)
+    line = blob[line_start:line_end if line_end != -1 else len(blob)]
+    if _PERFORMANCE_LINE_RE.search(line):
+        return True
+    if line.lstrip().startswith('|'):
+        header = _performance_table_header(blob, line_start)
+        if header and _PERFORMANCE_LINE_RE.search(header):
+            return True
+    return False
 
 
 def _cn_number(text: str) -> float | None:
@@ -411,7 +488,7 @@ def cross_section_consistency_check(ctx: CheckContext) -> list[CheckFinding]:
                 if label == '服务期限' and _is_date_start(blob, match.end()):
                     # “服务期限：2024年7月1日至…” is a calendar date, not a duration.
                     continue
-                if label == '项目名称' and _in_performance_context(blob, match.start()):
+                if label == '项目名称' and _in_performance_context(blob, match.start(), section):
                     continue
                 display = re.sub(r'\s+', '', raw)
                 if not display or '待补充' in display:

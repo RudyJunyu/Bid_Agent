@@ -1377,3 +1377,51 @@ def test_export_uses_current_section_body_not_history(client):
     text = '\n'.join(paragraph.text for paragraph in exported_doc.paragraphs)
     assert '最新稿应导出' in text
     assert '旧稿不应导出' not in text
+
+def test_batch_overwrite_empty_llm_output_keeps_existing_body(client, monkeypatch):
+    _project_id, _version_id, bid = _seed(client)
+    chosen = _section(bid, 'technical')
+    original_body = '## 技术方案\n\n已有正文：提供 7×24 运维值班。'
+    saved = client.patch(
+        f'/v1/bid-sections/{chosen["id"]}',
+        json={'body_markdown': original_body},
+    )
+    assert saved.status_code == 200, saved.text
+    versions_before = client.get(
+        f'/v1/bid-sections/{chosen["id"]}/versions',
+    ).json()['versions']
+
+    monkeypatch.setenv('LLM_API_KEY', 'test-key-only')
+    from bid_agent.services import requirement_llm_refine
+
+    class EmptyLLM:
+        def think(self, messages, **kwargs):
+            return '   '
+
+    monkeypatch.setattr(
+        requirement_llm_refine,
+        'build_requirement_llm',
+        lambda **kwargs: EmptyLLM(),
+    )
+    created = _start_batch(
+        client,
+        bid['id'],
+        body={
+            'scope': 'all', 'overwrite': True, 'use_llm': True,
+            'section_ids': [chosen['id']],
+        },
+    )
+    assert created.status_code == 202, created.text
+    result = _run_job(created.json()['job']['id'])
+    assert result['summary']['generated'] == 0
+    assert result['summary']['failed'] == 1
+    assert result['failed'][0]['section_id'] == chosen['id']
+    assert '空内容或无效正文' in result['failed'][0]['error']
+
+    refreshed = client.get(f'/v1/bid-versions/{bid["id"]}').json()
+    section = next(item for item in refreshed['sections'] if item['id'] == chosen['id'])
+    assert section['body_markdown'] == original_body
+    versions_after = client.get(
+        f'/v1/bid-sections/{chosen["id"]}/versions',
+    ).json()['versions']
+    assert versions_after == versions_before

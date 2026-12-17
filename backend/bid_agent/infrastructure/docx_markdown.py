@@ -15,6 +15,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
 _COMMENT_RE = re.compile(r'<!--.*?-->', re.S)
+_UNCLOSED_COMMENT_RE = re.compile(r'<!--.*$', re.S)
+_ORPHAN_COMMENT_END_RE = re.compile(r'(?::\s*\d+\s*)?-->')
 _PAGE_MARKER_RE = re.compile(r'\[\[\s*(?:page|PAGE|页码)[^\]]*\]\]')
 _INLINE_RE = re.compile(
     r'(\*\*(?P<bold>.+?)\*\*|__(?P<bold2>.+?)__|`(?P<code>[^`]+)`|\*(?P<italic>[^*\n]+?)\*)',
@@ -31,6 +33,8 @@ _SEP_RE = re.compile(r'^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$')
 def clean_internal_markup(text: str | None) -> str:
     """Remove HTML comments and internal page markers before rendering."""
     cleaned = _COMMENT_RE.sub('', text or '')
+    cleaned = _UNCLOSED_COMMENT_RE.sub('', cleaned)
+    cleaned = _ORPHAN_COMMENT_END_RE.sub('', cleaned)
     cleaned = _PAGE_MARKER_RE.sub('', cleaned)
     return cleaned
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import re
 from typing import Any
 
 from bid_agent.infrastructure.docx_markdown import (
@@ -19,6 +20,7 @@ _DEVIATION_STATUS_LABELS = {
 }
 
 _DARK_REDACTION = '（暗标隐去）'
+_IDENTITY_GAP = r'[\s\u3000\u200b\u200c\u200d*_`~]*'
 
 
 def _dark_identity_terms(cover_data: dict, extra_terms: Any = None) -> list[str]:
@@ -32,12 +34,74 @@ def _dark_identity_terms(cover_data: dict, extra_terms: Any = None) -> list[str]
     return sorted(terms, key=len, reverse=True)
 
 
+def _identity_pattern(term: str) -> re.Pattern[str] | None:
+    """Match a term even when spaced or split by Markdown emphasis markers."""
+    chars = [re.escape(char) for char in str(term or '') if not char.isspace()]
+    if len(chars) < 2:
+        return None
+    return re.compile(_IDENTITY_GAP.join(chars), re.IGNORECASE)
+
+
 def _redact_identity(text: Any, terms: list[str]) -> str:
     result = str(text or '')
     for term in terms:
-        if term:
-            result = result.replace(term, _DARK_REDACTION)
+        pattern = _identity_pattern(term)
+        if pattern is not None:
+            result = pattern.sub(_DARK_REDACTION, result)
     return result
+
+
+def _docx_identity_texts(doc: Any) -> list[str]:
+    """Collect every place a dark-bid identity could survive in a DOCX."""
+    texts = [p.text for p in doc.paragraphs if p.text and p.text.strip()]
+    for table in doc.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                if cell.text and cell.text.strip():
+                    texts.append(cell.text)
+    for section in doc.sections:
+        for story in (section.header, section.footer):
+            for paragraph in story.paragraphs:
+                if paragraph.text and paragraph.text.strip():
+                    texts.append(paragraph.text)
+            for table in story.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        if cell.text and cell.text.strip():
+                            texts.append(cell.text)
+    core = doc.core_properties
+    for attr in (
+        'title', 'subject', 'author', 'last_modified_by', 'keywords', 'category',
+        'comments', 'content_status', 'identifier', 'language', 'version',
+    ):
+        value = getattr(core, attr, None)
+        if value:
+            texts.append(str(value))
+    try:
+        for part in doc.part.package.iter_parts():
+            partname = str(part.partname)
+            if partname.startswith('/docProps/') and not partname.endswith('/core.xml'):
+                blob = getattr(part, 'blob', b'') or b''
+                if blob:
+                    raw = re.sub(r'<[^>]+>', ' ', blob.decode('utf-8', 'ignore'))
+                    if raw.strip():
+                        texts.append(raw)
+    except Exception:  # noqa: BLE001 — scanning extras must not break inspection
+        pass
+    return texts
+
+
+def _docx_identity_leaks(doc: Any, terms: list[str]) -> dict[str, int]:
+    texts = _docx_identity_texts(doc)
+    leaks: dict[str, int] = {}
+    for term in terms:
+        pattern = _identity_pattern(term)
+        if pattern is None:
+            continue
+        count = sum(len(pattern.findall(text)) for text in texts)
+        if count:
+            leaks[term] = count
+    return leaks
 
 
 def build_bid_docx(
@@ -93,6 +157,8 @@ def build_bid_docx(
     cover_data = cover or {}
     dark_terms = _dark_identity_terms(cover_data, identity_terms) if template.get('dark_bid') else []
     title = cover_data.get('title') or project_name or '投标文件'
+    if dark_terms:
+        title = _redact_identity(title, dark_terms)
     if template.get('dark_bid'):
         bidder = '（暗标：不填写投标人名称）'
         subtitle = f'{template.get("label") or "技术标"}（暗标）'
@@ -181,10 +247,28 @@ def build_bid_docx(
     core.title = title
     core.subject = f'Bid Agent export ({template["id"]})'
     core.comments = f'template={template["id"]};version={template["template_version"]}'
+    if template.get('dark_bid'):
+        core.author = ''
+        core.last_modified_by = ''
+        core.keywords = ''
+        core.category = ''
+        core.content_status = ''
+        core.identifier = ''
+        core.language = ''
 
     buffer = io.BytesIO()
     doc.save(buffer)
-    return buffer.getvalue()
+    content = buffer.getvalue()
+    if dark_terms:
+        from docx import Document
+        saved_doc = Document(io.BytesIO(content))
+        leaks = _docx_identity_leaks(saved_doc, dark_terms)
+        if leaks:
+            raise ValueError(
+                f'暗标导出检测到投标人身份信息泄漏（{sum(leaks.values())} 处），已阻断导出；'
+                '请检查正文、封面、页眉页脚或文档属性'
+            )
+    return content
 
 
 def _has_category_rows(rows: list[dict], categories: tuple[str, ...]) -> bool:
@@ -265,13 +349,6 @@ def inspect_docx_structure(
         if p.style and str(p.style.name).startswith('Heading')
     ]
     texts = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
-    footer_texts = [
-        p.text.strip()
-        for section in doc.sections
-        for story in (section.header, section.footer)
-        for p in story.paragraphs
-        if p.text and p.text.strip()
-    ]
     has_footer_page = False
     for section in doc.sections:
         footer_xml = section.footer._element.xml
@@ -301,12 +378,7 @@ def inspect_docx_structure(
         ),
     }
     terms = [str(term).strip() for term in (forbidden_terms or []) if str(term or '').strip()]
-    leak_texts = [*all_texts, *footer_texts]
-    identity_leaks: dict[str, int] = {}
-    for term in terms:
-        count = sum(text.count(term) for text in leak_texts)
-        if count:
-            identity_leaks[term] = count
+    identity_leaks = _docx_identity_leaks(doc, terms)
     return {
         'heading_count': len(headings),
         'paragraph_count': len(texts),

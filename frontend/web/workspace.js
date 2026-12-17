@@ -1075,6 +1075,20 @@ function setSelectedBidVersion(bidId) {
   return true;
 }
 
+function syncMatrixSaveButtons() {
+  const rowsBox = $("matrixRows");
+  if (!rowsBox) return;
+  const projectId = state.projectId;
+  const bidId = state.selectedBidId;
+  const visit = (node) => {
+    if (node.tagName === "BUTTON" && node.dataset?.responseId) {
+      node.disabled = !canEdit() || matrixSaves.has(matrixSaveKey(projectId, bidId, node.dataset.responseId));
+    }
+    for (const child of node.children || []) visit(child);
+  };
+  visit(rowsBox);
+}
+
 async function selectBidVersion(bidId) {
   if (!state.projectId || !bidId) return;
   const projectId = state.projectId;
@@ -1695,13 +1709,17 @@ function renderMatrix() {
       summaryInput.addEventListener("input", updateDraft);
       notesInput.addEventListener("input", updateDraft);
       const actions = element("div", "", "actions");
-      actions.append(action("保存", async () => {
+      const saveButton = action("保存", async () => {
         if (projectId !== state.projectId || bidId !== state.selectedBidId || rowBidId !== state.selectedBidId) {
           notify("当前标书版本已切换，已阻止保存旧版响应行", true);
           return;
         }
         if (!state.matrixRows.some((item) => item.id === row.id && (item.bid_version_id || bidId) === state.selectedBidId)) {
           notify("当前响应矩阵已刷新，该响应行不存在，请重试", true);
+          return;
+        }
+        if (matrixSaves.has(saveKey)) {
+          notify("该响应行正在保存，请等待当前提交完成", true);
           return;
         }
         const nextValues = readValues();
@@ -1718,6 +1736,7 @@ function renderMatrix() {
           touched: new Set(),
         };
         matrixSaves.set(saveKey, saveState);
+        syncMatrixSaveButtons();
         let result;
         try {
           result = await api.request(`/v1/requirement-responses/${row.id}`, {
@@ -1726,6 +1745,7 @@ function renderMatrix() {
           });
         } catch (error) {
           if (matrixSaves.get(saveKey) === saveState) matrixSaves.delete(saveKey);
+          syncMatrixSaveButtons();
           throw error;
         }
         if (matrixSaves.get(saveKey) === saveState) matrixSaves.delete(saveKey);
@@ -1751,8 +1771,14 @@ function renderMatrix() {
         }
         if (projectId !== state.projectId || bidId !== state.selectedBidId) return;
         notify("响应矩阵条目已更新");
-        await loadMatrix(false, projectId, bidId);
-      }));
+        try {
+          await loadMatrix(false, projectId, bidId);
+        } finally {
+          syncMatrixSaveButtons();
+        }
+      }, matrixSaves.has(saveKey));
+      saveButton.dataset.responseId = row.id;
+      actions.append(saveButton);
       card.append(statusSelect, sectionSelect, summaryField, notesField, actions);
     }
     rowsBox.append(card);

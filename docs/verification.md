@@ -1,5 +1,12 @@
 # 0.3.0 验证记录
 
+## 2026-12-17 20:31：同行保存互斥与刷新后按钮禁用
+
+- **行级保存互斥**：`workspace.js` 保存入口检查 `matrixSaves.has(saveKey)`，同一响应行已有挂起 PATCH 时拒绝重复提交并提示正在保存；矩阵刷新期间保留 `matrixSaves` 状态，新渲染的保存按钮初始禁用并带 `data-response-id`，`syncMatrixSaveButtons` 在保存开始／失败／结束及刷新后同步启用状态。
+- **并发场景验证**：提交 `first` 并挂起请求后刷新矩阵，新按钮禁用；对刷新后的按钮触发保存不会发出第二个 PATCH；保存期间继续输入 `second` 不被拒绝；首个请求完成后服务端仍为 `first`、界面保留 `second` 草稿且按钮恢复可用，再次点击保存才提交 `second` 并更新服务端。
+- **回归测试**：扩展 `tests/workspace_matrix_dom.test.mjs` 并发场景并通过 `test_workspace_matrix_dom_state_contract` 纳入 pytest；DOM 模拟测试输出 `{"ok":true,"patches":13}`。
+- **自动化结果**：SQLite 全量 `python -m pytest -q` **210 passed、4 skipped**；`ruff check backend tests scripts`、`node --check frontend/web/{workspace,matrix-patch,app,api,legacy-session}.js`、`node --check tests/workspace_matrix_dom.test.mjs`、`git diff --check` 通过。PostgreSQL 集成因本机 Docker Desktop 引擎未运行仍阻断未执行；真实浏览器点击与真实模型全链路未执行；`.tmp-e2e/` 保持未跟踪。按约定提交推送。
+
 ## 2026-12-17 20:21：保存期字段级差异重算与撤销/交叉编辑保护
 
 - **以服务端返回值为新基准重算**：`workspace.js` 保存前记录提交字段值、请求期间实时输入与触及字段；PATCH 成功后按返回 `row` 为新基准，仅用请求期间触及字段的当前输入值重算草稿，未触及的已提交字段不再残留，并同步更新当前行对象基线。

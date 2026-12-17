@@ -483,6 +483,40 @@ try {
   assert.equal(rowsByBid.A.find((item) => item.id === "A2").notes, "保存期间继续输入");
   assert.equal(matrixDrafts.get("p1", "A", "A2"), null);
 
+  // 4d) 同行保存互斥：保存期间刷新矩阵，新按钮禁用且重复提交被拦截，仍可继续编辑。
+  holdNextPatch = true;
+  const firstConcurrentCard = cardFor("A2价格");
+  input(textareas(firstConcurrentCard)[1], "first");
+  const firstConcurrentSave = saveButton(firstConcurrentCard).click();
+  for (let attempt = 0; attempt < 50 && !pendingPatchRelease; attempt += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.ok(pendingPatchRelease, "首个 PATCH 请求应处于挂起状态");
+  assert.deepEqual(patchRequests().at(-1).body, { notes: "first" });
+  await loadMatrix(true, "p1", "A");
+  const refreshedConcurrentCard = cardFor("A2价格");
+  assert.equal(textareas(refreshedConcurrentCard)[1].value, "first");
+  const refreshedSave = saveButton(refreshedConcurrentCard);
+  assert.equal(refreshedSave.disabled, true);
+  const beforeDuplicate = patchRequests().length;
+  await refreshedSave.click();
+  assert.equal(patchRequests().length, beforeDuplicate);
+  assert.match(byId("notice").textContent, /正在保存/);
+  input(textareas(refreshedConcurrentCard)[1], "second");
+  assert.equal(textareas(refreshedConcurrentCard)[1].value, "second");
+  const releaseConcurrentPatch = pendingPatchRelease;
+  pendingPatchRelease = null;
+  releaseConcurrentPatch();
+  await firstConcurrentSave;
+  assert.equal(rowsByBid.A.find((item) => item.id === "A2").notes, "first");
+  const afterFirstCard = cardFor("A2价格");
+  assert.equal(textareas(afterFirstCard)[1].value, "second");
+  assert.equal(saveButton(afterFirstCard).disabled, false);
+  await saveButton(afterFirstCard).click();
+  assert.deepEqual(patchRequests().at(-1).body, { notes: "second" });
+  assert.equal(rowsByBid.A.find((item) => item.id === "A2").notes, "second");
+  assert.equal(textareas(cardFor("A2价格"))[1].value, "second");
+
   // 5) 未保存草稿随版本隔离：切走保留提示，切回恢复输入。
   const beforeSwitch = requests.length;
   await selectBidVersion("B");

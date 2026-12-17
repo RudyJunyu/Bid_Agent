@@ -29,15 +29,37 @@ export function matrixRowValues(row) {
   };
 }
 
+export function matrixValuesWithDraft(row, draft) {
+  return { ...matrixRowValues(row), ...(draft || {}) };
+}
+
 export function matrixRowDraft(row, values) {
   const patch = buildMatrixPatch(row, values);
   if (!Object.keys(patch).length) return null;
-  return {
-    status: values.status !== undefined ? values.status : (row.response_status || ""),
-    sectionId: values.sectionId !== undefined ? values.sectionId : (row.section_id || ""),
-    summary: values.summary !== undefined ? values.summary : (row.response_summary || ""),
-    notes: values.notes !== undefined ? values.notes : (row.notes || ""),
-  };
+  const draft = {};
+  if ('response_status' in patch) {
+    draft.status = values.status !== undefined ? values.status : (row.response_status || '');
+  }
+  if ('section_id' in patch || 'clear_section' in patch) {
+    draft.sectionId = values.sectionId !== undefined ? values.sectionId : '';
+  }
+  if ('response_summary' in patch) {
+    draft.summary = values.summary !== undefined ? values.summary : '';
+  }
+  if ('notes' in patch) {
+    draft.notes = values.notes !== undefined ? values.notes : '';
+  }
+  return draft;
+}
+
+export function matrixDraftEquals(left, right) {
+  const a = left || {};
+  const b = right || {};
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const key of keys) {
+    if ((a[key] ?? null) !== (b[key] ?? null)) return false;
+  }
+  return Boolean(left) === Boolean(right);
 }
 
 export class MatrixDraftStore {

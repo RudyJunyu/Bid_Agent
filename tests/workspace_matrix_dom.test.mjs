@@ -152,6 +152,8 @@ globalThis.Option = class Option extends FakeElement {
 
 const requests = [];
 let failNextPatch = false;
+let holdNextPatch = false;
+let pendingPatchRelease = null;
 let handler = (pathname, method) => {
   if (pathname === "/auth/status") return { enabled: false, oidc: false };
   if (pathname === "/auth/me") return { user: { username: "tester", is_admin: true } };
@@ -174,6 +176,10 @@ globalThis.fetch = async (url, options = {}) => {
       status: 500,
       text: async () => JSON.stringify({ detail: "模拟保存失败" }),
     };
+  }
+  if (method === "PATCH" && holdNextPatch) {
+    holdNextPatch = false;
+    await new Promise((resolve) => { pendingPatchRelease = resolve; });
   }
   const payload = await handler(pathname, method, body);
   return {
@@ -362,6 +368,22 @@ try {
   assert.equal(textareas(cardFor("A2价格"))[1].value, "two");
   assert.equal(textareas(cardFor("A3服务"))[1].value, "three");
 
+  // 3b) 字段级草稿：仅改备注后后台刷新摘要，再保存不能覆盖服务器新摘要。
+  const serverA1 = rowsByBid.A.find((item) => item.id === "A1");
+  input(textareas(cardFor("A1业绩"))[1], "仅改备注A1");
+  assert.deepEqual(matrixDrafts.get("p1", "A", "A1"), { notes: "仅改备注A1" });
+  serverA1.response_summary = "后台更新摘要A1";
+  await loadMatrix(true, "p1", "A");
+  const refreshedA1Card = cardFor("A1业绩");
+  assert.equal(textareas(refreshedA1Card)[0].value, "后台更新摘要A1");
+  assert.equal(textareas(refreshedA1Card)[1].value, "仅改备注A1");
+  const beforeFieldSave = patchRequests().length;
+  await saveButton(refreshedA1Card).click();
+  assert.equal(patchRequests().length, beforeFieldSave + 1);
+  assert.deepEqual(patchRequests().at(-1).body, { notes: "仅改备注A1" });
+  assert.equal(serverA1.response_summary, "后台更新摘要A1");
+  assert.equal(textareas(cardFor("A1业绩"))[0].value, "后台更新摘要A1");
+
   // 4) 保存失败保留输入与草稿，可再次提交。
   failNextPatch = true;
   const failedCardA2 = cardFor("A2价格");
@@ -376,6 +398,30 @@ try {
   assert.equal(patchRequests().length, beforeFailure + 2);
   assert.equal(textareas(cardFor("A2价格"))[1].value, "two-retry");
   assert.equal(textareas(cardFor("A3服务"))[1].value, "three");
+
+  // 4b) 保存请求期间继续编辑：请求返回后不清除新草稿，刷新后保留后续输入。
+  holdNextPatch = true;
+  const savingCardA2 = cardFor("A2价格");
+  input(textareas(savingCardA2)[1], "保存中首次值");
+  const saving = saveButton(savingCardA2).click();
+  for (let attempt = 0; attempt < 50 && !pendingPatchRelease; attempt += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.ok(pendingPatchRelease, "PATCH 请求应处于挂起状态");
+  assert.equal(patchRequests().at(-1).body.notes, "保存中首次值");
+  input(textareas(savingCardA2)[1], "保存期间继续输入");
+  assert.equal(matrixDrafts.get("p1", "A", "A2").notes, "保存期间继续输入");
+  const releasePatch = pendingPatchRelease;
+  pendingPatchRelease = null;
+  releasePatch();
+  await saving;
+  assert.equal(rowsByBid.A.find((item) => item.id === "A2").notes, "保存中首次值");
+  assert.equal(textareas(cardFor("A2价格"))[1].value, "保存期间继续输入");
+  assert.equal(matrixDrafts.get("p1", "A", "A2").notes, "保存期间继续输入");
+  await saveButton(cardFor("A2价格")).click();
+  assert.equal(patchRequests().at(-1).body.notes, "保存期间继续输入");
+  assert.equal(textareas(cardFor("A2价格"))[1].value, "保存期间继续输入");
+  assert.equal(matrixDrafts.get("p1", "A", "A2"), null);
 
   // 5) 未保存草稿随版本隔离：切走保留提示，切回恢复输入。
   const beforeSwitch = requests.length;

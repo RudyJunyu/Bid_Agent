@@ -1,5 +1,5 @@
 import { ApiClient } from "./api.js";
-import { buildMatrixPatch, MatrixDraftStore, matrixRowValues } from "./matrix-patch.js";
+import { buildMatrixPatch, MatrixDraftStore, matrixDraftEquals, matrixValuesWithDraft } from "./matrix-patch.js";
 
 const api = new ApiClient();
 const $ = (id) => document.getElementById(id);
@@ -1626,7 +1626,7 @@ function renderMatrix() {
     if (canEdit()) {
       const rowBidId = row.bid_version_id || bidId;
       const draft = matrixDrafts.get(projectId, bidId, row.id);
-      const values = draft || matrixRowValues(row);
+      const values = matrixValuesWithDraft(row, draft);
       const statusSelect = document.createElement("select");
       statusSelect.className = "matrix-select";
       for (const [value, label] of Object.entries(matrixStatusLabels)) {
@@ -1692,12 +1692,14 @@ function renderMatrix() {
           notify("没有需要保存的修改");
           return;
         }
-        matrixDrafts.update(projectId, bidId, row.id, row, nextValues);
+        const submittedDraft = matrixDrafts.update(projectId, bidId, row.id, row, nextValues);
         await api.request(`/v1/requirement-responses/${row.id}`, {
           method: "PATCH",
           body,
         });
-        matrixDrafts.clear(projectId, bidId, row.id);
+        if (matrixDraftEquals(matrixDrafts.get(projectId, bidId, row.id), submittedDraft)) {
+          matrixDrafts.clear(projectId, bidId, row.id);
+        }
         if (projectId !== state.projectId || bidId !== state.selectedBidId) return;
         notify("响应矩阵条目已更新");
         await loadMatrix(false, projectId, bidId);

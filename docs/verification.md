@@ -1,5 +1,13 @@
 # 0.3.0 验证记录
 
+## 2026-12-17 20:04：矩阵字段级草稿合并与保存期间编辑保护
+
+- **字段级草稿**：`matrix-patch.js` 的 `matrixRowDraft` 只保存发生变化的字段，`workspace.js` 通过 `matrixValuesWithDraft` 将字段级草稿叠加到最新服务端行值上；新增 `matrixDraftEquals` 用于比较提交时的草稿快照与当前草稿。
+- **后台刷新不覆盖摘要且不误写**：仅修改备注后服务端更新摘要，刷新矩阵后界面显示服务端新摘要且备注草稿保留；保存请求体只包含 `{notes: ...}`，不再携带旧摘要，服务器新摘要保持不变。
+- **保存请求期间继续编辑**：挂起 PATCH 请求期间继续输入，请求返回后若当前草稿与提交快照不同则保留草稿，刷新矩阵后恢复后续输入；二次保存只提交后续输入，完成后再清除草稿。
+- **回归测试**：扩展 `tests/workspace_matrix_dom.test.mjs` 两段场景并通过 `test_workspace_matrix_dom_state_contract` 纳入 pytest；DOM 模拟测试输出 `{"ok":true,"patches":7}`。
+- **自动化结果**：SQLite 全量 `python -m pytest -q` **210 passed、4 skipped**；`ruff check backend tests scripts`、`node --check frontend/web/{workspace,matrix-patch,app,api,legacy-session}.js`、`node --check tests/workspace_matrix_dom.test.mjs`、`git diff --check` 通过。PostgreSQL 集成因本机 Docker Desktop 引擎未运行仍阻断未执行；真实浏览器点击与真实模型全链路未执行；`.tmp-e2e/` 保持未跟踪。按约定验证后提交并推送。
+
 ## 2026-12-17 19:02：工作台矩阵逐行草稿与跨标书版本隔离
 
 - **逐行草稿与版本隔离**：移除全局 `matrixDirty`，`matrix-patch.js` 新增 `MatrixDraftStore` 按项目／标书版本／响应行保存草稿；`workspace.js` 的 `renderMatrix` 始终以草稿优先回填每行控件，保存成功只清除当前行草稿并刷新其余行保留，后台刷新不覆盖草稿，输入恢复原值自动清除草稿，空差量保存不发请求且不残留脏标记。

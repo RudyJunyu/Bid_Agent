@@ -8,6 +8,13 @@ from bid_agent.core.identity import Principal
 from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses
 from bid_agent.services import bid_sections, enterprise_assets, evidence_search
 from bid_agent.services.response_matrix import _substantive_body
+from bid_agent.services.score_coverage import (
+    format_score,
+    group_from_field_key,
+    group_from_title,
+    is_active_for_generation,
+    parse_score_value,
+)
 
 
 LABELED_FACT = re.compile(
@@ -137,12 +144,28 @@ def collect_evidence(project_id: str, user: Principal, *, bid: dict, section: di
         )
     except Exception:  # noqa: BLE001
         matrix_rows = []
-    linked = [
-        row for row in matrix_rows
-        if row.get('section_id') == section_id
-        or (section_key and row.get('section_key') == section_key)
-        or (title and title in (row.get('section_title') or ''))
-    ]
+    section_group = group_from_title(title)
+    linked = []
+    for row in matrix_rows:
+        matches = (
+            row.get('section_id') == section_id
+            or (section_key and row.get('section_key') == section_key)
+            or (title and title in (row.get('section_title') or ''))
+        )
+        if not matches:
+            continue
+        # Historical rows stay in the matrix for audit, but rejected/conflict
+        # requirements must not become current generation evidence.
+        if not is_active_for_generation(row):
+            continue
+        if row.get('requirement_category') == 'scoring' and section_group:
+            row_group = (
+                group_from_field_key(row.get('requirement_field_key'))
+                or group_from_title(row.get('requirement_title'))
+            )
+            if row_group != section_group:
+                continue
+        linked.append(row)
     # Fallback: search requirements related to section title.
     if not linked and title:
         hits = evidence_search.search(project_id, user, query=title, limit=8).get('hits') or []
@@ -157,25 +180,43 @@ def collect_evidence(project_id: str, user: Principal, *, bid: dict, section: di
                 version_id, user, extractor_version=extractor,
             ) if extractor else []
             by_id = {item['id']: item for item in items}
+            seen_req_ids: set[str] = set()
             for req_id in req_ids:
+                if req_id in seen_req_ids:
+                    continue
+                seen_req_ids.add(req_id)
                 item = by_id.get(req_id)
-                if item:
-                    linked.append({
-                        'requirement_item_id': item['id'],
-                        'requirement_title': item.get('title'),
-                        'requirement_value': item.get('normalized_value') or item.get('raw_text'),
-                        'requirement_raw_text': item.get('raw_text'),
-                        'requirement_category': item.get('category'),
-                        'requirement_source_refs': item.get('source_refs') or [],
-                        'requirement_field_key': item.get('field_key'),
-                        'response_status': 'mapped',
-                    })
+                if not item or not is_active_for_generation(item):
+                    continue
+                if item.get('category') == 'scoring' and section_group:
+                    item_group = (
+                        group_from_field_key(item.get('field_key'))
+                        or group_from_title(item.get('title'))
+                    )
+                    # Do not leak another package's (or an ungrouped legacy)
+                    # scoring item into a package-specific section.
+                    if item_group != section_group:
+                        continue
+                linked.append({
+                    'requirement_item_id': item['id'],
+                    'requirement_title': item.get('title'),
+                    'requirement_value': item.get('normalized_value') or item.get('raw_text'),
+                    'requirement_raw_text': item.get('raw_text'),
+                    'requirement_category': item.get('category'),
+                    'requirement_source_refs': item.get('source_refs') or [],
+                    'requirement_field_key': item.get('field_key'),
+                    'response_status': 'mapped',
+                })
 
     def _requirement_value(row: dict) -> str | None:
         value = (row.get('requirement_value') or '').strip()
         criteria = (row.get('requirement_raw_text') or '').strip()
-        if row.get('requirement_category') == 'scoring' and criteria and criteria != value:
-            return f'{value}：{criteria}' if value else criteria
+        if row.get('requirement_category') == 'scoring':
+            score = parse_score_value(value)
+            if score is not None:
+                value = format_score(score)
+            if criteria and criteria != value:
+                return f'{value}：{criteria}' if value else criteria
         return value or criteria or None
 
     usable_assets = assets.list_for_project(project_id, user, usable_only=True)

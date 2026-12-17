@@ -6,7 +6,13 @@ import re
 from bid_agent.core.identity import Principal
 from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses, stages
 from bid_agent.services import enterprise_assets
-from bid_agent.services.score_coverage import compute_score_coverage, scoring_matrix_from_requirements
+from bid_agent.services.score_coverage import (
+    compute_score_coverage,
+    group_from_field_key,
+    group_from_title,
+    is_active_for_generation,
+    scoring_matrix_from_requirements,
+)
 from bid_agent.services.scoring_requirements import sync_scoring_requirements
 
 MATRIX_CATEGORIES = {'qualification', 'rejection', 'commercial', 'technical', 'scoring'}
@@ -59,15 +65,11 @@ def rebuild_matrix(bid_version_id: str, user: Principal) -> dict:
     eligible = [
         item for item in items
         if item.get('category') in MATRIX_CATEGORIES
-        and item.get('review_status') != 'rejected'
-        and not (
-            item.get('category') == 'scoring'
-            and item.get('review_status') == 'conflict'
-        )
+        and is_active_for_generation(item)
     ]
     sections = bid.get('sections') or []
     section_by_key = {str(item.get('section_key') or ''): item for item in sections}
-    score_map = _score_section_keys(eligible, sections)
+    score_map = _score_section_keys(eligible, sections, bid.get('score_coverage') or {})
     linked_assets = assets.list_for_project(project_id, user, usable_only=False)
     usable_assets = [item for item in linked_assets if item.get('usable')]
     expired_assets = [item for item in linked_assets if item.get('status') == 'expired' or item.get('expired')]
@@ -212,16 +214,41 @@ def missing_materials_list(rows: list[dict]) -> list[dict]:
     return result
 
 
-def _score_section_keys(items: list[dict], sections: list[dict]) -> dict[str, str]:
-    rows = scoring_matrix_from_requirements(items)
-    coverage = compute_score_coverage(rows, sections)
-    mapping = coverage.get('mapping') or {}
-    # mapping: scoring item title → section_key
+def _score_section_keys(
+    items: list[dict],
+    sections: list[dict],
+    score_coverage: dict | None = None,
+) -> dict[str, str]:
+    valid_keys = {str(section.get('section_key') or '') for section in sections}
     by_req: dict[str, str] = {}
+    coverage = score_coverage or {}
+    requirement_mapping = coverage.get('requirement_mapping') or {}
+    for req_id, section_key in requirement_mapping.items():
+        if req_id and str(section_key) in valid_keys:
+            by_req[str(req_id)] = str(section_key)
+    field_key_mapping = coverage.get('field_key_mapping') or {}
+    for item in items:
+        if item.get('category') != 'scoring':
+            continue
+        req_id = str(item.get('id') or '')
+        if not req_id or req_id in by_req:
+            continue
+        field_key = str(item.get('field_key') or '')
+        section_key = field_key_mapping.get(field_key)
+        if section_key and str(section_key) in valid_keys:
+            by_req[req_id] = str(section_key)
+    # Legacy bid versions have no persisted identity mapping; fall back to
+    # package-aware title matching for only the requirements still unmapped.
+    rows = scoring_matrix_from_requirements(items)
+    fallback = compute_score_coverage(rows, sections)
+    mapping = fallback.get('mapping') or {}
     for row in rows:
+        req_id = str(row.get('requirement_item_id') or '')
+        if not req_id or req_id in by_req:
+            continue
         key = mapping.get(row.get('item') or '')
-        if key and row.get('requirement_item_id'):
-            by_req[str(row['requirement_item_id'])] = str(key)
+        if key and str(key) in valid_keys:
+            by_req[req_id] = str(key)
     return by_req
 
 
@@ -236,6 +263,9 @@ def _suggest_section(
         return section_by_key[score_map[req_id]]
 
     default_key = CATEGORY_DEFAULT_SECTION.get(item.get('category') or '')
+    item_group = ''
+    if item.get('category') == 'scoring':
+        item_group = group_from_field_key(item.get('field_key')) or group_from_title(item.get('title'))
     text = ' '.join(
         str(part or '')
         for part in (item.get('title'), item.get('normalized_value'), item.get('raw_text'))
@@ -245,6 +275,10 @@ def _suggest_section(
     best_score = 0.0
     for section in sections:
         title = str(section.get('title') or '')
+        section_group = group_from_title(title)
+        # Prohibit fuzzy matching across different bid packages.
+        if item_group and section_group and item_group != section_group:
+            continue
         score = _overlap(tokens, _tokens(title))
         if default_key and section.get('section_key') == default_key:
             score = max(score, 0.35)
@@ -287,8 +321,12 @@ def _infer_missing(item: dict, *, status: str, has_body: bool) -> list[str]:
 
 
 def _tokens(text: str) -> set[str]:
-    parts = re.findall(r'[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}', text or '')
-    return {part.lower() for part in parts}
+    raw = text or ''
+    parts = re.findall(r'[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}', raw)
+    tokens = {part.lower() for part in parts}
+    for match in re.finditer(r'第\s*([0-9一二三四五六七八九十百]+)\s*包', raw):
+        tokens.add(f'package:{match.group(1)}')
+    return tokens
 
 
 def _overlap(left: set[str], right: set[str]) -> float:

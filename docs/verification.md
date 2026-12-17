@@ -1,5 +1,15 @@
 # 0.3.0 验证记录
 
+## 2026-12-17 13:43：评分主链路一致性与数据保护（复核三轮）
+
+- **多包章节精确绑定与成章隔离**：`score_coverage` 在目录 `score_coverage_json` 持久化 `field_key_mapping`／`requirement_mapping`／`scoring_sections`；`response_matrix` 与 `bid_analysis` 优先按身份映射解析章节，标题回退增加包号 token 并禁止跨包匹配。`evidence_section` 的包专属评分章节只接受同包组评分项，第1/2包业绩分别绑定自身 `section_id`，成章证据与正文互不串包；检索回退同样按包组过滤并排除无包组旧评分项。
+- **响应矩阵人工字段保护**：`responses.replace_matrix` 在保留状态之外，进一步保护所有状态下的非空人工备注、非自动响应摘要、既有 `section_id`、`is_mandatory` 与自定义缺失材料（自动缺口与人工列表合并）；过期历史行的留存判定使用同一人工内容识别。
+- **历史响应与生效要求隔离**：新增 `score_coverage.is_active_for_generation`，统一排除 `rejected` 与评分 `conflict` 参与目录、矩阵生成和成章证据；历史响应仍在矩阵中保留，但 `collect_evidence` 的直接关联与检索回退都不再纳入被驳回／待核对项。
+- **统一分值解析**：新增共享 `parse_score_value`／`format_score`（显式 `None` 判定，支持纯数字、带“分”、0 分与小数），评分分析、目录标题、响应矩阵、材料缺口、评分覆盖与成章证据统一生效分值和展示；目录标题对 0 分保留“（0分）”。
+- **重新抽取保护旧评分候选**：`requirement_extract.extract_and_store` 改经 `resolve_extraction_items` 读取并合并已持久化评分草稿（含响应关联保护），仅解析出业绩评分表时旧 `价格分` 草稿保留原 id 并标记 `conflict` 待人工核对，不再静默删除。
+- **新增/扩展回归**：`tests/test_scoring_requirements.py` 新增 6 条（跨包评分覆盖、统一分值解析与目录标题、8／0分／8.5分跨模块一致、mapped 行人工字段保护、驳回／conflict 证据隔离含检索回退、直接重新抽取保旧候选），既有双包集成测试加强具体章节 id／身份映射／成章证据与正文断言。
+- **自动化结果**：SQLite 全量 `python -m pytest -q` **200 passed、4 skipped**；`ruff check backend tests scripts`、`node --check frontend/web/{workspace,app,api}.js` 通过。未执行 PostgreSQL 集成（4 skipped 原样）、真实模型三样例重跑、浏览器点击验收与真实业务基线刷新；`.tmp-e2e/` 保持未跟踪未提交。
+
 ## 2026-12-17 13:18：数据保护与人工审核一致性修复（复核二轮）
 
 - **目录预览只读与历史响应保护**：`outline/from-requirements` 在 `save=false` 时改用纯内存 `preview_scoring_items`，不调用评分同步、不改要求项、不创建新标书版本；`save=true` 同步时 `replace_drafts` 对仍被 `requirement_responses` 引用的旧评分草稿不级联删除，转为 `conflict` 保留原 id 与响应；`responses.replace_matrix` 对不在新目标中但含人工内容（`responded`/`waived`/`missing_material`、备注、响应摘要）的历史响应不删除。新增回归覆盖“旧标书人工 responded＋备注 → 预览 save=false 无变化 → save=true 升级保留旧项为待核对 → 重建旧标书矩阵人工响应仍在”。

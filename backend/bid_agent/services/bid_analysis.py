@@ -11,7 +11,11 @@ from bid_agent.core.identity import Principal
 from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses
 from bid_agent.services import enterprise_assets, scoring_requirements
 from bid_agent.services.response_matrix import _substantive_body
-from bid_agent.services.score_coverage import _extract_score
+from bid_agent.services.score_coverage import (
+    format_score,
+    group_from_title,
+    parse_score_value,
+)
 from bid_agent.services.scoring_table import (
     extract_proof_requirements,
     parse_tiers,
@@ -95,7 +99,11 @@ def _load_context(bid_version_id: str, user: Principal) -> dict:
         'linked_assets': linked_assets,
         'usable_assets': usable_assets,
         'expired_assets': expired_assets,
+        'score_coverage': bid.get('score_coverage') or {},
         'score_mapping': (bid.get('score_coverage') or {}).get('mapping') or {},
+        'section_by_key': {
+            str(section.get('section_key') or ''): section for section in sections
+        },
     }
 
 
@@ -104,14 +112,29 @@ def _resolve_section(item: dict, row: dict | None, ctx: dict) -> dict | None:
         section = ctx['section_by_id'].get(row['section_id'])
         if section:
             return section
-    key = ctx['score_mapping'].get(item.get('title') or '')
-    if key and key in {s.get('section_key') for s in ctx['sections']}:
-        return next(s for s in ctx['sections'] if s.get('section_key') == key)
+    coverage = ctx.get('score_coverage') or {}
+    item_id = str(item.get('id') or '')
+    field_key = str(item.get('field_key') or '')
+    key = None
+    if item_id:
+        key = (coverage.get('requirement_mapping') or {}).get(item_id)
+    if not key and field_key:
+        key = (coverage.get('field_key_mapping') or {}).get(field_key)
+    if not key:
+        key = ctx['score_mapping'].get(item.get('title') or '')
+    section = (ctx.get('section_by_key') or {}).get(str(key or ''))
+    if section:
+        return section
     title = (item.get('title') or '').strip()
     if title:
-        for section in ctx['sections']:
-            if title in (section.get('title') or ''):
-                return section
+        item_group = group_from_title(title)
+        for candidate in ctx['sections']:
+            candidate_title = candidate.get('title') or ''
+            candidate_group = group_from_title(candidate_title)
+            if item_group and candidate_group and item_group != candidate_group:
+                continue
+            if title in candidate_title:
+                return candidate
     return None
 
 
@@ -220,29 +243,29 @@ def _build_scoring_row(
 
 
 def _score_from_value(value: str | None) -> float | None:
-    score = _extract_score(value or '')
-    if score is not None:
-        return score
-    match = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*', str(value or ''))
-    return float(match.group(1)) if match else None
+    return parse_score_value(value)
 
 
 def _scoring_row(item: dict, ctx: dict) -> dict:
     row = ctx['row_by_req'].get(item['id'])
     section = _resolve_section(item, row, ctx)
     raw_text = item.get('raw_text') or item.get('normalized_value') or ''
-    raw_score = (
-        _extract_score(item.get('raw_text') or '')
-        or _extract_score(item.get('title') or '')
+    raw_score = parse_score_value(item.get('raw_text'))
+    if raw_score is None:
+        raw_score = parse_score_value(item.get('title'))
+    normalized_score = parse_score_value(item.get('normalized_value'))
+    max_score = normalized_score if normalized_score is not None else raw_score
+    confirmed_value_text = (item.get('normalized_value') or '').strip()
+    score_text = (
+        format_score(max_score) if max_score is not None else confirmed_value_text
     )
-    max_score = _score_from_value(item.get('normalized_value') or '') or raw_score
     human_confirmed = item.get('review_status') == 'confirmed'
     return _build_scoring_row(
         ctx,
         requirement_item_id=item['id'],
         title=(item.get('title') or '评分项').strip(),
         max_score=max_score,
-        score_text=item.get('normalized_value') or (f'{max_score:g}分' if max_score is not None else ''),
+        score_text=score_text,
         criteria_raw=raw_text,
         tiers=parse_tiers(raw_text, max_score),
         proofs=extract_proof_requirements(_item_text(item)),
@@ -256,8 +279,9 @@ def _scoring_row(item: dict, ctx: dict) -> dict:
             'field_key': item.get('field_key'),
             'source': 'requirement',
             'original_max_score': raw_score,
-            'original_score_text': f'{raw_score:g}分' if raw_score is not None else '',
+            'original_score_text': format_score(raw_score),
             'score_source': 'human_confirmed' if human_confirmed else 'requirement',
+            'human_confirmed_value': confirmed_value_text if human_confirmed else None,
             'human_adjusted': bool(
                 human_confirmed and raw_score is not None and max_score is not None
                 and abs(float(max_score) - float(raw_score)) > 1e-9
@@ -347,7 +371,7 @@ def _table_scoring_row(
     }]
     original_max_score = entry.get('max_score')
     max_score = original_max_score
-    score_text = f'{max_score:g}分' if max_score is not None else ''
+    score_text = format_score(max_score)
     original_score_text = score_text
     score_source = 'parsed_table'
     human_adjusted = False
@@ -363,7 +387,7 @@ def _table_scoring_row(
             score_source = 'human_confirmed'
             if human_score is not None:
                 max_score = human_score
-                score_text = f'{human_score:g}分'
+                score_text = format_score(human_score)
                 human_adjusted = (
                     original_max_score is None
                     or abs(float(human_score) - float(original_max_score)) > 1e-9
@@ -372,7 +396,9 @@ def _table_scoring_row(
                 score_text = human_confirmed_value
     else:
         row = None
-        section = _resolve_section({'title': display_title}, None, ctx)
+        section = _resolve_section(
+            {'title': display_title, 'field_key': field_key}, None, ctx,
+        )
         requirement_item_id = row_identity
         review_status = 'draft'
     probe_item = {'title': display_title, 'raw_text': entry.get('criteria_raw') or ''}

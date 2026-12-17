@@ -14,6 +14,7 @@ import json
 import re
 
 from bid_agent.repositories import jobs, requirements as requirement_repo
+from bid_agent.services.score_coverage import format_score as _shared_format_score
 from bid_agent.services.scoring_table import scoring_items_from_blocks
 
 _GROUP_SUFFIX_RE = re.compile(r'（\s*第\s*[0-9一二三四五六七八九十]+\s*包\s*）$')
@@ -52,9 +53,7 @@ def scoring_display_title(entry: dict, multi_group: bool) -> str:
 def _format_score(score) -> str | None:
     if score is None:
         return None
-    value = float(score)
-    number = int(value) if value.is_integer() else round(value, 2)
-    return f'{number}分'
+    return _shared_format_score(score) or None
 
 
 def build_scoring_payloads(entries: list[dict]) -> list[dict]:
@@ -146,6 +145,105 @@ def merge_scoring_items(items: list[dict], entries: list[dict]) -> list[dict]:
         kept['review_status'] = 'conflict'
         preserved.append(kept)
     return non_scoring + payloads + preserved
+
+
+def resolve_extraction_items(
+    *,
+    new_items: list[dict],
+    entries: list[dict],
+    existing: list[dict] | None = None,
+    protected_ids: set[str] | None = None,
+) -> list[dict]:
+    """Merge a fresh extraction run with existing persisted scoring candidates.
+
+    Re-extraction uses the same canonical resolution rules as outline/matrix
+    sync: existing human-reviewed scoring items are kept, canonical drafts are
+    refreshed in place, and old scoring candidates not covered by the new
+    result are preserved as ``conflict`` (待人工核对) instead of being deleted.
+    """
+    existing = existing or []
+    protected = set(protected_ids or ())
+    non_scoring_new = [item for item in new_items if item.get('category') != 'scoring']
+    new_scoring = [item for item in new_items if item.get('category') == 'scoring']
+    existing_scoring = [item for item in existing if item.get('category') == 'scoring']
+
+    if entries:
+        payloads = build_scoring_payloads(entries)
+        if existing:
+            resolved_existing, _ = resolve_scoring_items(
+                existing, payloads, protected_ids=protected,
+            )
+            scoring_candidates = [
+                item for item in resolved_existing if item.get('category') == 'scoring'
+            ]
+        else:
+            scoring_candidates = [dict(payload) for payload in payloads]
+        keys = {
+            item.get('field_key') for item in scoring_candidates if item.get('field_key')
+        }
+        titles = {
+            _norm_title(item.get('title')) for item in scoring_candidates
+            if _norm_title(item.get('title'))
+        }
+        extras: list[dict] = []
+        for item in new_scoring:
+            if _legacy_covered_by_payload(item, payloads):
+                continue
+            key = item.get('field_key')
+            title = _norm_title(item.get('title'))
+            if (key and key in keys) or (title and title in titles):
+                continue
+            kept = dict(item)
+            if kept.get('review_status') not in {'confirmed', 'rejected'}:
+                kept['review_status'] = 'conflict'
+            extras.append(kept)
+            if key:
+                keys.add(key)
+            if title:
+                titles.add(title)
+        return non_scoring_new + scoring_candidates + extras
+
+    if not existing_scoring:
+        return list(new_items)
+    human_items = [
+        item for item in existing_scoring
+        if item.get('review_status') in {'confirmed', 'rejected', 'conflict'}
+    ]
+    human_keys = {item.get('field_key') for item in human_items if item.get('field_key')}
+    human_titles = {
+        _norm_title(item.get('title')) for item in human_items if _norm_title(item.get('title'))
+    }
+    filtered_new_scoring = [
+        item for item in new_scoring
+        if not (
+            (item.get('field_key') and item.get('field_key') in human_keys)
+            or (
+                _norm_title(item.get('title'))
+                and _norm_title(item.get('title')) in human_titles
+            )
+        )
+    ]
+    new_titles = {
+        _norm_title(item.get('title')) for item in filtered_new_scoring
+        if _norm_title(item.get('title'))
+    }
+    new_keys = {
+        item.get('field_key') for item in filtered_new_scoring if item.get('field_key')
+    }
+    preserved: list[dict] = list(human_items)
+    for old in existing_scoring:
+        if old in human_items:
+            continue
+        key = old.get('field_key')
+        title = _norm_title(old.get('title'))
+        if (key and key in new_keys) or (title and title in new_titles):
+            continue
+        if _legacy_covered_by_payload(old, filtered_new_scoring):
+            continue
+        kept = dict(old)
+        kept['review_status'] = 'conflict'
+        preserved.append(kept)
+    return non_scoring_new + filtered_new_scoring + preserved
 
 
 def _signature(item: dict) -> tuple:

@@ -7,8 +7,16 @@ from docx import Document
 from bid_agent.core.identity import Principal
 from bid_agent.repositories import requirements as requirement_repo
 from bid_agent.repositories.platform import new_id, now, transaction
+from bid_agent.services import evidence_section
 from bid_agent.services.evidence_section import generate_from_evidence
 from bid_agent.services.requirement_extract import extract_and_store
+from bid_agent.services.score_coverage import (
+    build_aligned_outline,
+    compute_score_coverage,
+    is_active_for_generation,
+    parse_score_value,
+    scoring_matrix_from_requirements,
+)
 from bid_agent.services.scoring_requirements import (
     merge_scoring_items,
     sync_scoring_requirements,
@@ -184,6 +192,47 @@ def test_outline_matrix_analysis_and_gaps_isolate_same_title_packages(client):
     assert len({row['requirement_item_id'] for row in performance_rows}) == 2
     assert {row['requirement_field_key'].split(':')[1] for row in performance_rows} == {'第1包', '第2包'}
 
+    bid_payload = outline['bid_version']
+    sections = bid_payload['sections']
+
+    def _section(prefix):
+        return next(section for section in sections if section['title'].startswith(prefix))
+
+    pkg1_perf = _section('业绩（第1包）')
+    pkg2_perf = _section('业绩（第2包）')
+    pkg1_price = _section('价格分（第1包）')
+    pkg2_price = _section('价格分（第2包）')
+    perf_by_group = {
+        row['requirement_field_key'].split(':')[1]: row for row in performance_rows
+    }
+    assert perf_by_group['第1包']['section_id'] == pkg1_perf['id']
+    assert perf_by_group['第2包']['section_id'] == pkg2_perf['id']
+    assert perf_by_group['第2包']['section_title'] == pkg2_perf['title']
+    price_rows = [row for row in scoring_rows if row['requirement_title'].startswith('价格分（')]
+    price_by_group = {
+        row['requirement_field_key'].split(':')[1]: row for row in price_rows
+    }
+    assert price_by_group['第1包']['section_id'] == pkg1_price['id']
+    assert price_by_group['第2包']['section_id'] == pkg2_price['id']
+    coverage = bid_payload['score_coverage']
+    assert coverage['field_key_mapping'][perf_by_group['第2包']['requirement_field_key']] == (
+        pkg2_perf['section_key']
+    )
+    assert coverage['requirement_mapping'][perf_by_group['第2包']['requirement_item_id']] == (
+        pkg2_perf['section_key']
+    )
+
+    evidence1 = evidence_section.collect_evidence(
+        project_id, USER, bid=bid_payload, section=pkg1_perf,
+    )
+    evidence2 = evidence_section.collect_evidence(
+        project_id, USER, bid=bid_payload, section=pkg2_perf,
+    )
+    titles1 = {item['title'] for item in evidence1['items']}
+    titles2 = {item['title'] for item in evidence2['items']}
+    assert titles1 == {'业绩（第1包）'}
+    assert titles2 == {'业绩（第2包）'}
+
     analysis = client.get(f'/v1/bid-versions/{bid_id}/scoring-analysis').json()
     summary = analysis['summary']
     assert summary['source'] == 'parsed_table'
@@ -222,6 +271,13 @@ def test_outline_matrix_analysis_and_gaps_isolate_same_title_packages(client):
     assert '业绩（第1包）' in body
     assert '6分' in body
     assert '每提供一个得1分' in body and '提供合同扫描件' in body
+    assert '业绩（第2包）' not in body
+
+    generated2 = generate_from_evidence(pkg2_perf['id'], USER)
+    body2 = generated2['section']['body_markdown']
+    assert '业绩（第2包）' in body2
+    assert '业绩（第1包）' not in body2
+    assert '业绩（第1包）' not in {item['title'] for item in generated2['evidence']['items']}
 
 
 def test_scoring_analysis_surfaces_unmatched_requirement_scoring_and_fallback(client):
@@ -592,3 +648,357 @@ def test_partial_scoring_table_preserves_unmatched_legacy_candidates(client):
         warning['code'] == 'legacy_scoring_pending_review'
         for warning in gaps['warnings']
     )
+
+
+def test_compute_score_coverage_does_not_fuzzy_match_across_packages():
+    rows = [
+        {'item': '业绩（第1包）', 'field_key': 'score:第1包:aaa', 'score': 6.0},
+        {'item': '业绩（第2包）', 'field_key': 'score:第2包:bbb', 'score': 6.0},
+    ]
+    sections = [
+        {'section_key': 'score_1', 'title': '业绩（第1包）（6分）'},
+        {'section_key': 'score_2', 'title': '业绩（第2包）（6分）'},
+    ]
+    coverage = compute_score_coverage(rows, sections)
+    assert coverage['mapping'] == {
+        '业绩（第1包）': 'score_1',
+        '业绩（第2包）': 'score_2',
+    }
+    # A package-specific scoring row must stay uncovered rather than borrow
+    # the same-titled section of another package.
+    missing_second = compute_score_coverage([rows[1]], [sections[0]])
+    assert missing_second['mapping'] == {}
+    assert missing_second['covered'] == 0
+    assert missing_second['uncovered']
+
+
+def test_score_parsing_and_outline_titles_share_one_effective_value():
+    assert parse_score_value('每提供一个得1分，满分6分。') == 6.0
+    assert parse_score_value('未提供不得分') is None
+    cases = [
+        ('8', 8.0, '8分'),
+        ('8分', 8.0, '8分'),
+        ('0', 0.0, '0分'),
+        ('0分', 0.0, '0分'),
+        ('8.5分', 8.5, '8.5分'),
+    ]
+    for raw_value, expected, formatted in cases:
+        rows = scoring_matrix_from_requirements([{
+            'id': f'req-{raw_value}',
+            'category': 'scoring',
+            'title': '业绩',
+            'raw_text': '每提供一个得1分，满分6分。',
+            'normalized_value': raw_value,
+            'review_status': 'confirmed',
+        }])
+        assert rows[0]['score'] == expected
+        outline = build_aligned_outline(project_name='样例', scoring_rows=rows)
+        score_section = next(
+            section for section in outline['sections']
+            if section['section_key'] == 'score_1'
+        )
+        assert f'（{formatted}）' in score_section['title']
+
+
+def test_confirmed_plain_zero_and_decimal_scores_stay_consistent_across_modules(client):
+    project_id, version_id = _seed_project(client)
+    _store_parsed_job(project_id, version_id, _multi_package_blocks(include_total=False))
+    requirement_repo.replace_drafts(
+        project_id=project_id,
+        document_version_id=version_id,
+        job_id=None,
+        extractor_version='b07-rule-v2',
+        user=USER,
+        items=[{
+            'category': 'qualification',
+            'title': '营业执照',
+            'raw_text': '提供有效营业执照副本复印件。',
+            'normalized_value': '有效营业执照',
+            'confidence': 0.9,
+            'review_status': 'confirmed',
+            'source_refs': [],
+        }],
+    )
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    initial = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    )
+    assert initial.status_code == 200, initial.text
+    bid_id = initial.json()['bid_version']['id']
+    items = client.get(f'/v1/document-versions/{version_id}/requirements').json()['items']
+    target = next(
+        item for item in items
+        if item['category'] == 'scoring' and item['title'] == '业绩（第1包）'
+    )
+
+    for raw_value, expected_score, expected_text in [
+        ('8', 8.0, '8分'),
+        ('0分', 0.0, '0分'),
+        ('8.5分', 8.5, '8.5分'),
+    ]:
+        confirmed = client.post(
+            f'/v1/requirements/{target["id"]}/review',
+            json={'review_status': 'confirmed', 'normalized_value': raw_value},
+        )
+        assert confirmed.status_code == 200, confirmed.text
+
+        analysis = client.get(f'/v1/bid-versions/{bid_id}/scoring-analysis').json()
+        adjusted = next(
+            row for row in analysis['items'] if row['title'] == '业绩（第1包）'
+        )
+        assert adjusted['max_score'] == expected_score
+        assert adjusted['score_text'] == expected_text
+        assert adjusted['score_source'] == 'human_confirmed'
+
+        new_outline = client.post(
+            f'/v1/projects/{project_id}/outline/from-requirements',
+            json={'document_version_id': version_id, 'save': True},
+        )
+        assert new_outline.status_code == 200, new_outline.text
+        new_bid = new_outline.json()['bid_version']
+        section = next(
+            item for item in new_bid['sections']
+            if item['title'].startswith('业绩（第1包）')
+        )
+        assert f'（{expected_text}）' in section['title']
+
+        rebuilt = client.post(f'/v1/bid-versions/{new_bid["id"]}/response-matrix/rebuild')
+        assert rebuilt.status_code == 200, rebuilt.text
+        matrix_row = next(
+            row for row in rebuilt.json()['rows']
+            if row['requirement_item_id'] == target['id']
+        )
+        assert matrix_row['section_id'] == section['id']
+        assert matrix_row['section_title'] == section['title']
+
+        evidence = evidence_section.collect_evidence(
+            project_id, USER, bid=new_bid, section=section,
+        )
+        matching = [item for item in evidence['items'] if item['id'] == target['id']]
+        assert matching
+        assert matching[0]['value'].startswith(expected_text)
+
+
+def test_rebuild_preserves_manual_fields_on_mapped_response_rows(client):
+    project_id, version_id = _seed_project(client)
+    requirement_repo.replace_drafts(
+        project_id=project_id,
+        document_version_id=version_id,
+        job_id=None,
+        extractor_version='b07-rule-v2',
+        user=USER,
+        items=[{
+            'category': 'qualification',
+            'title': '营业执照',
+            'raw_text': '提供有效营业执照副本复印件。',
+            'normalized_value': '有效营业执照',
+            'confidence': 0.9,
+            'review_status': 'confirmed',
+            'source_refs': [],
+        }],
+    )
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    )
+    assert outline.status_code == 200, outline.text
+    bid = outline.json()['bid_version']
+    commercial = next(
+        section for section in bid['sections'] if section['section_key'] == 'commercial'
+    )
+    first = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert first.status_code == 200, first.text
+    row = next(
+        item for item in first.json()['rows']
+        if item['requirement_category'] == 'qualification'
+    )
+    assert row['response_status'] == 'mapped'
+    patched = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={
+            'response_status': 'mapped',
+            'notes': 'note only',
+            'response_summary': 'manual summary',
+            'section_id': commercial['id'],
+            'is_mandatory': False,
+            'missing_materials': ['人工补充材料'],
+        },
+    )
+    assert patched.status_code == 200, patched.text
+
+    rebuilt = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    kept = next(
+        item for item in rebuilt.json()['rows'] if item['id'] == row['id']
+    )
+    assert kept['response_status'] == 'mapped'
+    assert kept['notes'] == 'note only'
+    assert kept['response_summary'] == 'manual summary'
+    assert kept['section_id'] == commercial['id']
+    assert kept['section_title'] == commercial['title']
+    assert kept['is_mandatory'] is False
+    assert '人工补充材料' in kept['missing_materials']
+
+
+def test_rejected_scoring_item_is_traceable_but_not_used_for_generation(client, monkeypatch):
+    project_id, version_id = _seed_project(client)
+    _store_parsed_job(project_id, version_id, _multi_package_blocks(include_total=False))
+    requirement_repo.replace_drafts(
+        project_id=project_id,
+        document_version_id=version_id,
+        job_id=None,
+        extractor_version='b07-rule-v2',
+        user=USER,
+        items=[
+            {
+                'category': 'scoring',
+                'title': '服务方案',
+                'raw_text': '服务方案完整可行得10分。',
+                'normalized_value': '10分',
+                'confidence': 0.7,
+                'review_status': 'draft',
+                'source_refs': [],
+            },
+            {
+                'category': 'qualification',
+                'title': '营业执照',
+                'raw_text': '提供有效营业执照副本复印件。',
+                'normalized_value': '有效营业执照',
+                'confidence': 0.9,
+                'review_status': 'confirmed',
+                'source_refs': [],
+            },
+        ],
+    )
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    )
+    assert outline.status_code == 200, outline.text
+    bid = outline.json()['bid_version']
+    bid_id = bid['id']
+    first = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    assert first.status_code == 200, first.text
+    items = client.get(f'/v1/document-versions/{version_id}/requirements').json()['items']
+    rejected_target = next(
+        item for item in items
+        if item['category'] == 'scoring' and item['title'] == '业绩（第2包）'
+    )
+    legacy_conflict = next(
+        item for item in items
+        if item['category'] == 'scoring' and item['title'] == '服务方案'
+    )
+    assert legacy_conflict['review_status'] == 'conflict'
+    assert is_active_for_generation(rejected_target) is True
+    assert is_active_for_generation(legacy_conflict) is False
+
+    row = next(
+        item for item in first.json()['rows']
+        if item['requirement_item_id'] == rejected_target['id']
+    )
+    patched = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={
+            'response_status': 'missing_material',
+            'notes': '历史人工记录',
+            'response_summary': '保留人工响应',
+        },
+    )
+    assert patched.status_code == 200, patched.text
+    rejected = client.post(
+        f'/v1/requirements/{rejected_target["id"]}/review',
+        json={'review_status': 'rejected', 'normalized_value': '不纳入本次响应'},
+    )
+    assert rejected.status_code == 200, rejected.text
+
+    rebuilt = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    historical = next(
+        item for item in rebuilt.json()['rows']
+        if item['requirement_item_id'] == rejected_target['id']
+    )
+    assert historical['response_status'] == 'missing_material'
+    assert historical['notes'] == '历史人工记录'
+    assert historical['response_summary'] == '保留人工响应'
+    assert is_active_for_generation(historical) is False
+
+    pkg2_section = next(
+        section for section in bid['sections']
+        if section['title'].startswith('业绩（第2包）')
+    )
+    direct = evidence_section.collect_evidence(
+        project_id, USER, bid=bid, section=pkg2_section,
+    )
+    assert all(
+        item['id'] not in {rejected_target['id'], legacy_conflict['id']}
+        for item in direct['items']
+    )
+
+    # Retrieval fallback must apply the same active-status and package filters.
+    fresh_items = client.get(f'/v1/document-versions/{version_id}/requirements').json()['items']
+    hits = [
+        {'source_type': 'requirement', 'source_id': item['id']}
+        for item in fresh_items
+        if item['category'] == 'scoring'
+    ]
+    monkeypatch.setattr(
+        evidence_section.responses, 'list_for_section', lambda *args, **kwargs: [],
+    )
+    monkeypatch.setattr(
+        evidence_section.evidence_search, 'search',
+        lambda *args, **kwargs: {'hits': hits},
+    )
+    fallback = evidence_section.collect_evidence(
+        project_id, USER, bid=bid, section=pkg2_section,
+    )
+    fallback_titles = {item['title'] for item in fallback['items']}
+    assert '业绩（第2包）' not in fallback_titles
+    assert '业绩（第1包）' not in fallback_titles
+    assert '服务方案' not in fallback_titles
+    assert '价格分（第1包）' not in fallback_titles
+    assert fallback_titles == {'价格分（第2包）'}
+
+
+def test_direct_reextract_preserves_unmatched_old_scoring_candidate(client):
+    project_id, version_id = _seed_project(client)
+    requirement_repo.replace_drafts(
+        project_id=project_id,
+        document_version_id=version_id,
+        job_id=None,
+        extractor_version='b07-rule-v2',
+        user=USER,
+        items=[{
+            'category': 'scoring',
+            'title': '价格分',
+            'raw_text': '低价优先法，满分30分。',
+            'normalized_value': '30分',
+            'confidence': 0.7,
+            'review_status': 'draft',
+            'source_refs': [],
+        }],
+    )
+    before = client.get(f'/v1/document-versions/{version_id}/requirements').json()['items']
+    old_price = next(item for item in before if item['category'] == 'scoring')
+
+    parsed = {'blocks': _multi_package_performance_only_blocks(), 'sections': []}
+    saved, _extractor_version = extract_and_store(
+        project_id, version_id, None, parsed, USER,
+    )
+    scoring = [item for item in saved if item['category'] == 'scoring']
+    price = next(item for item in scoring if item['title'] == '价格分')
+    assert price['id'] == old_price['id']
+    assert price['review_status'] == 'conflict'
+    assert price['normalized_value'] == '30分'
+    performance = next(item for item in scoring if item['title'] == '业绩')
+    assert performance['review_status'] == 'draft'
+    assert performance['normalized_value'] == '6分'
+    persisted = client.get(f'/v1/document-versions/{version_id}/requirements').json()['items']
+    persisted_scoring = {
+        item['title']: item for item in persisted if item['category'] == 'scoring'
+    }
+    assert persisted_scoring['价格分']['id'] == old_price['id']
+    assert persisted_scoring['价格分']['review_status'] == 'conflict'
+    assert persisted_scoring['业绩']['review_status'] == 'draft'

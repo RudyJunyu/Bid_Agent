@@ -11,7 +11,7 @@ from bid_agent.repositories import requirements as requirement_repo
 from bid_agent.repositories.platform import new_id, now
 from bid_agent.schemas.documents import ParsedBlock
 from bid_agent.schemas.requirements import RequirementItem, SourceRef
-from bid_agent.services.scoring_requirements import merge_scoring_items
+from bid_agent.services.scoring_requirements import resolve_extraction_items
 from bid_agent.services.scoring_table import scoring_items_from_blocks
 
 EXTRACTOR_VERSION = 'b07-rule-v2'
@@ -323,7 +323,23 @@ def extract_and_store(
         for block in (parsed.get('blocks') or [])
     ]
     entries = scoring_items_from_blocks(blocks)
-    payload_items = merge_scoring_items(payload_items, entries)
+    previous_extractor = requirement_repo.latest_extractor_version(document_version_id, user)
+    existing_items = (
+        requirement_repo.list_for_version(
+            document_version_id, user, extractor_version=previous_extractor,
+        )
+        if previous_extractor else []
+    )
+    protected_ids = (
+        requirement_repo.linked_response_requirement_ids(document_version_id, user)
+        if existing_items else set()
+    )
+    payload_items = resolve_extraction_items(
+        new_items=payload_items,
+        entries=entries,
+        existing=existing_items,
+        protected_ids=protected_ids,
+    )
     saved = requirement_repo.replace_drafts(
         project_id=project_id,
         document_version_id=document_version_id,

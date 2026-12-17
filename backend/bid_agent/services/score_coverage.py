@@ -1,8 +1,89 @@
 """Map scoring requirements to outline sections and measure coverage."""
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
+
+
+_PACKAGE_TEXT_RE = re.compile(r'第\s*([0-9一二三四五六七八九十百]+)\s*包')
+_PACKAGE_TITLE_RE = re.compile(r'[（(]\s*第\s*([0-9一二三四五六七八九十百]+)\s*包\s*[）)]')
+
+
+def parse_score_value(text: str | None) -> float | None:
+    """Parse a score from human-confirmed values, criteria, or titles.
+
+    Returns ``None`` only when no numeric score exists; ``0`` is a valid score
+    and callers must check ``is None`` instead of truthiness.
+    """
+    raw = str(text or '').strip()
+    if not raw:
+        return None
+    direct = re.fullmatch(r'(\d+(?:\.\d+)?)\s*分?', raw)
+    if direct:
+        return float(direct.group(1))
+    for pattern in (
+        r'满分\s*[:：]?\s*(\d+(?:\.\d+)?)\s*分?',
+        r'最高(?:得|为)?\s*[:：]?\s*(\d+(?:\.\d+)?)\s*分?',
+        r'(?:分值|得分|总分)\s*[:：]?\s*(\d+(?:\.\d+)?)',
+        r'(\d+(?:\.\d+)?)\s*分',
+    ):
+        match = re.search(pattern, raw)
+        if match:
+            return float(match.group(1))
+    return None
+
+
+def format_score(score: float | int | None) -> str:
+    if score is None:
+        return ''
+    value = float(score)
+    if math.isnan(value) or math.isinf(value):
+        return ''
+    number = int(value) if value.is_integer() else round(value, 2)
+    return f'{number}分'
+
+
+def normalize_group(value: str | None) -> str:
+    return re.sub(r'\s+', '', str(value or ''))
+
+
+def group_from_field_key(field_key: str | None) -> str:
+    raw = str(field_key or '')
+    if not raw.startswith('score:'):
+        return ''
+    parts = raw.split(':', 2)
+    if len(parts) < 2:
+        return ''
+    group = normalize_group(parts[1])
+    return '' if group in ('', 'default') else group
+
+
+def group_from_title(title: str | None) -> str:
+    raw = str(title or '')
+    match = _PACKAGE_TEXT_RE.search(raw) or _PACKAGE_TITLE_RE.search(raw)
+    if not match:
+        return ''
+    return f'第{match.group(1)}包'
+
+
+def is_active_for_generation(record: dict) -> bool:
+    """Whether a requirement/matrix row may be used for current generation.
+
+    Rejected rows and scoring candidates awaiting conflict review stay in
+    history for auditability, but must not feed evidence or current responses.
+    """
+    category = record.get('category')
+    if category is None:
+        category = record.get('requirement_category')
+    status = record.get('review_status')
+    if status is None:
+        status = record.get('requirement_review_status')
+    if status == 'rejected':
+        return False
+    if category == 'scoring' and status == 'conflict':
+        return False
+    return True
 
 
 def scoring_matrix_from_requirements(items: list[dict]) -> list[dict]:
@@ -17,7 +98,11 @@ def scoring_matrix_from_requirements(items: list[dict]) -> list[dict]:
         title = (item.get('title') or item.get('field_key') or f'评分项{index + 1}').strip()
         value = (item.get('normalized_value') or '').strip()
         criteria = (item.get('raw_text') or value).strip()
-        score = _extract_score(value) or _extract_score(criteria) or _extract_score(title)
+        score = parse_score_value(value)
+        if score is None:
+            score = parse_score_value(criteria)
+        if score is None:
+            score = parse_score_value(title)
         rows.append({
             'seq': len(rows) + 1,
             'requirement_item_id': item.get('id'),
@@ -46,17 +131,35 @@ def build_aligned_outline(
         {'id': 'other', 'title': '其他材料', 'level': 1, 'children': []},
     ]
     by_id = {item['id']: item for item in chapters}
+    field_key_mapping: dict[str, str] = {}
+    requirement_mapping: dict[str, str] = {}
+    scoring_sections: dict[str, dict] = {}
+    explicit_title_mapping: dict[str, str] = {}
     for row in scoring_rows:
         parent_id = row.get('suggested_section') or 'technical'
         parent = by_id.get(parent_id) or by_id['technical']
         child_id = f"score_{row['seq']}"
+        score = row.get('score')
+        score_suffix = f"（{format_score(score)}）" if score is not None else ''
         parent['children'].append({
             'id': child_id,
-            'title': f"{row['item']}" + (f"（{row['score']}分）" if row.get('score') else ''),
+            'title': f"{row['item']}{score_suffix}",
             'level': 2,
             'children': [],
             'scoring_item': row['item'],
         })
+        if row.get('field_key'):
+            field_key_mapping[str(row['field_key'])] = child_id
+        if row.get('requirement_item_id'):
+            requirement_mapping[str(row['requirement_item_id'])] = child_id
+        explicit_title_mapping[str(row['item'])] = child_id
+        scoring_sections[child_id] = {
+            'field_key': row.get('field_key'),
+            'requirement_item_id': row.get('requirement_item_id'),
+            'item': row.get('item'),
+            'group': group_from_field_key(row.get('field_key')) or group_from_title(row.get('item')),
+            'score': score,
+        }
     for title in extra_sections or []:
         if title and all(title not in chapter['title'] for chapter in chapters):
             chapters.append({
@@ -90,6 +193,14 @@ def build_aligned_outline(
             })
     lines.append('')
     coverage = compute_score_coverage(scoring_rows, section_flat)
+    coverage['mapping'] = explicit_title_mapping
+    coverage['covered'] = len(scoring_rows)
+    coverage['total'] = len(scoring_rows)
+    coverage['coverage_rate'] = 1.0
+    coverage['uncovered'] = []
+    coverage['field_key_mapping'] = field_key_mapping
+    coverage['requirement_mapping'] = requirement_mapping
+    coverage['scoring_sections'] = scoring_sections
     return {
         'outline_tree': {'chapters': chapters},
         'outline_markdown': '\n'.join(lines),
@@ -107,11 +218,18 @@ def compute_score_coverage(scoring_rows: list[dict], sections: list[dict]) -> di
     covered = 0
     for row in scoring_rows:
         item = str(row.get('item') or '')
+        row_group = normalize_group(
+            group_from_field_key(row.get('field_key')) or group_from_title(item)
+        )
         best_key = None
         best_score = 0.0
         tokens = _tokens(item)
         for section in sections:
             title = str(section.get('title') or '')
+            section_group = group_from_title(title)
+            # Never fuzzy-match scoring items across different bid packages.
+            if row_group and section_group and row_group != section_group:
+                continue
             score = _overlap(tokens, _tokens(title))
             if item and item in title:
                 score = max(score, 0.9)
@@ -148,19 +266,17 @@ def _suggest_section(title: str, criteria: str) -> str:
     return 'technical'
 
 
-def _extract_score(text: str) -> float | None:
-    match = re.search(r'(\d+(?:\.\d+)?)\s*分', text or '')
-    if match:
-        return float(match.group(1))
-    match = re.search(r'(?:分值|得分|满分)[:：\s]*(\d+(?:\.\d+)?)', text or '')
-    if match:
-        return float(match.group(1))
-    return None
+def _extract_score(text: str | None) -> float | None:
+    return parse_score_value(text)
 
 
 def _tokens(text: str) -> set[str]:
-    parts = re.findall(r'[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}', text or '')
-    return {part.lower() for part in parts}
+    raw = str(text or '')
+    parts = re.findall(r'[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}', raw)
+    tokens = {part.lower() for part in parts}
+    for match in _PACKAGE_TEXT_RE.finditer(raw):
+        tokens.add(f'package:{match.group(1)}')
+    return tokens
 
 
 def _overlap(left: set[str], right: set[str]) -> float:

@@ -16,6 +16,25 @@ RESPONSE_STATUSES = (
     'missing_material',
 )
 PRESERVED_STATUSES = {'responded', 'waived', 'missing_material'}
+_AUTO_MISSING_PREFIXES = (
+    '待映射响应章节',
+    '章节正文待补充',
+    '未匹配到可用企业资产',
+    '关联资产已过期不可用：',
+    '企业资质／证明材料：',
+    '业绩／合同证明：',
+)
+_AUTO_SUMMARY_PREFIXES = ('可用资产：',)
+
+
+def _is_auto_missing_material(value: str) -> bool:
+    text = str(value or '').strip()
+    return any(text == prefix or text.startswith(prefix) for prefix in _AUTO_MISSING_PREFIXES)
+
+
+def _is_auto_summary(value: str) -> bool:
+    text = str(value or '').strip()
+    return not text or any(text.startswith(prefix) for prefix in _AUTO_SUMMARY_PREFIXES)
 
 
 def public_row(row) -> dict:
@@ -53,25 +72,53 @@ def replace_matrix(
         for item in rows:
             req_id = item['requirement_item_id']
             previous = existing.get(req_id)
+            previous_missing = (
+                json.loads(previous['missing_materials_json'] or '[]') if previous else []
+            )
             if previous and previous['response_status'] in PRESERVED_STATUSES:
                 response_status = previous['response_status']
                 response_summary = previous['response_summary'] or item.get('response_summary') or ''
-                missing_materials = json.loads(previous['missing_materials_json'] or '[]')
+                missing_materials = list(previous_missing)
                 if item.get('missing_materials'):
                     # Merge newly inferred gaps without wiping human list.
                     merged = list(dict.fromkeys([*missing_materials, *item['missing_materials']]))
                     missing_materials = merged
                 notes = previous['notes'] or item.get('notes') or ''
                 section_id = previous['section_id'] or item.get('section_id')
+                is_mandatory = bool(previous.get('is_mandatory'))
                 row_id = previous['id']
                 created_by = previous['created_by']
                 created_at = previous['created_at']
             else:
                 response_status = item.get('response_status') or 'uncovered'
-                response_summary = item.get('response_summary') or ''
-                missing_materials = item.get('missing_materials') or []
-                notes = item.get('notes') or ''
-                section_id = item.get('section_id')
+                previous_summary = (previous or {}).get('response_summary') or ''
+                if previous and previous_summary and not _is_auto_summary(previous_summary):
+                    # Human-edited summaries survive rebuilds even on rows whose
+                    # status stays auto-managed (e.g. mapped/drafted).
+                    response_summary = previous_summary
+                else:
+                    response_summary = item.get('response_summary') or ''
+                generated_missing = list(item.get('missing_materials') or [])
+                custom_missing = [
+                    material for material in previous_missing
+                    if not _is_auto_missing_material(material)
+                ]
+                missing_materials = list(dict.fromkeys([*generated_missing, *custom_missing]))
+                notes = (
+                    (previous or {}).get('notes')
+                    or item.get('notes')
+                    or ''
+                )
+                if previous and previous.get('section_id'):
+                    # Explicit section links and manual section moves must not be
+                    # overwritten by fuzzy re-matching.
+                    section_id = previous['section_id']
+                else:
+                    section_id = item.get('section_id')
+                if previous:
+                    is_mandatory = bool(previous.get('is_mandatory'))
+                else:
+                    is_mandatory = bool(item.get('is_mandatory'))
                 row_id = (previous or {}).get('id') or new_id('rr')
                 created_by = (previous or {}).get('created_by') or user.id
                 created_at = (previous or {}).get('created_at') or timestamp
@@ -108,7 +155,7 @@ def replace_matrix(
                     req_id,
                     section_id,
                     response_status,
-                    1 if item.get('is_mandatory') else 0,
+                    1 if is_mandatory else 0,
                     response_summary,
                     json.dumps(missing_materials, ensure_ascii=False),
                     notes,
@@ -140,7 +187,13 @@ def _has_manual_response(row: dict) -> bool:
         return True
     if str(row.get('notes') or '').strip():
         return True
-    if str(row.get('response_summary') or '').strip():
+    if not _is_auto_summary(str(row.get('response_summary') or '')):
+        return True
+    try:
+        materials = json.loads(row.get('missing_materials_json') or '[]')
+    except (TypeError, ValueError):
+        materials = []
+    if any(not _is_auto_missing_material(material) for material in materials):
         return True
     return False
 

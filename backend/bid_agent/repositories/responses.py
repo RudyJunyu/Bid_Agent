@@ -122,12 +122,27 @@ def replace_matrix(
 
         stale = [req_id for req_id in existing if req_id not in keep_ids]
         for req_id in stale:
+            previous = existing.get(req_id) or {}
+            if _has_manual_response(previous):
+                # Keep historical human edits even if the parent requirement is
+                # no longer part of the rebuilt matrix.
+                continue
             conn.execute(
                 '''DELETE FROM requirement_responses
                    WHERE bid_version_id=? AND requirement_item_id=?''',
                 (bid_version_id, req_id),
             )
     return list_for_bid(bid_version_id, user)
+
+
+def _has_manual_response(row: dict) -> bool:
+    if (row.get('response_status') or '') in PRESERVED_STATUSES:
+        return True
+    if str(row.get('notes') or '').strip():
+        return True
+    if str(row.get('response_summary') or '').strip():
+        return True
+    return False
 
 
 def _shape_matrix_rows(rows) -> list[dict]:

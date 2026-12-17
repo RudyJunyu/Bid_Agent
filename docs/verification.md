@@ -1,5 +1,13 @@
 # 0.3.0 验证记录
 
+## 2026-12-17 13:18：数据保护与人工审核一致性修复（复核二轮）
+
+- **目录预览只读与历史响应保护**：`outline/from-requirements` 在 `save=false` 时改用纯内存 `preview_scoring_items`，不调用评分同步、不改要求项、不创建新标书版本；`save=true` 同步时 `replace_drafts` 对仍被 `requirement_responses` 引用的旧评分草稿不级联删除，转为 `conflict` 保留原 id 与响应；`responses.replace_matrix` 对不在新目标中但含人工内容（`responded`/`waived`/`missing_material`、备注、响应摘要）的历史响应不删除。新增回归覆盖“旧标书人工 responded＋备注 → 预览 save=false 无变化 → save=true 升级保留旧项为待核对 → 重建旧标书矩阵人工响应仍在”。
+- **人工驳回与人工确认分值一致**：`bid_analysis._match_table_requirement` 匹配包含 `rejected` 项保留身份，活动评分分析与材料缺口排除驳回项，并新增 `rejected_requirement_scoring`／`summary.rejected_items`；已确认评分项优先使用 `normalized_value` 的人工分值，评分行返回 `original_max_score`／`original_score_text`／`score_source`／`human_adjusted`／`human_confirmed_value`，前端显示“人工确认 X 分（原表 Y 分）”。
+- **部分解析保留旧评分候选**：`merge_scoring_items` 与 `sync_scoring_requirements` 对未覆盖旧评分候选或受响应保护草稿标记 `conflict` 保留；自动评分目录/矩阵排除 `conflict`；评分分析与材料缺口返回 `legacy_scoring_pending_review` 警告，未匹配评分项明细补充原文与来源引用；前端标签显示“待核对”。
+- **新增/扩展回归**：`tests/test_scoring_requirements.py` 新增 3 条（预览只读与跨版本人工响应保留、驳回与改分一致、部分解析保留旧候选项且含 `merge_scoring_items` 断言）。
+- **自动化结果**：SQLite 全量 `python -m pytest -q` **194 passed、4 skipped**；`ruff check backend tests scripts`、`node --check frontend/web/{workspace,app,api}.js` 通过。未执行 PostgreSQL 集成（4 skipped 原样）、真实模型三样例重跑、浏览器点击验收与真实基线评测刷新；`.tmp-e2e/` 保持未跟踪未提交。
+
 ## 2026-12-17 12:51：复核问题修复（多包评分身份、主链路接入、跨章节与评测）
 
 - **多包评分与解析补齐**：`scoring_table.py` 跨页截断行 `pending_row` 合并使安徽评分表由 12 项 170 分补齐为 **13 项 200 分**（第1包 8 项 100 分含价格分 30，第2包 5 项 100 分）；安阳 8 项 100、海关 9 项 100 分。新增 `services/scoring_requirements.py` 以 `field_key=score:{group}:{hash}` 作为独立身份，多包同名标题带 `（第X包）` 展示后缀；抽取落库、目录规划、响应矩阵、评分覆盖、材料缺口与证据成章接入主链路，人工已审核项保留；`scoring_analysis` 新增分组小计、完整性警告与未匹配要求评分项，`material_gaps` 按独立 `id` 去重并透传警告，前端展示提示。

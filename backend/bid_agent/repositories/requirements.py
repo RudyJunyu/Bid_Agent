@@ -58,12 +58,13 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
                     '''UPDATE requirement_items
                        SET job_id=?, category=?, field_key=?, title=?, raw_text=?,
                            normalized_value=?, confidence=?, source_refs_json=?,
-                           extractor_version=?, updated_at=?
+                           review_status=?, extractor_version=?, updated_at=?
                        WHERE id=?''',
                     (
                         job_id, item['category'], item.get('field_key'), item['title'], item['raw_text'],
                         item.get('normalized_value'), float(item.get('confidence') or 0),
                         json.dumps(item.get('source_refs') or [], ensure_ascii=False),
+                        item.get('review_status') or previous['review_status'] or 'draft',
                         extractor_version, timestamp, previous['id'],
                     ),
                 )
@@ -88,6 +89,32 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
             )
             saved.append(item_id)
             existing[key] = {'id': item_id, 'review_status': item.get('review_status') or 'draft'}
+        # Never cascade-delete a draft that is still referenced by response history:
+        # preserve it as conflict so the user can reconcile it manually.
+        saved_set = set(saved)
+        draft_rows = conn.execute(
+            '''SELECT id FROM requirement_items
+               WHERE document_version_id=? AND review_status='draft' ''',
+            (document_version_id,),
+        ).fetchall()
+        for row in draft_rows:
+            row_id = row['id']
+            if row_id in saved_set:
+                continue
+            linked = conn.execute(
+                'SELECT 1 FROM requirement_responses WHERE requirement_item_id=? LIMIT 1',
+                (row_id,),
+            ).fetchone()
+            if not linked:
+                continue
+            conn.execute(
+                '''UPDATE requirement_items
+                   SET review_status='conflict', updated_at=?
+                   WHERE id=?''',
+                (timestamp, row_id),
+            )
+            saved.append(row_id)
+            saved_set.add(row_id)
         if saved:
             marks = ','.join('?' for _ in saved)
             conn.execute(
@@ -101,6 +128,7 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
                    WHERE document_version_id=? AND review_status='draft' ''',
                 (document_version_id,),
             )
+        saved = list(dict.fromkeys(saved))
         if not saved:
             return []
         rows = conn.execute(
@@ -109,6 +137,21 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
             saved,
         ).fetchall()
         return [public_item(row) for row in rows]
+
+
+def linked_response_requirement_ids(document_version_id: str, user) -> set[str]:
+    """Requirement ids on this document version that still own response rows."""
+    version = get_version(document_version_id, user)
+    with transaction() as conn:
+        check_access(conn, version['project_id'], user)
+        rows = conn.execute(
+            '''SELECT DISTINCT rr.requirement_item_id
+               FROM requirement_responses rr
+               JOIN requirement_items ri ON ri.id=rr.requirement_item_id
+               WHERE ri.document_version_id=?''',
+            (document_version_id,),
+        ).fetchall()
+        return {row['requirement_item_id'] for row in rows}
 
 
 def latest_extractor_version(document_version_id: str, user) -> str | None:

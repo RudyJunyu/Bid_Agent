@@ -219,15 +219,24 @@ def _build_scoring_row(
     return result
 
 
+def _score_from_value(value: str | None) -> float | None:
+    score = _extract_score(value or '')
+    if score is not None:
+        return score
+    match = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*', str(value or ''))
+    return float(match.group(1)) if match else None
+
+
 def _scoring_row(item: dict, ctx: dict) -> dict:
     row = ctx['row_by_req'].get(item['id'])
     section = _resolve_section(item, row, ctx)
     raw_text = item.get('raw_text') or item.get('normalized_value') or ''
-    max_score = (
-        _extract_score(item.get('normalized_value') or '')
-        or _extract_score(item.get('raw_text') or '')
+    raw_score = (
+        _extract_score(item.get('raw_text') or '')
         or _extract_score(item.get('title') or '')
     )
+    max_score = _score_from_value(item.get('normalized_value') or '') or raw_score
+    human_confirmed = item.get('review_status') == 'confirmed'
     return _build_scoring_row(
         ctx,
         requirement_item_id=item['id'],
@@ -246,6 +255,13 @@ def _scoring_row(item: dict, ctx: dict) -> dict:
             'id': f"req:{item['id']}",
             'field_key': item.get('field_key'),
             'source': 'requirement',
+            'original_max_score': raw_score,
+            'original_score_text': f'{raw_score:g}分' if raw_score is not None else '',
+            'score_source': 'human_confirmed' if human_confirmed else 'requirement',
+            'human_adjusted': bool(
+                human_confirmed and raw_score is not None and max_score is not None
+                and abs(float(max_score) - float(raw_score)) > 1e-9
+            ),
         },
     )
 
@@ -275,13 +291,18 @@ def _match_table_requirement(
 
     Exact ``field_key`` matches win; title matching is a fallback limited to a
     single unused candidate whose package group does not conflict, so equal
-    titles across packages never collapse onto one requirement item.
+    titles across packages never collapse onto one requirement item. Rejected
+    items participate so their identity is kept and the rejection is respected
+    instead of re-surfacing the parsed entry as a fresh draft.
     """
     used = used if used is not None else set()
-    req_items = [
-        item for item in ctx['items']
-        if item.get('category') == 'scoring' and item.get('review_status') != 'rejected'
-    ]
+    req_items = sorted(
+        [
+            item for item in ctx['items']
+            if item.get('category') == 'scoring'
+        ],
+        key=lambda item: 0 if item.get('review_status') in {'confirmed', 'rejected', 'conflict'} else 1,
+    )
     if field_key:
         for item in req_items:
             if item.get('field_key') == field_key and item['id'] not in used:
@@ -324,24 +345,43 @@ def _table_scoring_row(
         'section_path': source.get('section_path') or [],
         'source': 'parsed_table',
     }]
+    original_max_score = entry.get('max_score')
+    max_score = original_max_score
+    score_text = f'{max_score:g}分' if max_score is not None else ''
+    original_score_text = score_text
+    score_source = 'parsed_table'
+    human_adjusted = False
+    human_confirmed_value = None
     if matched:
         row = ctx['row_by_req'].get(matched['id'])
         section = _resolve_section(matched, row, ctx)
         requirement_item_id = matched['id']
         review_status = matched.get('review_status') or 'draft'
+        if review_status == 'confirmed':
+            human_confirmed_value = (matched.get('normalized_value') or '').strip()
+            human_score = _score_from_value(human_confirmed_value)
+            score_source = 'human_confirmed'
+            if human_score is not None:
+                max_score = human_score
+                score_text = f'{human_score:g}分'
+                human_adjusted = (
+                    original_max_score is None
+                    or abs(float(human_score) - float(original_max_score)) > 1e-9
+                )
+            elif not original_score_text and human_confirmed_value:
+                score_text = human_confirmed_value
     else:
         row = None
         section = _resolve_section({'title': display_title}, None, ctx)
         requirement_item_id = row_identity
         review_status = 'draft'
-    max_score = entry.get('max_score')
     probe_item = {'title': display_title, 'raw_text': entry.get('criteria_raw') or ''}
     return _build_scoring_row(
         ctx,
         requirement_item_id=requirement_item_id,
         title=display_title,
         max_score=max_score,
-        score_text=f'{max_score:g}分' if max_score is not None else '',
+        score_text=score_text,
         criteria_raw=entry.get('criteria_raw') or '',
         tiers=entry.get('tiers') or [],
         proofs=entry.get('proof_requirements') or [],
@@ -358,11 +398,16 @@ def _table_scoring_row(
             'group': entry.get('group') or '',
             'matched_requirement_item_id': matched['id'] if matched else None,
             'page': source.get('page'),
+            'original_max_score': original_max_score,
+            'original_score_text': original_score_text,
+            'score_source': score_source,
+            'human_adjusted': human_adjusted,
+            'human_confirmed_value': human_confirmed_value,
         },
     )
 
 
-def _table_scoring_rows(ctx: dict) -> list[dict]:
+def _table_scoring_rows(ctx: dict, *, include_rejected: bool = False) -> list[dict]:
     entries = scoring_items_from_blocks(ctx.get('parsed_blocks') or [])
     if not entries:
         return []
@@ -375,12 +420,15 @@ def _table_scoring_rows(ctx: dict) -> list[dict]:
         if matched:
             used.add(matched['id'])
         resolved.append((entry, index, matched, field_key))
-    return [
+    rows = [
         _table_scoring_row(
             entry, index, ctx, matched=matched, field_key=field_key, multi_group=multi_group,
         )
         for entry, index, matched, field_key in resolved
     ]
+    if include_rejected:
+        return rows
+    return [row for row in rows if row.get('review_status') != 'rejected']
 
 
 def _expected_total_from_blocks(blocks: list[dict]) -> float | None:
@@ -435,11 +483,29 @@ def _scoring_summary_extras(rows: list[dict], req_scoring: list[dict], ctx: dict
             'id': item['id'],
             'title': item.get('title'),
             'normalized_value': item.get('normalized_value'),
+            'raw_text': (item.get('raw_text') or '')[:800],
+            'field_key': item.get('field_key'),
             'review_status': item.get('review_status') or 'draft',
+            'source_refs': item.get('source_refs') or [],
         }
         for item in req_scoring
         if item['id'] not in matched_ids
     ]
+    pending_review = [
+        entry for entry in unmatched
+        if entry.get('review_status') == 'conflict'
+    ]
+    if pending_review:
+        titles = '、'.join(str(entry.get('title') or '未命名') for entry in pending_review[:5])
+        warnings.append({
+            'code': 'legacy_scoring_pending_review',
+            'count': len(pending_review),
+            'items': [entry.get('title') for entry in pending_review],
+            'message': (
+                f'要求清单中有 {len(pending_review)} 个旧评分候选未能与评分表自动对齐，'
+                f'已保留并标记为待人工核对（{titles}），请确认或驳回'
+            ),
+        })
     return {
         'group_totals': group_totals,
         'expected_total': expected_total,
@@ -448,14 +514,32 @@ def _scoring_summary_extras(rows: list[dict], req_scoring: list[dict], ctx: dict
     }
 
 
+def _rejected_scoring_items(ctx: dict) -> list[dict]:
+    return [
+        {
+            'id': item['id'],
+            'requirement_item_id': item['id'],
+            'title': item.get('title'),
+            'normalized_value': item.get('normalized_value'),
+            'raw_text': (item.get('raw_text') or '')[:1200],
+            'field_key': item.get('field_key'),
+            'review_status': 'rejected',
+            'source_refs': item.get('source_refs') or [],
+        }
+        for item in ctx['items']
+        if item.get('category') == 'scoring' and item.get('review_status') == 'rejected'
+    ]
+
+
 def scoring_analysis(bid_version_id: str, user: Principal) -> dict:
     ctx = _load_context(bid_version_id, user)
     req_scoring = [
         item for item in ctx['items']
         if item.get('category') == 'scoring' and item.get('review_status') != 'rejected'
     ]
-    table_rows = _table_scoring_rows(ctx)
-    if table_rows:
+    all_table_rows = _table_scoring_rows(ctx, include_rejected=True)
+    table_rows = [row for row in all_table_rows if row.get('review_status') != 'rejected']
+    if all_table_rows:
         rows = table_rows
         source = 'parsed_table'
     else:
@@ -467,6 +551,7 @@ def scoring_analysis(bid_version_id: str, user: Principal) -> dict:
     for row in rows:
         by_gap[row['gap_status']] = by_gap.get(row['gap_status'], 0) + 1
     extras = _scoring_summary_extras(table_rows, req_scoring, ctx)
+    rejected_items = _rejected_scoring_items(ctx)
     return {
         'bid_version_id': bid_version_id,
         'project_id': ctx['project_id'],
@@ -481,7 +566,8 @@ def scoring_analysis(bid_version_id: str, user: Principal) -> dict:
             'by_gap_status': by_gap,
             'open_items': sum(1 for row in rows if row['gap_status'] not in {'drafted'}),
             'requirement_scoring_items': len(req_scoring),
-            'table_scoring_items': len(table_rows),
+            'table_scoring_items': len(rows),
+            'rejected_items': len(rejected_items),
             'group_count': len({row.get('group') for row in rows if row.get('group')}),
             'expected_total': extras['expected_total'],
             'groups': extras['group_totals'],
@@ -490,6 +576,7 @@ def scoring_analysis(bid_version_id: str, user: Principal) -> dict:
         },
         'items': rows,
         'unmatched_requirement_scoring': extras['unmatched_requirement_scoring'],
+        'rejected_requirement_scoring': rejected_items,
     }
 
 

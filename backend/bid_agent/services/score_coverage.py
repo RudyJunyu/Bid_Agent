@@ -10,11 +10,9 @@ def scoring_matrix_from_requirements(items: list[dict]) -> list[dict]:
     for index, item in enumerate(items):
         if item.get('category') != 'scoring':
             continue
-        if item.get('review_status') not in {None, 'draft', 'confirmed', 'conflict'}:
-            # Still include draft/confirmed for outline drafting; rejected excluded.
-            if item.get('review_status') == 'rejected':
-                continue
-        if item.get('review_status') == 'rejected':
+        # Rejected decisions and preserved legacy candidates awaiting manual
+        # confirmation (conflict) must not enter auto-generated outlines.
+        if item.get('review_status') in {'rejected', 'conflict'}:
             continue
         title = (item.get('title') or item.get('field_key') or f'评分项{index + 1}').strip()
         value = (item.get('normalized_value') or '').strip()

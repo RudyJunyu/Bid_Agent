@@ -45,7 +45,7 @@ const categoryLabels = {
   overview: "概览", qualification: "资格", rejection: "废标",
   commercial: "商务", technical: "技术", scoring: "评分",
 };
-const reviewLabels = { draft: "草稿", confirmed: "已确认", rejected: "已驳回", conflict: "冲突" };
+const reviewLabels = { draft: "草稿", confirmed: "已确认", rejected: "已驳回", conflict: "待核对" };
 const matrixStatusLabels = {
   uncovered: "未覆盖", mapped: "已映射", drafted: "有草稿",
   responded: "已响应", waived: "豁免", missing_material: "缺材料",
@@ -1125,7 +1125,8 @@ function renderAnalysis() {
   const scoringSource = s.source === "parsed_table" ? "评分表结构化解析" : "要求清单";
   const groupNote = (s.group_count || 0) > 1 ? ` · 共 ${s.group_count} 张评分表` : "";
   const groupTotals = (s.groups || []).filter((group) => group.group).map((group) => `${group.group} ${group.total_score || 0} 分`).join(" / ");
-  $("scoringSummary").textContent = `${scoringSource}${groupNote} · 共 ${s.total_items || 0} 项评分 · 可识别分值 ${s.total_score || 0} 分${groupTotals ? `（${groupTotals}）` : ""} · 已映射章节 ${s.covered_sections || 0} · 已起草 ${s.drafted_sections || 0} · 待处理 ${s.open_items || 0}`;
+  const rejectedNote = (s.rejected_items || 0) > 0 ? ` · 已驳回 ${s.rejected_items} 项` : "";
+  $("scoringSummary").textContent = `${scoringSource}${groupNote} · 共 ${s.total_items || 0} 项评分 · 可识别分值 ${s.total_score || 0} 分${groupTotals ? `（${groupTotals}）` : ""}${rejectedNote} · 已映射章节 ${s.covered_sections || 0} · 已起草 ${s.drafted_sections || 0} · 待处理 ${s.open_items || 0}`;
   const scoringWarnings = s.warnings || scoring.warnings || [];
   if (scoringWarnings.length) {
     const warnRow = element("article", "", "analysis-item gap-medium");
@@ -1141,7 +1142,16 @@ function renderAnalysis() {
     const head = element("div", "", "analysis-item-head");
     head.append(element("div", item.title, "analysis-title"));
     const meta = element("div", "", "analysis-meta");
-    meta.append(analysisTag(item.max_score == null ? "分值未识别" : `满分 ${item.max_score} 分`));
+    if (item.human_adjusted && item.original_max_score != null) {
+      meta.append(analysisTag(`人工确认 ${item.max_score} 分（原表 ${item.original_max_score} 分）`, "ok"));
+    } else if (item.max_score == null) {
+      meta.append(analysisTag("分值未识别"));
+    } else {
+      meta.append(analysisTag(`满分 ${item.max_score} 分`));
+      if (item.score_source === "human_confirmed") meta.append(analysisTag("人工已确认"));
+    }
+    if (item.review_status === "rejected") meta.append(analysisTag("已驳回"));
+    if (item.review_status === "conflict") meta.append(analysisTag("待人工核对"));
     meta.append(analysisTag(scoringGapLabels[item.gap_status] || item.gap_status, scoringGapTones[item.gap_status] || ""));
     if (item.group) meta.append(analysisTag(item.group));
     if (item.dimension) meta.append(analysisTag(item.dimension));
@@ -1160,8 +1170,15 @@ function renderAnalysis() {
   const unmatchedScoring = scoring.unmatched_requirement_scoring || [];
   if (unmatchedScoring.length) {
     const note = element("article", "", "analysis-item");
-    note.append(element("div", "要求清单中未匹配评分表的评分项", "analysis-title"));
-    analysisDetail(note, "可能来自其他评分表片段或旧抽取结果，请人工核对", unmatchedScoring.map((entry) => `${entry.title || "未命名"}${entry.normalized_value ? `（${entry.normalized_value}）` : ""}`));
+    note.append(element("div", "要求清单中未匹配评分表的评分项（待人工核对）", "analysis-title"));
+    analysisDetail(note, "可能来自其他评分表片段、旧抽取结果或人工确认修正，请确认或驳回", unmatchedScoring.map((entry) => `${entry.title || "未命名"}${entry.normalized_value ? `（${entry.normalized_value}）` : ""} · ${reviewLabels[entry.review_status] || entry.review_status || "草稿"}`));
+    scoringBox.append(note);
+  }
+  const rejectedScoring = scoring.rejected_requirement_scoring || [];
+  if (rejectedScoring.length) {
+    const note = element("article", "", "analysis-item");
+    note.append(element("div", "已驳回的评分项（不计入评分分析）", "analysis-title"));
+    analysisDetail(note, "保留驳回记录，可在要求清单中恢复", rejectedScoring.map((entry) => `${entry.title || "未命名"}${entry.normalized_value ? `（${entry.normalized_value}）` : ""} · 已驳回`));
     scoringBox.append(note);
   }
 

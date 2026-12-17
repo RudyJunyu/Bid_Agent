@@ -60,6 +60,10 @@ def rebuild_matrix(bid_version_id: str, user: Principal) -> dict:
         item for item in items
         if item.get('category') in MATRIX_CATEGORIES
         and item.get('review_status') != 'rejected'
+        and not (
+            item.get('category') == 'scoring'
+            and item.get('review_status') == 'conflict'
+        )
     ]
     sections = bid.get('sections') or []
     section_by_key = {str(item.get('section_key') or ''): item for item in sections}

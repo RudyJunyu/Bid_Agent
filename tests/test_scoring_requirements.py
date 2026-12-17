@@ -9,6 +9,11 @@ from bid_agent.repositories import requirements as requirement_repo
 from bid_agent.repositories.platform import new_id, now, transaction
 from bid_agent.services.evidence_section import generate_from_evidence
 from bid_agent.services.requirement_extract import extract_and_store
+from bid_agent.services.scoring_requirements import (
+    merge_scoring_items,
+    sync_scoring_requirements,
+)
+from bid_agent.services.scoring_table import scoring_items_from_blocks
 
 USER = Principal('local', '__local__', True)
 
@@ -260,3 +265,330 @@ def test_scoring_analysis_surfaces_unmatched_requirement_scoring_and_fallback(cl
     assert analysis['summary']['source'] == 'parsed_table'
     unmatched = analysis['unmatched_requirement_scoring']
     assert any(entry['title'] == '价格分' and entry['normalized_value'] == '30分' for entry in unmatched)
+
+
+def _multi_package_performance_only_blocks():
+    table = '\n'.join([
+        '| 类别 | 评分内容 | 评分标准 | 分值范围 |',
+        '| --- | --- | --- | --- |',
+        '| 技术资信分 （70 分） | 业绩 | 每提供一个得1分，满分6分。提供合同扫描件。 | 0-6分 |',
+    ])
+    return [
+        _text('第1 包：', bid='p1'),
+        _table(table, bid='t1', page='64'),
+        _text('本项目综合评分满分为 100 分。', bid='total', path=('第一章 招标公告',)),
+    ]
+
+
+def test_outline_preview_is_read_only_and_protects_linked_legacy_responses(client):
+    project_id, version_id = _seed_project(client)
+    requirement_repo.replace_drafts(
+        project_id=project_id,
+        document_version_id=version_id,
+        job_id=None,
+        extractor_version='b07-rule-v2',
+        user=USER,
+        items=[
+            {
+                'category': 'scoring',
+                'title': '业绩',
+                'raw_text': '每提供一个得1分，最高得6分。',
+                'normalized_value': '6分',
+                'confidence': 0.7,
+                'review_status': 'draft',
+                'source_refs': [],
+            },
+            {
+                'category': 'scoring',
+                'title': '价格分',
+                'raw_text': '低价优先法，满分30分。',
+                'normalized_value': '30分',
+                'confidence': 0.7,
+                'review_status': 'draft',
+                'source_refs': [],
+            },
+        ],
+    )
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    legacy_outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    )
+    assert legacy_outline.status_code == 200, legacy_outline.text
+    legacy_bid_id = legacy_outline.json()['bid_version']['id']
+    rebuilt = client.post(f'/v1/bid-versions/{legacy_bid_id}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    legacy_rows = [
+        row for row in rebuilt.json()['rows'] if row['requirement_category'] == 'scoring'
+    ]
+    assert len(legacy_rows) == 2
+    legacy_ids = {row['requirement_item_id'] for row in legacy_rows}
+    for row in legacy_rows:
+        patched = client.patch(
+            f'/v1/requirement-responses/{row["id"]}',
+            json={
+                'response_status': 'responded',
+                'response_summary': '保留人工响应',
+                'notes': 'manual',
+            },
+        )
+        assert patched.status_code == 200, patched.text
+
+    _store_parsed_job(project_id, version_id, _multi_package_performance_only_blocks())
+    # save=false must not touch requirements, responses or bid versions.
+    preview = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id, 'save': False},
+    )
+    assert preview.status_code == 200, preview.text
+    assert 'bid_version' not in preview.json()
+    assert any('业绩' in section['title'] for section in preview.json()['sections'])
+
+    requirements_after_preview = client.get(
+        f'/v1/document-versions/{version_id}/requirements',
+    ).json()['items']
+    preview_scoring = [
+        item for item in requirements_after_preview if item['category'] == 'scoring'
+    ]
+    assert {item['id'] for item in preview_scoring} == legacy_ids
+    assert all(item['review_status'] == 'draft' for item in preview_scoring)
+    bids_after_preview = client.get(f'/v1/projects/{project_id}/bid-versions').json()
+    assert len(bids_after_preview['bid_versions']) == 1
+    response_after_preview = client.get(
+        f'/v1/bid-versions/{legacy_bid_id}/response-matrix',
+    ).json()
+    assert {
+        row['requirement_item_id']: (row['response_status'], row['notes'])
+        for row in response_after_preview['rows']
+        if row['requirement_category'] == 'scoring'
+    } == {req_id: ('responded', 'manual') for req_id in legacy_ids}
+
+    # A saved generation upgrades canonical items but preserves legacy linked
+    # requirements as conflict and keeps the historical bid response intact.
+    saved = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id, 'save': True},
+    )
+    assert saved.status_code == 200, saved.text
+    new_bid_id = saved.json()['bid_version']['id']
+    assert new_bid_id != legacy_bid_id
+    assert all(
+        '价格分' not in section['title']
+        for section in saved.json()['sections']
+    )
+    requirements_after_save = client.get(
+        f'/v1/document-versions/{version_id}/requirements',
+    ).json()['items']
+    scoring_after_save = [
+        item for item in requirements_after_save if item['category'] == 'scoring'
+    ]
+    preserved = [item for item in scoring_after_save if item['id'] in legacy_ids]
+    assert {item['id'] for item in preserved} == legacy_ids
+    assert all(item['review_status'] == 'conflict' for item in preserved)
+    assert any(
+        item['review_status'] == 'draft' and '业绩' in item['title']
+        for item in scoring_after_save
+        if item['id'] not in legacy_ids
+    )
+    assert sync_scoring_requirements(
+        project_id=project_id, document_version_id=version_id, user=USER,
+    ) is None
+    old_matrix = client.get(
+        f'/v1/bid-versions/{legacy_bid_id}/response-matrix',
+    ).json()
+    old_responses = {
+        row['requirement_item_id']: row
+        for row in old_matrix['rows'] if row['requirement_category'] == 'scoring'
+    }
+    for req_id in legacy_ids:
+        assert req_id in old_responses
+        assert old_responses[req_id]['response_status'] == 'responded'
+        assert old_responses[req_id]['notes'] == 'manual'
+    # Rebuilding the old matrix keeps protected manual responses even though the
+    # preserved conflict rows are excluded from auto-generated matrix targets.
+    rebuilt_again = client.post(f'/v1/bid-versions/{legacy_bid_id}/response-matrix/rebuild')
+    assert rebuilt_again.status_code == 200, rebuilt_again.text
+    assert {
+        row['requirement_item_id']: (row['response_status'], row['notes'])
+        for row in rebuilt_again.json()['rows']
+        if row['requirement_item_id'] in legacy_ids
+    } == {req_id: ('responded', 'manual') for req_id in legacy_ids}
+
+
+def test_rejected_scoring_item_stays_excluded_and_confirmed_score_is_used(client):
+    project_id, version_id = _seed_project(client)
+    _store_parsed_job(project_id, version_id, _multi_package_blocks())
+    requirement_repo.replace_drafts(
+        project_id=project_id,
+        document_version_id=version_id,
+        job_id=None,
+        extractor_version='b07-rule-v2',
+        user=USER,
+        items=[{
+            'category': 'qualification',
+            'title': '营业执照',
+            'raw_text': '提供有效营业执照副本复印件。',
+            'normalized_value': '有效营业执照',
+            'confidence': 0.9,
+            'review_status': 'confirmed',
+            'source_refs': [],
+        }],
+    )
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    )
+    assert outline.status_code == 200, outline.text
+    bid_id = outline.json()['bid_version']['id']
+    items = client.get(f'/v1/document-versions/{version_id}/requirements').json()['items']
+    scoring_by_title = {
+        item['title']: item for item in items if item['category'] == 'scoring'
+    }
+    first = scoring_by_title['业绩（第1包）']
+    second = scoring_by_title['业绩（第2包）']
+    confirmed = client.post(
+        f'/v1/requirements/{first["id"]}/review',
+        json={'review_status': 'confirmed', 'normalized_value': '8分'},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    rejected = client.post(
+        f'/v1/requirements/{second["id"]}/review',
+        json={'review_status': 'rejected', 'normalized_value': '不纳入本次响应'},
+    )
+    assert rejected.status_code == 200, rejected.text
+
+    analysis = client.get(f'/v1/bid-versions/{bid_id}/scoring-analysis').json()
+    titles = [row['title'] for row in analysis['items']]
+    assert '业绩（第1包）' in titles
+    assert '业绩（第2包）' not in titles
+    assert analysis['summary']['total_items'] == 3
+    assert analysis['summary']['total_score'] == 68.0
+    assert analysis['summary']['rejected_items'] == 1
+    assert any(
+        entry['id'] == second['id'] and entry['review_status'] == 'rejected'
+        for entry in analysis['rejected_requirement_scoring']
+    )
+    adjusted = next(row for row in analysis['items'] if row['title'] == '业绩（第1包）')
+    assert adjusted['max_score'] == 8.0
+    assert adjusted['score_text'] == '8分'
+    assert adjusted['original_max_score'] == 6.0
+    assert adjusted['original_score_text'] == '6分'
+    assert adjusted['score_source'] == 'human_confirmed'
+    assert adjusted['human_adjusted'] is True
+    assert adjusted['human_confirmed_value'] == '8分'
+
+    gaps = client.get(f'/v1/bid-versions/{bid_id}/material-gaps').json()
+    assert all(
+        gap.get('requirement_item_id') != second['id']
+        for gap in gaps['gaps']
+        if gap['category'] == 'scoring'
+    )
+
+
+def test_partial_scoring_table_preserves_unmatched_legacy_candidates(client):
+    parsed_entries = [
+        {'title': '业绩', 'group': '', 'max_score': 6, 'criteria_raw': '每提供一个得1分，满分6分。'}
+    ]
+    merged = merge_scoring_items(
+        [
+            {
+                'id': 'old_perf',
+                'category': 'scoring',
+                'title': '业绩',
+                'raw_text': '每提供一个得1分，满分6分。',
+                'normalized_value': '6分',
+                'confidence': 0.7,
+                'review_status': 'draft',
+                'source_refs': [],
+            },
+            {
+                'id': 'old_price',
+                'category': 'scoring',
+                'title': '价格分',
+                'raw_text': '低价优先法，满分30分。',
+                'normalized_value': '30分',
+                'confidence': 0.7,
+                'review_status': 'draft',
+                'source_refs': [],
+            },
+        ],
+        parsed_entries,
+    )
+    merged_scoring = [item for item in merged if item['category'] == 'scoring']
+    assert not any(item.get('id') == 'old_perf' for item in merged_scoring)
+    preserved_price = next(item for item in merged_scoring if item.get('id') == 'old_price')
+    assert preserved_price['review_status'] == 'conflict'
+
+    project_id, version_id = _seed_project(client)
+    requirement_repo.replace_drafts(
+        project_id=project_id,
+        document_version_id=version_id,
+        job_id=None,
+        extractor_version='b07-rule-v2',
+        user=USER,
+        items=[
+            {
+                'category': 'scoring',
+                'title': '业绩',
+                'raw_text': '每提供一个得1分，满分6分。',
+                'normalized_value': '6分',
+                'confidence': 0.7,
+                'review_status': 'draft',
+                'source_refs': [],
+            },
+            {
+                'category': 'scoring',
+                'title': '价格分',
+                'raw_text': '低价优先法，满分30分。',
+                'normalized_value': '30分',
+                'confidence': 0.7,
+                'review_status': 'draft',
+                'source_refs': [],
+            },
+        ],
+    )
+    blocks = _multi_package_performance_only_blocks()
+    assert len(scoring_items_from_blocks(blocks)) == 1
+    _store_parsed_job(project_id, version_id, blocks)
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id, 'save': True},
+    )
+    assert outline.status_code == 200, outline.text
+    section_titles = [section['title'] for section in outline.json()['sections']]
+    assert any('业绩' in title for title in section_titles)
+    assert all('价格分' not in title for title in section_titles)
+
+    items = client.get(f'/v1/document-versions/{version_id}/requirements').json()['items']
+    scoring = [item for item in items if item['category'] == 'scoring']
+    preserved = [item for item in scoring if item['title'] == '价格分']
+    assert len(preserved) == 1
+    assert preserved[0]['review_status'] == 'conflict'
+    assert any(item['title'] == '业绩' and item['review_status'] == 'draft' for item in scoring)
+
+    analysis = client.get(
+        f'/v1/bid-versions/{outline.json()["bid_version"]["id"]}/scoring-analysis',
+    ).json()
+    assert analysis['summary']['source'] == 'parsed_table'
+    assert analysis['summary']['total_items'] == 1
+    assert analysis['summary']['total_score'] == 6.0
+    unmatched = analysis['unmatched_requirement_scoring']
+    assert any(
+        entry['title'] == '价格分'
+        and entry['review_status'] == 'conflict'
+        and entry['raw_text'] == '低价优先法，满分30分。'
+        for entry in unmatched
+    )
+    assert any(
+        warning['code'] == 'legacy_scoring_pending_review'
+        for warning in analysis['summary']['warnings']
+    )
+    gaps = client.get(
+        f'/v1/bid-versions/{outline.json()["bid_version"]["id"]}/material-gaps',
+    ).json()
+    assert any(
+        warning['code'] == 'legacy_scoring_pending_review'
+        for warning in gaps['warnings']
+    )

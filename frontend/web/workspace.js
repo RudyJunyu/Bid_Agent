@@ -1,4 +1,5 @@
 import { ApiClient } from "./api.js";
+import { buildMatrixPatch } from "./matrix-patch.js";
 
 const api = new ApiClient();
 const $ = (id) => document.getElementById(id);
@@ -1603,31 +1604,44 @@ function renderMatrix() {
         if (section.id === row.section_id) option.selected = true;
         sectionSelect.append(option);
       }
+      const summary = document.createElement("textarea");
+      summary.className = "matrix-notes";
+      summary.placeholder = "响应摘要／响应要点";
+      summary.value = row.response_summary || "";
       const notes = document.createElement("textarea");
       notes.className = "matrix-notes";
-      notes.placeholder = "响应说明／豁免理由";
-      notes.value = row.response_summary || row.notes || "";
+      notes.placeholder = "备注／豁免理由";
+      notes.value = row.notes || "";
+      const summaryField = element("label", "响应摘要");
+      summaryField.append(summary);
+      const notesField = element("label", "备注");
+      notesField.append(notes);
       const markDirty = () => { matrixDirty = true; };
       statusSelect.addEventListener("change", markDirty);
       sectionSelect.addEventListener("change", markDirty);
+      summary.addEventListener("input", markDirty);
       notes.addEventListener("input", markDirty);
       const actions = element("div", "", "actions");
       actions.append(action("保存", async () => {
+        const body = buildMatrixPatch(row, {
+          status: statusSelect.value,
+          sectionId: sectionSelect.value,
+          summary: summary.value,
+          notes: notes.value,
+        });
+        if (!Object.keys(body).length) {
+          notify("没有需要保存的修改");
+          return;
+        }
         await api.request(`/v1/requirement-responses/${row.id}`, {
           method: "PATCH",
-          body: {
-            response_status: statusSelect.value,
-            section_id: sectionSelect.value || null,
-            clear_section: !sectionSelect.value,
-            response_summary: notes.value.trim(),
-            notes: notes.value.trim(),
-          },
+          body,
         });
         notify("响应矩阵条目已更新");
         matrixDirty = false;
         await loadMatrix(false);
       }));
-      card.append(statusSelect, sectionSelect, notes, actions);
+      card.append(statusSelect, sectionSelect, summaryField, notesField, actions);
     }
     rowsBox.append(card);
   }

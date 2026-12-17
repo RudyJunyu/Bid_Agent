@@ -210,9 +210,12 @@ def update_row(
     manual_status = bool(
         row.get('manual_fields') is not None and 'response_status' in row['manual_fields']
     )
+    explicit_status_change = (
+        response_status is not None and response_status != row.get('response_status')
+    )
     if (
         section_changed
-        and response_status is None
+        and not explicit_status_change
         and not manual_status
         and row.get('response_status') in AUTO_RESPONSE_STATUSES
     ):

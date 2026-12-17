@@ -16,6 +16,7 @@ Bid_Agent/
 ├── frontend/
 │   ├── web/                     # 浏览器静态页：工作台 + 原分析工具
 │   │   ├── workspace.html/.js   # 默认首页：原件、要求、闸门、审查、导出
+│   │   ├── matrix-patch.js      # 响应矩阵差量 PATCH 请求体构造（工作台与契约测试共用）
 │   │   ├── index.html/app.js    # 旧分析／知识库／标书工具
 │   │   ├── api.js               # 同源 /api 客户端
 │   │   └── legacy-session.js    # 认证会话与 CSRF 共享

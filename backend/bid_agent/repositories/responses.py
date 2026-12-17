@@ -477,6 +477,7 @@ def update_response(
         ).fetchone()
         if not row:
             raise NotFoundError('响应矩阵条目不存在')
+        row = dict(row)
         check_access(conn, row['project_id'], user, write=True)
 
         parsed_manual = _parse_manual_fields(row['manual_fields_json'])
@@ -485,12 +486,13 @@ def update_response(
             # Legacy rebuilds always preserved is_mandatory.
             manual_fields.add('is_mandatory')
             if row['section_id']:
-                _, _, conflict = _section_group_conflict(dict(row))
+                _, _, conflict = _section_group_conflict(row)
                 if not conflict:
                     manual_fields.add('section_id')
         else:
             manual_fields = parsed_manual
-        if response_status is not None:
+        status_changed = response_status is not None and response_status != row['response_status']
+        if status_changed:
             manual_fields.add('response_status')
         if section_id is not None or clear_section:
             manual_fields.add('section_id')
@@ -503,7 +505,7 @@ def update_response(
         if is_mandatory is not None:
             manual_fields.add('is_mandatory')
 
-        if response_status is not None:
+        if status_changed:
             status = response_status
         elif derived_status is not None:
             status = derived_status

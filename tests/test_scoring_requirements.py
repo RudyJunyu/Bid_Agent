@@ -1,7 +1,12 @@
 """Canonical scoring identity, multi-package isolation and main-chain integration."""
+import base64
 import io
 import json
+import shutil
+import subprocess
+from pathlib import Path
 
+import pytest
 from docx import Document
 
 from bid_agent.core.identity import Principal
@@ -1252,3 +1257,225 @@ def test_sqlite_v13_migration_adds_response_manual_fields_and_review_note(tmp_pa
         assert 'manual_fields_json' in response_columns
         assert 'review_note' in item_columns
         assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 13
+
+
+def test_patch_legacy_response_after_v13_upgrade_without_matrix_rebuild(client):
+    _project_id, _version_id, bid = _seed_outline_bid(client)
+    first = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert first.status_code == 200, first.text
+    row = next(
+        item for item in first.json()['rows']
+        if item['requirement_title'].startswith('业绩（第1包）')
+    )
+    original_section = row['section_id']
+    # Simulate a historical row migrated from SQLite v12 to v13: the tracking
+    # column exists but holds NULL until the first rebuild or edit.
+    with transaction(immediate=True) as conn:
+        conn.execute(
+            '''UPDATE requirement_responses
+               SET manual_fields_json=NULL, response_status='mapped',
+                   response_summary='旧摘要', notes='旧备注'
+               WHERE id=?''',
+            (row['id'],),
+        )
+
+    patched = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'notes': '升级后首次修改备注'},
+    )
+    assert patched.status_code == 200, patched.text
+    updated = patched.json()['row']
+    assert updated['notes'] == '升级后首次修改备注'
+    assert updated['response_summary'] == '旧摘要'
+    assert updated['response_status'] == 'mapped'
+    assert updated['section_id'] == original_section
+    assert 'notes' in updated['manual_fields']
+    assert 'response_status' not in updated['manual_fields']
+
+
+def test_workspace_diff_patch_move_preserves_summary_and_notes(client):
+    _project_id, _version_id, bid = _seed_outline_bid(client)
+    sections = bid['sections']
+    pkg1_perf = next(section for section in sections if section['title'].startswith('业绩（第1包）'))
+    commercial = next(section for section in sections if section['section_key'] == 'commercial')
+    first = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert first.status_code == 200, first.text
+    row = next(
+        item for item in first.json()['rows']
+        if item['requirement_title'].startswith('业绩（第1包）')
+    )
+    saved = client.patch(
+        f'/v1/bid-sections/{pkg1_perf["id"]}',
+        json={'body_markdown': '业绩（第1包）实质正文：提供合同扫描件与验收证明。'},
+    )
+    assert saved.status_code == 200, saved.text
+    drafted = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert drafted.status_code == 200, drafted.text
+    drafted_row = next(item for item in drafted.json()['rows'] if item['id'] == row['id'])
+    assert drafted_row['response_status'] == 'drafted'
+
+    annotated = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'response_summary': '人工摘要', 'notes': '人工备注'},
+    )
+    assert annotated.status_code == 200, annotated.text
+    assert annotated.json()['row']['response_summary'] == '人工摘要'
+    assert annotated.json()['row']['notes'] == '人工备注'
+
+    # Exact diff payload emitted by the workspace when only the section changed.
+    moved = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'section_id': commercial['id'], 'clear_section': False},
+    )
+    assert moved.status_code == 200, moved.text
+    moved_row = moved.json()['row']
+    assert moved_row['section_id'] == commercial['id']
+    assert moved_row['section_has_body'] is False
+    assert moved_row['response_status'] == 'mapped'
+    assert '章节正文待补充' in moved_row['missing_materials']
+    assert moved_row['response_summary'] == '人工摘要'
+    assert moved_row['notes'] == '人工备注'
+    assert 'response_summary' in moved_row['manual_fields']
+    assert 'notes' in moved_row['manual_fields']
+    assert 'section_id' in moved_row['manual_fields']
+    assert 'response_status' not in moved_row['manual_fields']
+
+    rebuilt = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    rebuilt_row = next(item for item in rebuilt.json()['rows'] if item['id'] == row['id'])
+    assert rebuilt_row['section_id'] == commercial['id']
+    assert rebuilt_row['response_status'] == 'mapped'
+    assert '章节正文待补充' in rebuilt_row['missing_materials']
+    assert rebuilt_row['response_summary'] == '人工摘要'
+    assert rebuilt_row['notes'] == '人工备注'
+
+
+def test_unchanged_status_in_legacy_workspace_body_still_recomputes(client):
+    _project_id, _version_id, bid = _seed_outline_bid(client)
+    sections = bid['sections']
+    pkg1_perf = next(section for section in sections if section['title'].startswith('业绩（第1包）'))
+    commercial = next(section for section in sections if section['section_key'] == 'commercial')
+    first = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert first.status_code == 200, first.text
+    row = next(
+        item for item in first.json()['rows']
+        if item['requirement_title'].startswith('业绩（第1包）')
+    )
+    saved = client.patch(
+        f'/v1/bid-sections/{pkg1_perf["id"]}',
+        json={'body_markdown': '业绩（第1包）实质正文：提供合同扫描件与验收证明。'},
+    )
+    assert saved.status_code == 200, saved.text
+    drafted = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert drafted.status_code == 200, drafted.text
+    assert next(item for item in drafted.json()['rows'] if item['id'] == row['id'])['response_status'] == 'drafted'
+
+    # Older cached workbench bundles sent the unchanged status together with the
+    # new section; an unchanged status must not count as a manual override.
+    moved = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={
+            'response_status': 'drafted',
+            'section_id': commercial['id'],
+            'clear_section': False,
+        },
+    )
+    assert moved.status_code == 200, moved.text
+    moved_row = moved.json()['row']
+    assert moved_row['response_status'] == 'mapped'
+    assert '章节正文待补充' in moved_row['missing_materials']
+    assert 'response_status' not in moved_row['manual_fields']
+
+
+def test_notes_only_patch_does_not_lock_status_or_section(client):
+    _project_id, _version_id, bid = _seed_outline_bid(client)
+    sections = bid['sections']
+    pkg2_perf = next(section for section in sections if section['title'].startswith('业绩（第2包）'))
+    first = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert first.status_code == 200, first.text
+    row = next(
+        item for item in first.json()['rows']
+        if item['requirement_title'].startswith('业绩（第2包）')
+    )
+    assert row['manual_fields'] == []
+    assert row['section_link_source'] == 'auto'
+
+    noted = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'notes': '仅修改备注'},
+    )
+    assert noted.status_code == 200, noted.text
+    noted_row = noted.json()['row']
+    assert noted_row['notes'] == '仅修改备注'
+    assert noted_row['response_summary'] == row['response_summary']
+    assert noted_row['response_status'] == row['response_status']
+    assert noted_row['section_id'] == pkg2_perf['id']
+    assert noted_row['manual_fields'] == ['notes']
+    assert noted_row['section_link_source'] == 'auto'
+
+    summarized = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'response_summary': '人工摘要'},
+    )
+    assert summarized.status_code == 200, summarized.text
+    assert summarized.json()['row']['notes'] == '仅修改备注'
+    assert summarized.json()['row']['response_summary'] == '人工摘要'
+    assert sorted(summarized.json()['row']['manual_fields']) == ['notes', 'response_summary']
+
+    saved = client.patch(
+        f'/v1/bid-sections/{pkg2_perf["id"]}',
+        json={'body_markdown': '业绩（第2包）实质正文：提供本包合同与验收材料。'},
+    )
+    assert saved.status_code == 200, saved.text
+    rebuilt = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    final_row = next(item for item in rebuilt.json()['rows'] if item['id'] == row['id'])
+    assert final_row['response_status'] == 'drafted'
+    assert final_row['section_id'] == pkg2_perf['id']
+    assert final_row['response_summary'] == '人工摘要'
+    assert final_row['notes'] == '仅修改备注'
+
+
+def test_workspace_matrix_patch_body_contract():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js 不可用，跳过前端请求体契约测试')
+    root = Path(__file__).resolve().parents[1]
+    module_path = root / 'frontend' / 'web' / 'matrix-patch.js'
+    workspace_source = (root / 'frontend' / 'web' / 'workspace.js').read_text(encoding='utf-8')
+    assert 'buildMatrixPatch(row,' in workspace_source
+    assert 'response_summary: notes.value.trim()' not in workspace_source
+    encoded = base64.b64encode(module_path.read_bytes()).decode('ascii')
+    script = f"""
+import('data:text/javascript;base64,{encoded}').then((mod) => {{
+  const row = {{
+    response_status: 'drafted',
+    section_id: 'sec-1',
+    response_summary: '人工摘要',
+    notes: '人工备注',
+  }};
+  const cases = {{
+    section: mod.buildMatrixPatch(row, {{status: 'drafted', sectionId: 'sec-2', summary: '人工摘要', notes: '人工备注'}}),
+    clear: mod.buildMatrixPatch(row, {{status: 'drafted', sectionId: '', summary: '人工摘要', notes: '人工备注'}}),
+    notes: mod.buildMatrixPatch(row, {{status: 'drafted', sectionId: 'sec-1', summary: '人工摘要', notes: '新备注'}}),
+    summary: mod.buildMatrixPatch(row, {{status: 'drafted', sectionId: 'sec-1', summary: '新摘要', notes: '人工备注'}}),
+    status: mod.buildMatrixPatch(row, {{status: 'responded', sectionId: 'sec-1', summary: '人工摘要', notes: '人工备注'}}),
+    unchanged: mod.buildMatrixPatch(row, {{status: 'drafted', sectionId: 'sec-1', summary: '人工摘要', notes: '人工备注'}}),
+  }};
+  console.log(JSON.stringify(cases));
+}});
+"""
+    result = subprocess.run(
+        [node, '--input-type=module', '-e', script],
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        check=True,
+    )
+    cases = json.loads(result.stdout)
+    assert cases['section'] == {'section_id': 'sec-2', 'clear_section': False}
+    assert cases['clear'] == {'section_id': None, 'clear_section': True}
+    assert cases['notes'] == {'notes': '新备注'}
+    assert cases['summary'] == {'response_summary': '新摘要'}
+    assert cases['status'] == {'response_status': 'responded'}
+    assert cases['unchanged'] == {}

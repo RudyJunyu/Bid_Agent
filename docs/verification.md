@@ -1,5 +1,13 @@
 # 0.3.0 验证记录
 
+## 2026-12-17 18:40：v13 历史响应首次编辑、工作台差量 PATCH 与摘要／备注独立保护
+
+- **升级后首次编辑兼容**：`responses.update_response` 查询后统一 `dict(row)`，修复 SQLite v12→v13 升级后旧行 `manual_fields_json IS NULL` 在未重建矩阵时直接 PATCH 触发 `AttributeError: 'sqlite3.Row' object has no attribute 'get'`；新增模拟历史行直接 PATCH 备注回归，确认 200 且摘要／状态／章节保持不变。
+- **工作台差量 PATCH**：新增纯函数模块 `frontend/web/matrix-patch.js`，`workspace.js` 保存响应矩阵时只提交变化字段；仅移动章节只发送 `section_id`／`clear_section`，状态按目标章节正文自动重算为 `mapped` 并补「章节正文待补充」；后端仅当 `response_status` 值实际变化时才记为人工覆盖，未变状态组合体不再阻止重算。
+- **响应摘要与备注独立**：矩阵行拆分「响应摘要」与「备注」两个独立输入框，各自差量提交；仅移动章节时两者保持原值，仅改备注时 `manual_fields` 仅含 `notes`，未锁定 `response_status`／`section_id`，后续重建随实际正文更新状态。
+- **新增／扩展回归**：`test_patch_legacy_response_after_v13_upgrade_without_matrix_rebuild`、`test_workspace_diff_patch_move_preserves_summary_and_notes`、`test_unchanged_status_in_legacy_workspace_body_still_recomputes`、`test_notes_only_patch_does_not_lock_status_or_section`、`test_workspace_matrix_patch_body_contract`（Node 实际执行 `matrix-patch.js` 校验差量请求体）。
+- **自动化结果**：SQLite 全量 `python -m pytest -q` **209 passed、4 skipped**；`ruff check backend tests scripts`、`node --check frontend/web/{workspace,matrix-patch,app,api,legacy-session}.js` 通过。PostgreSQL `b08_0004`→`b08_0005` 旧记录编辑验证因本机 Docker Desktop 引擎未连接（`docker info` 失败）阻断未执行；浏览器点击与真实模型全链路未执行；`.tmp-e2e/` 保持未跟踪未提交。
+
 ## 2026-12-17 14:10：历史映射纠错、人工章节状态重算与连续抽取结构化草稿保护
 
 - **章节映射来源与纠错**：`requirement_responses.manual_fields_json` 显式记录人工修改字段，API 行新增 `section_link_source`／`section_group_conflict`／`section_link_warning`，矩阵响应新增 `warnings`；矩阵重建先确定最终章节再重算状态，旧版无来源的跨包错误映射（`manual_fields_json IS NULL` 且章节与要求包组冲突）自动纠正为身份映射章节；人工指定的跨包冲突保留并告警；`bid_analysis._resolve_section` 忽略包组冲突的行内章节并按 `field_key`／`requirement_mapping` 解析。

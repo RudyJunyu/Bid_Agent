@@ -14,11 +14,9 @@ from docx.shared import Pt
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
-# Complete HTML comments are removed only after known truncated parser markers
-# are stripped, so an unclosed marker cannot pair with a later “-->” and
-# swallow the prose in between.
-_COMMENT_RE = re.compile(r'<!--(?:(?!-->|<!--).)*-->', re.S)
-# Known parser-generated comment prefixes that may be cut off before “-->”.
+# Complete HTML comments and known truncated parser markers share one scanner:
+# a complete comment is removed as a whole, while an unclosed known marker only
+# loses its marker token so following prose is preserved.
 _TRUNCATED_INTERNAL_COMMENT_RE = re.compile(
     r'<!--[ \t]*(?:'
     r'page[ \t]*[:=][ \t]*(?:\d+|unknown)'
@@ -28,6 +26,7 @@ _TRUNCATED_INTERNAL_COMMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _ORPHAN_COMMENT_END_RE = re.compile(r'(?::\s*\d+\s*)?-->')
+_ORPHAN_PAGE_TAIL_RE = re.compile(r':\s*\d+$')
 _PAGE_MARKER_RE = re.compile(r'\[\[\s*(?:page|PAGE|页码)[^\]]*\]\]')
 _INTERNAL_RESIDUE_RE = re.compile(r'<!--|-->|\[\[\s*(?:page|PAGE|页码)[^\]]*\]\]')
 _INLINE_RE = re.compile(
@@ -42,14 +41,26 @@ _HR_RE = re.compile(r'^\s*([-*_])(\s*\1){2,}\s*$')
 _SEP_RE = re.compile(r'^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$')
 
 
+def _is_truncated_marker_span(value: str, match: re.Match[str], close: int) -> bool:
+    """Whether the ``-->`` at *close* is a later orphan end, not this comment's."""
+    between = value[match.end():close]
+    if not between.strip():
+        return False
+    return bool(_ORPHAN_PAGE_TAIL_RE.search(value[match.end():close].rstrip()))
+
+
 def find_truncated_internal_markers(text: str | None) -> list[str]:
     """Return known parser markers whose closing ``-->`` was truncated away."""
     value = text or ''
     markers: list[str] = []
     for match in _TRUNCATED_INTERNAL_COMMENT_RE.finditer(value):
-        tail = value[match.end():match.end() + 8]
-        if re.match(r'[ \t]*-->', tail):
-            continue
+        next_open = value.find('<!--', match.end())
+        close = value.find('-->', match.end())
+        if close != -1 and (next_open == -1 or close < next_open):
+            if not _is_truncated_marker_span(value, match, close):
+                # A complete comment such as ``<!--page:3 -->`` or
+                # ``<!-- table 内部备注 -->`` is not a truncated marker.
+                continue
         markers.append(match.group(0).strip())
     return markers
 
@@ -62,13 +73,44 @@ def find_internal_markup_residue(text: str | None) -> list[str]:
 def clean_internal_markup(text: str | None) -> str:
     """Remove HTML comments and internal page markers before rendering.
 
-    Truncated ``<!-- page:N`` / ``<!-- table page=...`` fragments are removed
-    only up to the end of the known marker token, so normal prose on the same
-    line is preserved. Unknown unclosed comments are left for residue checks
-    instead of deleting the remainder of the document.
+    Complete HTML comments (including ones that begin with a known parser
+    marker but contain extra text) are removed as a whole. Truncated
+    ``<!-- page:N`` / ``<!-- table page=...`` fragments are removed only up to
+    the end of the known marker token, so normal prose on the same line is
+    preserved. Unknown unclosed comments are left for residue checks instead
+    of deleting the remainder of the document.
     """
-    cleaned = _TRUNCATED_INTERNAL_COMMENT_RE.sub('', text or '')
-    cleaned = _COMMENT_RE.sub('', cleaned)
+    value = text or ''
+    out: list[str] = []
+    pos = 0
+    length = len(value)
+    while pos < length:
+        start = value.find('<!--', pos)
+        if start == -1:
+            out.append(value[pos:])
+            break
+        out.append(value[pos:start])
+        next_open = value.find('<!--', start + 4)
+        close = value.find('-->', start + 4)
+        has_close = close != -1 and (next_open == -1 or close < next_open)
+        marker = _TRUNCATED_INTERNAL_COMMENT_RE.match(value, start)
+        if not has_close:
+            if marker is not None:
+                # Keep prose after a truncated marker; drop only the marker.
+                pos = marker.end()
+            else:
+                # Unknown unclosed opener: keep it for residue detection.
+                out.append('<!--')
+                pos = start + 4
+            continue
+        if marker is not None and _is_truncated_marker_span(value, marker, close):
+            # Known marker was cut off and a later page-end fragment appears:
+            # drop the marker token only, preserving the prose in between.
+            pos = marker.end()
+            continue
+        # Complete HTML comment (with or without known-marker prefix).
+        pos = close + 3
+    cleaned = ''.join(out)
     cleaned = _ORPHAN_COMMENT_END_RE.sub('', cleaned)
     cleaned = _PAGE_MARKER_RE.sub('', cleaned)
     return cleaned
@@ -215,6 +257,11 @@ def render_markdown_body(
     document already emits the section title as a heading.
     """
     text = clean_internal_markup(markdown)
+    residue = find_internal_markup_residue(text)
+    if residue:
+        raise ValueError(
+            f'正文包含未清理的内部标记（{", ".join(sorted(set(residue)))}），已阻断导出'
+        )
     lines = text.splitlines()
     paragraphs_added = 0
     i = 0

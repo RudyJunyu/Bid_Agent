@@ -87,7 +87,72 @@ def test_mandatory_clause_stats_zero_denominator_is_not_100_percent():
     assert stats['display'] == '未检出／无法评估'
     rules = module.scoring_rule_stats([scoring], {'req_score_star': {'response_status': 'drafted'}})
     assert rules['total'] == 1
-    assert rules['responded'] == 1
+    assert rules['drafted'] == 1
+    assert rules['draft_covered'] == 1
+    assert rules['draft_coverage_rate'] == 1.0
+    assert rules['formal_responded'] == 0
+    assert rules['formal_response_rate'] == 0.0
+    assert rules['waived'] == 0
+    assert rules['evidence_sufficient'] is None
+    assert rules['evidence_sufficiency_rate'] is None
+
+
+def test_scoring_rule_stats_separate_draft_formal_waived_and_evidence():
+    module = _load_script('eval_quality_metrics')
+    rules = [
+        {
+            'id': 's1', 'category': 'scoring', 'title': '评分1',
+            'review_status': 'confirmed',
+        },
+        {
+            'id': 's2', 'category': 'scoring', 'title': '评分2',
+            'review_status': 'confirmed',
+        },
+        {
+            'id': 's3', 'category': 'scoring', 'title': '评分3',
+            'review_status': 'confirmed',
+        },
+        {
+            'id': 's4', 'category': 'scoring', 'title': '评分4',
+            'review_status': 'confirmed',
+        },
+    ]
+    responses = {
+        's1': {
+            'response_status': 'drafted', 'section_id': 'sec1',
+            'missing_materials_json': '[]',
+        },
+        's2': {
+            'response_status': 'responded', 'section_id': 'sec2',
+            'missing_materials_json': '[]',
+        },
+        's3': {
+            'response_status': 'waived', 'section_id': '',
+            'missing_materials_json': '',
+        },
+        's4': {
+            'response_status': 'drafted', 'section_id': 'sec4',
+            'missing_materials_json': '["缺少盖章页"]',
+        },
+    }
+    sections = {
+        'sec1': {'id': 'sec1', 'body_markdown': '已生成的实质正文内容。'},
+        'sec2': {'id': 'sec2', 'body_markdown': '正式响应正文内容。'},
+        'sec4': {'id': 'sec4', 'body_markdown': '正文仍含【待补充】。'},
+    }
+    stats = module.scoring_rule_stats(rules, responses, sections)
+    assert stats['total'] == 4
+    assert stats['draft_covered'] == 4
+    assert stats['draft_coverage_rate'] == 1.0
+    assert stats['formal_responded'] == 1
+    assert stats['formal_response_rate'] == 0.25
+    assert stats['waived'] == 1
+    assert stats['waived_rate'] == 0.25
+    assert stats['evidence_sufficient'] == 2
+    assert stats['evidence_sufficiency_rate'] == 0.5
+    assert stats['response_status_counts'] == {
+        'drafted': 2, 'responded': 1, 'waived': 1,
+    }
 
 
 def test_mandatory_clause_stats_requires_matrix_response_and_text_check():
@@ -130,8 +195,42 @@ def test_source_clause_extraction_stats_skips_scoring_prose():
     stats = module.clause_extraction_stats(requirements, snippets)
     assert stats['source_clause_total'] == 1
     assert stats['extracted_clause_items'] == 1
+    assert stats['matched_clause_count'] == 1
     assert stats['text_hit_count'] == 1
     assert stats['itemized_coverage_rate'] == 1.0
+
+
+def test_extraction_coverage_rejects_unrelated_clause_and_keeps_shared_prefix():
+    module = _load_script('eval_quality_metrics')
+    markdown = (
+        '★投标人必须提供有效营业执照。\n'
+        '★投标人必须提供近三年审计报告。\n'
+    )
+    snippets = module.source_mandatory_clause_snippets(markdown)
+    assert len(snippets) == 2
+    assert snippets[0] != snippets[1]
+
+    unrelated = [{
+        'id': 'clause_unrelated', 'category': 'technical', 'title': '★交货期30日',
+        'normalized_value': '★交货期30日', 'raw_text': '★交货期30日',
+        'review_status': 'confirmed',
+    }]
+    stats = module.clause_extraction_stats(unrelated, snippets)
+    assert stats['source_clause_total'] == 2
+    assert stats['extracted_clause_items'] == 1
+    assert stats['matched_clause_count'] == 0
+    assert stats['itemized_coverage_rate'] == 0.0
+    assert stats['text_hit_count'] == 0
+    assert stats['text_coverage_rate'] == 0.0
+
+    partly_related = [{
+        'id': 'clause_one', 'category': 'technical', 'title': '★营业执照要求',
+        'normalized_value': '★投标人必须提供有效营业执照。', 'raw_text': '',
+        'review_status': 'confirmed',
+    }]
+    partial = module.clause_extraction_stats(partly_related, snippets)
+    assert partial['matched_clause_count'] == 1
+    assert partial['itemized_coverage_rate'] == 0.5
 
 
 def test_manual_revision_ratio_compares_final_body_to_llm_version():

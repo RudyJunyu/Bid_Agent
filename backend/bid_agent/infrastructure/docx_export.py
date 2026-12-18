@@ -8,6 +8,7 @@ from xml.etree import ElementTree
 
 from bid_agent.infrastructure.docx_markdown import (
     clean_internal_markup,
+    find_internal_markup_residue,
     inline_plain_text,
     render_markdown_body,
 )
@@ -23,6 +24,11 @@ _DEVIATION_STATUS_LABELS = {
 _DARK_REDACTION = '（暗标隐去）'
 _IDENTITY_GAP = r'[\s\u3000\u200b\u200c\u200d*_`~]*'
 _W_NS = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+_A_NS = '{http://schemas.openxmlformats.org/drawingml/2006/main}'
+_XML_PARAGRAPH_TAGS = {f'{_W_NS}p', f'{_A_NS}p'}
+_XML_TEXT_LOCAL_NAMES = {'t', 'instrText', 'delText'}
+_XML_ALT_TEXT_ATTRS = {'descr', 'title', 'alt'}
+_EMBEDDED_PACKAGE_SUFFIXES = ('.docx', '.xlsx', '.pptx')
 
 
 def _dark_identity_terms(cover_data: dict, extra_terms: Any = None) -> list[str]:
@@ -53,40 +59,62 @@ def _redact_identity(text: Any, terms: list[str]) -> str:
     return result
 
 
-def _xml_part_identity_texts(part: Any) -> list[str]:
-    """Extract visible text and alt-text attributes from an OOXML part."""
+def _xml_local_name(tag: str) -> str:
+    return tag.rsplit('}', 1)[-1] if '}' in tag else tag
+
+
+def _collect_xml_paragraph_texts(node: Any, texts: list[str], buffer: list[str]) -> None:
+    """Collect paragraph text, keeping nested paragraphs (textboxes) separate."""
+    for child in node:
+        tag = str(child.tag or '')
+        if tag in _XML_PARAGRAPH_TAGS:
+            if buffer:
+                joined = ''.join(buffer).strip()
+                if joined:
+                    texts.append(joined)
+                buffer.clear()
+            child_buffer: list[str] = []
+            _collect_xml_paragraph_texts(child, texts, child_buffer)
+            joined = ''.join(child_buffer).strip()
+            if joined:
+                texts.append(joined)
+            continue
+        if _xml_local_name(tag) in _XML_TEXT_LOCAL_NAMES and child.text:
+            buffer.append(child.text)
+        _collect_xml_paragraph_texts(child, texts, buffer)
+
+
+def _xml_part_identity_texts(part: Any, partname: str = 'XML') -> list[str]:
+    """Extract visible text and alt-text attributes from any OOXML part.
+
+    Word stores image alternative text in un-namespaced ``descr`` / ``title``
+    attributes (and occasionally ``alt``); namespaced forms are matched by
+    local attribute name too. Parse failures raise so dark-bid scans fail
+    closed instead of silently skipping a part.
+    """
     blob = getattr(part, 'blob', b'') or b''
     if not blob:
         return []
     try:
         root = ElementTree.fromstring(blob)
-    except ElementTree.ParseError:
-        raw = re.sub(r'<[^>]+>', ' ', blob.decode('utf-8', 'ignore'))
-        return [raw.strip()] if raw.strip() else []
+    except ElementTree.ParseError as exc:
+        raise ValueError(f'无法解析 DOCX XML 部件 {partname}，暗标扫描已阻断') from exc
     texts: list[str] = []
-    paragraph_tag = f'{_W_NS}p'
-    text_tags = {f'{_W_NS}t', f'{_W_NS}instrText', f'{_W_NS}delText'}
-    for paragraph in root.iter(paragraph_tag):
-        joined = ''.join(
-            node.text or '' for node in paragraph.iter() if node.tag in text_tags
-        ).strip()
-        if joined:
-            texts.append(joined)
+    _collect_xml_paragraph_texts(root, texts, [])
     for node in root.iter():
         for key, value in node.attrib.items():
-            if key.endswith(('}descr', '}title')) and value and value.strip():
+            if (
+                _xml_local_name(str(key)).lower() in _XML_ALT_TEXT_ATTRS
+                and value
+                and value.strip()
+            ):
                 texts.append(value.strip())
     return texts
 
 
 def _docx_identity_texts(doc: Any) -> list[str]:
     """Collect every place a dark-bid identity could survive in a DOCX."""
-    texts = [p.text for p in doc.paragraphs if p.text and p.text.strip()]
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                if cell.text and cell.text.strip():
-                    texts.append(cell.text)
+    texts: list[str] = []
     core = doc.core_properties
     for attr in (
         'title', 'subject', 'author', 'last_modified_by', 'keywords', 'category',
@@ -95,30 +123,35 @@ def _docx_identity_texts(doc: Any) -> list[str]:
         value = getattr(core, attr, None)
         if value:
             texts.append(str(value))
-    try:
-        for part in doc.part.package.iter_parts():
-            partname = str(part.partname)
-            if (
-                partname.startswith('/docProps/')
-                and partname.endswith('.xml')
-                and not partname.endswith('/core.xml')
-            ):
-                blob = getattr(part, 'blob', b'') or b''
-                if blob:
-                    raw = re.sub(r'<[^>]+>', ' ', blob.decode('utf-8', 'ignore'))
-                    if raw.strip():
-                        texts.append(raw)
-            elif (
-                partname.startswith('/word/')
-                and partname.endswith('.xml')
-                and partname != '/word/document.xml'
-            ):
-                # Every header/footer variant (default, first-page, even-page),
-                # plus footnotes/endnotes/comments and glossary parts. Body-level
-                # paragraphs and tables above already cover document.xml.
-                texts.extend(_xml_part_identity_texts(part))
-    except Exception:  # noqa: BLE001 — scanning extras must not break inspection
-        pass
+    scanned_document = False
+    for part in doc.part.package.iter_parts():
+        partname = str(part.partname)
+        if partname.startswith('/docProps/') and partname.endswith('.xml'):
+            if partname.endswith('/core.xml'):
+                continue
+            blob = getattr(part, 'blob', b'') or b''
+            if blob:
+                raw = re.sub(r'<[^>]+>', ' ', blob.decode('utf-8', 'ignore'))
+                if raw.strip():
+                    texts.append(raw)
+        elif partname.startswith('/word/') and partname.endswith('.xml'):
+            if partname == '/word/document.xml':
+                scanned_document = True
+            texts.extend(_xml_part_identity_texts(part, partname))
+        elif partname.endswith(_EMBEDDED_PACKAGE_SUFFIXES):
+            blob = getattr(part, 'blob', b'') or b''
+            if blob:
+                raise ValueError(
+                    f'DOCX 包含未扫描的嵌入对象 {partname}，暗标扫描已阻断'
+                )
+    if not scanned_document:
+        # Fallback for unusual packages lacking a standard document part.
+        texts.extend(p.text for p in doc.paragraphs if p.text and p.text.strip())
+        for table in doc.tables:
+            for row in table.rows:
+                for cell in row.cells:
+                    if cell.text and cell.text.strip():
+                        texts.append(cell.text)
     return texts
 
 
@@ -407,6 +440,9 @@ def inspect_docx_structure(
         'html_comments': sum(
             text.count('<!--') + text.count('-->') for text in all_texts
         ),
+        'internal_markup_residue': sum(
+            len(find_internal_markup_residue(text)) for text in all_texts
+        ),
     }
     terms = [str(term).strip() for term in (forbidden_terms or []) if str(term or '').strip()]
     identity_leaks = _docx_identity_leaks(doc, terms)
@@ -467,6 +503,11 @@ def _deviation_description(row: dict) -> str:
 
 def _clean_cell(value: Any) -> str:
     text = clean_internal_markup(str(value or ''))
+    residue = find_internal_markup_residue(text)
+    if residue:
+        raise ValueError(
+            f'表格单元格包含未清理的内部标记（{", ".join(sorted(set(residue)))}），已阻断导出'
+        )
     text = text.replace('\r', ' ').replace('\n', ' ')
     return ' '.join(text.split())
 

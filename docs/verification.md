@@ -626,3 +626,15 @@ python scripts/eval_requirement_recall.py \
 - **P1-2**：`clean_internal_markup` 有限清理已知截断内部标记，不再跨行吞正文（`前段。 <!--page:20 后段必须保留。` 保留后段），新增 `find_truncated_internal_markers`／`find_internal_markup_residue`；回归覆盖截断标记、孤立结尾与未知未闭合注释残留检测。
 - 自动化检查：SQLite 全量 `pytest -q` **274 passed、4 skipped**；`ruff check backend tests scripts`、逐文件 `node --check frontend/web/*.js frontend/desktop/*.js` 通过。
 - 未覆盖：未重新调用真实模型、未运行 PostgreSQL 全量回归与 Word 人工验收；条款级 ★／▲ 抽取仍未实现（覆盖率 0%），真实投标交付仍不建议放行。
+
+## 真实业务质量验收（四）：复核三轮四个问题修复（2026-12-18 15:56）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md) 第 10 节；复算明细 `quality-metrics-round2-fix.json`（两轮目录各一份，未入库）。
+
+- **P0-1 暗标图片替代文字**：`_docx_identity_texts` 统一扫描 `/word/` 下全部 `.xml`（含 `document.xml`），图片替代文字按属性本地名识别 `descr`／`title`／`alt`（兼容无命名空间）；XML 解析失败、未扫描嵌入 Office 包及扫描函数异常均抛 `ValueError` 阻断暗标导出，不再静默忽略。回归构造正文文本、正文图片替代文字、普通页眉文本／图片替代文字、首页页眉、偶数页页脚共 6 处全部检出，并验证异常阻断 `inspect_docx_structure` 与暗标 `build_bid_docx`。
+- **P0-2 HTML 注释空输出保护**：`clean_internal_markup` 单次扫描整体删除完整注释（含 `<!--page:20 内部备注-->`、`<!-- table 内部备注 -->`），已知截断标记仅删除 token 保留正文，未知未闭合 `<!--` 保留给残留检测；`_has_effective_content`、`render_markdown_body`、`_clean_cell` 接入残留阻断；`inspect_docx_structure` 增加 `internal_markup_residue` 统计。回归验证 4 类仅注释／未闭合输出全部拒绝写入。
+- **P1-1 抽取覆盖率假阳性**：源文候选按完整规范化条款精确去重（不再前 6 字合并）；逐条覆盖率改为文本匹配成功数 ÷ 源文候选数并新增 `matched_clause_count`。回归验证无关条款覆盖率 0%、共享前缀的两条要求保留且单条命中为 50%。
+- **P1-2 评分状态拆分**：`scoring_rule_stats` 拆分草稿覆盖、正式响应、豁免、证据充分率，并传入关联章节与缺失材料。第二轮复算：草稿覆盖 30/30（100%）、正式响应 0/30（0%）、豁免 0/30（0%）、证据充分 2/30（6.67%，分样例 1/8、1/13、0/9）；第一轮证据充分 8/30（26.67%）。
+- **两轮指标复算**：常规指标不变（第一轮→第二轮正文 77,421→118,590、占位 309→168、密度 3.99→1.42、必填缺失 18.18%→17.65%、无证据事实 39→50、重复率 3.36%→0.46%、暗标泄漏 0→0）；强制条款均「未检出／无法评估」；源文 ★／▲ 候选由旧口径 38 条修正为 64 条（01/02/03＝1/48/15），逐条抽取 0、匹配覆盖率 0/64（0%）、文本命中 36/64（56.25%）。
+- **自动化检查**：SQLite 全量 `pytest -q` **279 passed、4 skipped**；`ruff check backend tests scripts`、逐文件 `node --check frontend/web/*.js frontend/desktop/*.js`、`git diff --check` 通过。
+- **未覆盖**：未重新调用真实模型、未运行 PostgreSQL 全量回归与 Word 人工验收；条款级 ★／▲ 抽取落库与来源文档／包号／页码／条款编号映射尚未实现，真实投标交付仍不建议放行；暗标扫描不做图片 OCR 视觉识别，嵌入 Office 包按 fail-closed 阻断。

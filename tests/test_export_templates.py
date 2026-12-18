@@ -1,9 +1,11 @@
 """B14 export templates and DOCX structure checklist."""
+import base64
 import io
 import re
 
 import pytest
 from docx import Document
+from docx.oxml.ns import qn
 
 from bid_agent.infrastructure.docx_export import build_bid_docx, inspect_docx_structure
 from bid_agent.infrastructure.export_templates import filter_sections, get_template, list_templates
@@ -754,3 +756,113 @@ def test_internal_markup_cleanup_keeps_prose_after_truncated_comment():
     assert '中间正文保留' in combined
     assert '后段保留' in combined
     assert '<!--' not in combined
+
+
+def test_docx_identity_scan_covers_img_alt_text_and_document_xml():
+    term = '图片替代文字测试有限公司'
+    png = base64.b64decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    )
+    doc = Document()
+    doc.add_paragraph(f'正文 {term}')
+    body_run = doc.add_paragraph().add_run()
+    body_run.add_picture(io.BytesIO(png))
+    body_doc_pr = body_run._r.find('.//' + qn('wp:docPr'))
+    body_doc_pr.set('descr', term)
+
+    section = doc.sections[0]
+    section.different_first_page_header_footer = True
+    section.odd_and_even_pages_header_footer = True
+    section.header.paragraphs[0].text = f'普通页眉 {term}'
+    section.first_page_header.paragraphs[0].text = f'首页页眉 {term}'
+    section.even_page_footer.paragraphs[0].text = f'偶数页页脚 {term}'
+    header_run = section.header.add_paragraph().add_run()
+    header_run.add_picture(io.BytesIO(png))
+    header_doc_pr = header_run._r.find('.//' + qn('wp:docPr'))
+    header_doc_pr.set('title', term)
+
+    stream = io.BytesIO()
+    doc.save(stream)
+    structure = inspect_docx_structure(stream.getvalue(), forbidden_terms=[term])
+    assert structure['identity_leaks'][term] >= 6
+    # Body text, body image alt text, default header text/alt text and
+    # first-page/even-page stories are all included in the scan.
+    assert structure['identity_leak_count'] >= 6
+
+    # Attribute matching is namespace/name agnostic (un-namespaced descr/title).
+    from bid_agent.infrastructure import docx_export
+
+    texts = docx_export._docx_identity_texts(doc)
+    assert any(term in text for text in texts)
+
+
+def test_docx_identity_scan_failure_blocks_dark_export(monkeypatch):
+    from bid_agent.infrastructure import docx_export
+
+    doc = Document()
+    doc.add_paragraph('正文内容')
+    stream = io.BytesIO()
+    doc.save(stream)
+    with monkeypatch.context() as patch:
+        def fail(part, partname='XML'):
+            raise ValueError(f'无法解析 DOCX XML 部件 {partname}，暗标扫描已阻断')
+
+        patch.setattr(docx_export, '_xml_part_identity_texts', fail)
+        with pytest.raises(ValueError, match='暗标扫描已阻断'):
+            docx_export.inspect_docx_structure(stream.getvalue(), forbidden_terms=['测试公司'])
+
+    # build_bid_docx post-save dark scan also propagates scan errors.
+    def fail_dark_scan(doc, terms):
+        raise ValueError('暗标扫描失败，已阻断导出')
+
+    monkeypatch.setattr(docx_export, '_docx_identity_leaks', fail_dark_scan)
+    with pytest.raises(ValueError, match='暗标扫描失败'):
+        docx_export.build_bid_docx(
+            project_name='项目',
+            sections=[{
+                'section_key': 'technical', 'title': '技术方案', 'level': 1,
+                'sort_order': 0, 'body_markdown': '正文内容',
+            }],
+            template_id='dark_technical',
+            identity_terms=['测试公司'],
+        )
+
+
+def test_specific_html_comments_and_residue_are_rejected_by_section_draft():
+    from bid_agent.infrastructure.docx_markdown import (
+        clean_internal_markup,
+        find_internal_markup_residue,
+        render_markdown_body,
+    )
+    from bid_agent.services import evidence_section
+
+    comment_only_inputs = [
+        '<!--内部备注-->',
+        '<!--page:20 内部备注-->',
+        '<!-- table 内部备注 -->',
+        '<!--内部备注',
+    ]
+    for raw in comment_only_inputs:
+        assert evidence_section._has_effective_content(raw) is False
+
+        class CommentLLM:
+            def think(self, messages, **kwargs):
+                return raw
+
+        with pytest.raises(ValueError, match='模型返回空内容或无效正文'):
+            evidence_section.draft_section_with_llm(
+                '技术方案', {'items': [], 'assets': []}, CommentLLM(),
+            )
+
+    assert clean_internal_markup('<!--page:20 内部备注-->') == ''
+    assert clean_internal_markup('<!-- table 内部备注 -->') == ''
+    truncated = clean_internal_markup('前段。 <!--page:20 后段必须保留。')
+    assert '前段。' in truncated and '后段必须保留。' in truncated
+    assert '<!--' not in truncated
+    assert find_internal_markup_residue('<!--内部备注') == ['<!--']
+    assert find_internal_markup_residue('前段。 <!--page:20 后段必须保留。') == []
+
+    # Unclosed unknown markup blocks rendering / export instead of leaking raw tags.
+    doc = Document()
+    with pytest.raises(ValueError, match='内部标记'):
+        render_markdown_body(doc, '前段。 <!--内部备注')

@@ -5,7 +5,10 @@ import json
 import re
 
 from bid_agent.core.identity import Principal
-from bid_agent.infrastructure.docx_markdown import clean_internal_markup
+from bid_agent.infrastructure.docx_markdown import (
+    clean_internal_markup,
+    find_internal_markup_residue,
+)
 from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses
 from bid_agent.services import bid_sections, enterprise_assets, evidence_search
 from bid_agent.services.response_matrix import _substantive_body
@@ -55,7 +58,11 @@ def scrub_unsupported_facts(body: str, corpus: str) -> str:
 
 def _has_effective_content(body: str) -> bool:
     """Whether model output carries prose beyond blank lines, Markdown or headings."""
-    raw = clean_internal_markup(body).strip()
+    cleaned_markup = clean_internal_markup(body)
+    if find_internal_markup_residue(cleaned_markup):
+        # Unclosed or malformed internal markup must not pass as body text.
+        return False
+    raw = cleaned_markup.strip()
     if not raw:
         return False
     lines: list[str] = []

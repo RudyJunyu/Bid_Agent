@@ -272,6 +272,29 @@ def list_assets(
         return result
 
 
+def list_identity_fields(user: Principal) -> list[dict]:
+    """Return every asset's identity fields for dark-bid redaction.
+
+    Deliberately unpaginated and field-limited: a page limit can leave older
+    certificates or company names out of the redaction list, and dark-bid
+    export must fail closed when this query fails.
+    """
+    ensure_member(user)
+    with transaction() as conn:
+        rows = conn.execute(
+            '''SELECT subject_name, certificate_no FROM enterprise_assets
+               WHERE TRIM(COALESCE(subject_name,''))!=''
+                  OR TRIM(COALESCE(certificate_no,''))!='' '''
+        ).fetchall()
+    return [
+        {
+            'subject_name': row['subject_name'] or '',
+            'certificate_no': row['certificate_no'] or '',
+        }
+        for row in rows
+    ]
+
+
 def add_version(
     asset_id: str,
     user: Principal,

@@ -71,7 +71,7 @@ def rejection_alignment_check(ctx: CheckContext) -> list[CheckFinding]:
     return findings
 
 
-_MANDATORY_CATEGORIES = {'technical', 'commercial', 'scoring'}
+_MANDATORY_CATEGORIES = {'technical', 'commercial'}
 _CLAUSE_RULE_TITLE_PREFIXES = ('废标条款：', '资格要求：', '资格条件：', '资格限制：')
 
 
@@ -109,12 +109,15 @@ def _starts_with_mandatory_marker(text: str) -> bool:
 
 
 def _is_mandatory_marker_item(item: dict) -> bool:
-    """Whether an item is a concrete ★／▲／实质性 requirement rather than prose.
+    """Whether an item is a concrete ★／▲／实质性 clause rather than prose.
 
     Legal rejection/qualification catalogue labels (“废标条款：…”) and generic
     scoring sentences such as “满足招标文件全部实质性要求” are not concrete
     mandatory items; treating them as missing requirements produced repeated
-    critical false positives on real samples.
+    critical false positives on real samples. Scoring rules (``category ==
+    'scoring'``) are tracked by score coverage instead: a criterion titled
+    “★项条款响应情况” or “标注★的技术参数…得3分” describes how the ★ clauses
+    are scored, it is not itself a ★ clause to search in the bid body.
     """
     title = str(item.get('title') or '').strip()
     if title.startswith(_CLAUSE_RULE_TITLE_PREFIXES):
@@ -125,10 +128,6 @@ def _is_mandatory_marker_item(item: dict) -> bool:
     marker_text = f'{title} {item.get("normalized_value") or ""}'
     if '★' in marker_text or '▲' in marker_text:
         return True
-    if category == 'scoring':
-        # Scoring criteria routinely mention “★项” in prose; only the item's own
-        # title/value carrying the marker identifies a concrete mandatory item.
-        return False
     raw_text = str(item.get('raw_text') or '').strip()
     if str(item.get('normalized_value') or '').strip():
         if '★' in raw_text or '▲' in raw_text:

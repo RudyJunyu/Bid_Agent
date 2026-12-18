@@ -89,12 +89,11 @@ def _collect_dark_identity_terms(project_id: str, user: Principal, bidder_name: 
     add(bidder_name)
     try:
         project_assets = asset_repo.list_for_project(project_id, user, usable_only=False)
-    except Exception:  # noqa: BLE001 — fall back to explicit bidder name only
-        project_assets = []
-    try:
-        org_assets = asset_repo.list_assets(user, limit=500)
-    except Exception:  # noqa: BLE001
-        org_assets = []
+        org_assets = asset_repo.list_identity_fields(user)
+    except Exception as exc:  # noqa: BLE001 — fail closed for anonymous export
+        raise ValueError(
+            '暗标身份词收集失败，无法确认全部投标人及组织资产身份信息，已阻断暗标导出'
+        ) from exc
     for asset in [*project_assets, *org_assets]:
         add(asset.get('subject_name'))
         add(asset.get('certificate_no'))

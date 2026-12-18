@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT / 'backend'))
 from bid_agent.compliance import checks  # noqa: E402
 from bid_agent.compliance.types import CheckContext  # noqa: E402
 from bid_agent.infrastructure.docx_export import inspect_docx_structure  # noqa: E402
+from bid_agent.infrastructure.docx_markdown import clean_internal_markup  # noqa: E402
 from bid_agent.services import evidence_section  # noqa: E402
 
 FACT_LABEL_RE = re.compile(
@@ -49,6 +50,210 @@ NUMBER_FACT_RE = re.compile(
     r'|\d{4}\s*年\s*\d{1,2}\s*月'
     r'|[A-Z]{2,}[-A-Z0-9]{4,}'
 )
+
+EFFECTIVE_RESPONSE_STATUSES = {'responded', 'waived', 'drafted'}
+_SOURCE_MARKER_RE = re.compile(r'[★▲]')
+_MARKER_EXCLUDE_BEFORE_RE = re.compile(
+    r'(?:标注|加|未加|带|标明|标识|其中|如|为)\s*[“"\'「]?\s*$'
+)
+_MARKER_EXCLUDE_AFTER_RE = re.compile(
+    r'^\s*(?:[|｜]\s*)*(?:[”"\'」]|号|项|标记|标志|代表|评分项|评分办法|条款响应|'
+    r'的条款|条款\s*的|如有其中)'
+)
+_CLAUSE_NOISE_RE = re.compile(r'[\s|｜，。；：、（）()“”"\'《》【】\[\]]+')
+
+
+def _compact_clause(text: str) -> str:
+    return _CLAUSE_NOISE_RE.sub('', text or '')
+
+
+def _clause_after_text(text: str, start: int) -> str:
+    """Read the clause following a marker, joining PDF-wrapped continuation lines."""
+    end = text.find('\n', start)
+    if end == -1:
+        end = len(text)
+    body = text[start + 1:min(end, start + 120)]
+    while len(body) < 90:
+        stripped = body.rstrip()
+        if not stripped or stripped[-1] in '。；;！？!?，,、：:）)':
+            break
+        next_start = end + 1
+        if next_start >= len(text):
+            break
+        next_end = text.find('\n', next_start)
+        if next_end == -1:
+            next_end = len(text)
+        next_line = text[next_start:next_end]
+        if re.match(r'^\s*[★▲|｜]', next_line):
+            break
+        body += next_line
+        end = next_end
+    return body
+
+
+def source_mandatory_clause_snippets(markdown: str) -> list[str]:
+    """Heuristically collect ★／▲ clause snippets from tender source Markdown.
+
+    This is an audit heuristic, not a legal parser. Quoted references
+    (``“★”号条款``), marker legends (``符号说明`` / ``★ 评分项``) and scoring
+    prose (``标注★的…得3分``) are skipped; wrapped PDF lines are joined before
+    comparing.
+    """
+    text = clean_internal_markup(markdown or '')
+    snippets: list[str] = []
+    for match in _SOURCE_MARKER_RE.finditer(text):
+        start = match.start()
+        line_start = text.rfind('\n', 0, start) + 1
+        before = re.sub(r'\s+', ' ', text[max(line_start, start - 24):start])
+        after_raw = _clause_after_text(text, start)
+        if not after_raw.strip():
+            continue
+        after = re.sub(r'\s+', ' ', after_raw)
+        last = before.rstrip()[-1:]
+        if last and last in '“"\'「':
+            continue
+        if _MARKER_EXCLUDE_BEFORE_RE.search(before):
+            continue
+        if _MARKER_EXCLUDE_AFTER_RE.match(after):
+            continue
+        body = re.sub(r'^[\s|｜]+', '', after).strip()
+        if len(body) < 4:
+            continue
+        key = re.sub(r'^\d+(?:\.\d+)*[、.．)）]?\s*', '', body)
+        key = re.sub(r'^[（(]\s*\d+\s*[)）]\s*', '', key)
+        key = _compact_clause(key)
+        if len(key) < 4:
+            continue
+        if any(key.startswith(existing[:6]) or existing.startswith(key[:6]) for existing in snippets):
+            continue
+        snippets.append(key[:24])
+    return snippets
+
+
+def clause_extraction_stats(requirements: list[dict], source_snippets: list[str]) -> dict[str, Any]:
+    """Count concrete ★／▲ requirement items and compare with source clauses."""
+    active = [
+        item for item in requirements
+        if item.get('review_status') not in {'rejected', 'conflict'}
+    ]
+    extracted_items = [item for item in active if checks._is_mandatory_marker_item(item)]
+    corpus = _compact_clause(' '.join(
+        f'{item.get("title") or ""} {item.get("normalized_value") or ""} {item.get("raw_text") or ""}'
+        for item in active
+    ))
+    source_total = len(source_snippets)
+    text_hits = sum(1 for snippet in source_snippets if snippet[:10] in corpus)
+    extracted_total = len(extracted_items)
+    return {
+        'source_clause_total': source_total,
+        'extracted_clause_items': extracted_total,
+        'itemized_coverage_rate': (
+            round(min(1.0, extracted_total / source_total), 4) if source_total else None
+        ),
+        'text_hit_count': text_hits,
+        'text_coverage_rate': round(text_hits / source_total, 4) if source_total else None,
+        'extracted_items': [
+            {'id': item.get('id'), 'title': item.get('title')}
+            for item in extracted_items
+        ],
+    }
+
+
+def mandatory_clause_stats(
+    requirements: list[dict],
+    responses_by_req: dict[str, dict[str, Any]],
+    star_missing_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Per-clause mandatory response stats; zero denominator is not 100%."""
+    clauses = [
+        item for item in requirements
+        if item.get('review_status') not in {'rejected', 'conflict'}
+        and checks._is_mandatory_marker_item(item)
+    ]
+    star_missing_ids = star_missing_ids or set()
+    items: list[dict[str, Any]] = []
+    missing = 0
+    for item in clauses:
+        item_id = str(item.get('id') or '')
+        row = responses_by_req.get(item_id) or {}
+        status = str(row.get('response_status') or 'uncovered')
+        text_missing = item_id in star_missing_ids
+        responded = status in EFFECTIVE_RESPONSE_STATUSES and not text_missing
+        if not responded:
+            missing += 1
+        items.append({
+            'id': item_id,
+            'title': item.get('title') or '',
+            'response_status': status,
+            'text_check_missing': text_missing,
+            'responded': responded,
+        })
+    total = len(clauses)
+    if total:
+        rate = round((total - missing) / total, 4)
+        state = 'evaluated'
+        display = f'{total - missing}/{total}（{rate:.0%}）'
+    else:
+        rate = None
+        state = 'not_detected'
+        display = '未检出／无法评估'
+    return {
+        'total': total,
+        'responded': total - missing,
+        'missing': missing,
+        'rate': rate,
+        'status': state,
+        'display': display,
+        'items': items,
+    }
+
+
+def scoring_rule_stats(
+    requirements: list[dict],
+    responses_by_req: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Scoring criteria are tracked separately from concrete mandatory clauses."""
+    rules = [
+        item for item in requirements
+        if item.get('category') == 'scoring'
+        and item.get('review_status') not in {'rejected', 'conflict'}
+    ]
+    status_counts: dict[str, int] = {}
+    responded = 0
+    for item in rules:
+        row = responses_by_req.get(str(item.get('id') or '')) or {}
+        status = str(row.get('response_status') or 'uncovered')
+        status_counts[status] = status_counts.get(status, 0) + 1
+        if status in EFFECTIVE_RESPONSE_STATUSES:
+            responded += 1
+    return {
+        'total': len(rules),
+        'responded': responded,
+        'response_status_counts': status_counts,
+        'note': '评分规则单独统计，不计入强制条款响应率',
+    }
+
+
+def _parsed_source_markdown(conn: sqlite3.Connection, document_version_id: str | None) -> str:
+    if not document_version_id or not _table_exists(conn, 'parsed_documents'):
+        return ''
+    rows = conn.execute(
+        'SELECT result_json FROM parsed_documents WHERE document_version_id=?',
+        (document_version_id,),
+    ).fetchall()
+    if not rows or not rows[-1]['result_json']:
+        return ''
+    try:
+        parsed = json.loads(rows[-1]['result_json'])
+    except ValueError:
+        return ''
+    markdown = str(parsed.get('markdown') or '')
+    if not markdown:
+        markdown = '\n'.join(
+            str(section.get('content') or '')
+            for section in (parsed.get('sections') or [])
+        )
+    return markdown
 
 
 def labeled_fact_stats(bodies: list[str]) -> dict[str, Any]:
@@ -177,6 +382,17 @@ def evaluate_sample(
                 'FROM bid_section_versions ORDER BY version',
             ):
                 versions_by_section.setdefault(row['section_id'], []).append(dict(row))
+        responses_by_req: dict[str, dict[str, Any]] = {}
+        if _table_exists(conn, 'requirement_responses'):
+            for row in conn.execute(
+                'SELECT requirement_item_id, response_status FROM requirement_responses '
+                'WHERE bid_version_id=?',
+                (bid_version_id,),
+            ):
+                responses_by_req[str(row['requirement_item_id'])] = dict(row)
+        source_markdown = _parsed_source_markdown(
+            conn, result.get('document_version_id'),
+        )
     finally:
         conn.close()
 
@@ -202,16 +418,19 @@ def evaluate_sample(
         requirements=requirements,
         bid_sections=section_rows,
     )
-    mandatory_total = sum(
-        1 for item in requirements
-        if item.get('review_status') not in {'rejected', 'conflict'}
-        and checks._is_mandatory_marker_item(item)
+    mandatory_findings = checks.mandatory_star_check(ctx)
+    star_missing_ids = {
+        str(finding.requirement_item_id)
+        for finding in mandatory_findings
+        if getattr(finding, 'requirement_item_id', None)
+    }
+    mandatory_response = mandatory_clause_stats(
+        requirements, responses_by_req, star_missing_ids,
     )
-    mandatory_missing = len(checks.mandatory_star_check(ctx))
-    mandatory_rate = (
-        round((mandatory_total - mandatory_missing) / mandatory_total, 4)
-        if mandatory_total else 1.0
+    clause_extraction = clause_extraction_stats(
+        requirements, source_mandatory_clause_snippets(source_markdown),
     )
+    scoring_rules = scoring_rule_stats(requirements, responses_by_req)
 
     corpus_parts = []
     for item in requirements:
@@ -270,11 +489,10 @@ def evaluate_sample(
         'zero_placeholder_sections': zero_placeholder_sections,
         'empty_or_invalid_sections': empty_sections,
         'missing_labeled_fact_rate': labeled_fact_stats(bodies),
-        'mandatory_effective_response_rate': {
-            'total': mandatory_total,
-            'missing': mandatory_missing,
-            'rate': mandatory_rate,
-        },
+        'mandatory_clause_response': mandatory_response,
+        'mandatory_clause_extraction': clause_extraction,
+        'scoring_rules': scoring_rules,
+        'star_check_findings': len(mandatory_findings),
         'unevidenced_facts': unevidenced_fact_stats(bodies, '\n'.join(corpus_parts)),
         'duplicate_paragraphs': duplicate_paragraph_stats(bodies),
         'dark_identity_leak_count': dark_leaks,
@@ -293,11 +511,31 @@ def aggregate(samples: list[dict[str, Any]]) -> dict[str, Any]:
     dup_total = sum(item['duplicate_paragraphs']['paragraphs'] for item in samples)
     dup_count = sum(item['duplicate_paragraphs']['duplicates'] for item in samples)
     mandatory_total = sum(
-        item['mandatory_effective_response_rate']['total'] for item in samples
+        item['mandatory_clause_response']['total'] for item in samples
+    )
+    mandatory_responded = sum(
+        item['mandatory_clause_response']['responded'] for item in samples
     )
     mandatory_missing = sum(
-        item['mandatory_effective_response_rate']['missing'] for item in samples
+        item['mandatory_clause_response']['missing'] for item in samples
     )
+    source_clause_total = sum(
+        item['mandatory_clause_extraction']['source_clause_total'] for item in samples
+    )
+    extracted_clause_items = sum(
+        item['mandatory_clause_extraction']['extracted_clause_items'] for item in samples
+    )
+    text_clause_hits = sum(
+        item['mandatory_clause_extraction']['text_hit_count'] for item in samples
+    )
+    if mandatory_total:
+        mandatory_rate = round((mandatory_total - mandatory_missing) / mandatory_total, 4)
+        mandatory_display = f'{mandatory_total - mandatory_missing}/{mandatory_total}（{mandatory_rate:.0%}）'
+        mandatory_status = 'evaluated'
+    else:
+        mandatory_rate = None
+        mandatory_display = '未检出／无法评估'
+        mandatory_status = 'not_detected'
     return {
         'samples': len(samples),
         'sections': sum(item['sections'] for item in samples),
@@ -310,10 +548,31 @@ def aggregate(samples: list[dict[str, Any]]) -> dict[str, Any]:
             item['empty_or_invalid_sections'] for item in samples
         ),
         'missing_labeled_fact_rate': round(fact_missing / fact_total, 4) if fact_total else 0.0,
-        'mandatory_effective_response_rate': (
-            round((mandatory_total - mandatory_missing) / mandatory_total, 4)
-            if mandatory_total else 1.0
-        ),
+        'mandatory_clause_response': {
+            'total': mandatory_total,
+            'responded': mandatory_responded,
+            'missing': mandatory_missing,
+            'rate': mandatory_rate,
+            'status': mandatory_status,
+            'display': mandatory_display,
+        },
+        'mandatory_clause_extraction': {
+            'source_clause_total': source_clause_total,
+            'extracted_clause_items': extracted_clause_items,
+            'itemized_coverage_rate': (
+                round(min(1.0, extracted_clause_items / source_clause_total), 4)
+                if source_clause_total else None
+            ),
+            'text_hit_count': text_clause_hits,
+            'text_coverage_rate': (
+                round(text_clause_hits / source_clause_total, 4)
+                if source_clause_total else None
+            ),
+        },
+        'scoring_rules': {
+            'total': sum(item['scoring_rules']['total'] for item in samples),
+            'responded': sum(item['scoring_rules']['responded'] for item in samples),
+        },
         'unevidenced_facts': sum(
             item['unevidenced_facts']['unevidenced'] for item in samples
         ),
@@ -350,13 +609,20 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     payload = {'run_dir': str(run_dir), 'samples': samples, 'aggregate': aggregate(samples)}
     for item in samples:
+        mandatory = item['mandatory_clause_response']
+        extraction = item['mandatory_clause_extraction']
         print(
             f"{item['slug']}: placeholders={item['placeholders']} "
             f"density={item['placeholder_density_per_kchar']}/k "
             f"empty={item['empty_or_invalid_sections']} "
             f"fact_missing={item['missing_labeled_fact_rate']['missing']}/"
             f"{item['missing_labeled_fact_rate']['total']} "
-            f"mandatory_rate={item['mandatory_effective_response_rate']['rate']} "
+            f"mandatory_clause={mandatory['display']} "
+            f"clause_extract={extraction['extracted_clause_items']}/"
+            f"{extraction['source_clause_total']} "
+            f"(text_hit={extraction['text_hit_count']}) "
+            f"scoring_rules={item['scoring_rules']['responded']}/"
+            f"{item['scoring_rules']['total']} "
             f"unevidenced={item['unevidenced_facts']['unevidenced']} "
             f"dup_ratio={item['duplicate_paragraphs']['ratio']} "
             f"dark_leaks={item['dark_identity_leak_count']} "

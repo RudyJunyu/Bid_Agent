@@ -14,10 +14,22 @@ from docx.shared import Pt
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
-_COMMENT_RE = re.compile(r'<!--.*?-->', re.S)
-_UNCLOSED_COMMENT_RE = re.compile(r'<!--.*$', re.S)
+# Complete HTML comments are removed only after known truncated parser markers
+# are stripped, so an unclosed marker cannot pair with a later “-->” and
+# swallow the prose in between.
+_COMMENT_RE = re.compile(r'<!--(?:(?!-->|<!--).)*-->', re.S)
+# Known parser-generated comment prefixes that may be cut off before “-->”.
+_TRUNCATED_INTERNAL_COMMENT_RE = re.compile(
+    r'<!--[ \t]*(?:'
+    r'page[ \t]*[:=][ \t]*(?:\d+|unknown)'
+    r'|mineru_pages[ \t]*:[ \t]*[^\s<>]+'
+    r'|table\b(?:[ \t]+page[ \t]*=[ \t]*\d+)?(?:[ \t]+bbox[ \t]*=[ \t]*[-0-9.,]+)?'
+    r')',
+    re.IGNORECASE,
+)
 _ORPHAN_COMMENT_END_RE = re.compile(r'(?::\s*\d+\s*)?-->')
 _PAGE_MARKER_RE = re.compile(r'\[\[\s*(?:page|PAGE|页码)[^\]]*\]\]')
+_INTERNAL_RESIDUE_RE = re.compile(r'<!--|-->|\[\[\s*(?:page|PAGE|页码)[^\]]*\]\]')
 _INLINE_RE = re.compile(
     r'(\*\*(?P<bold>.+?)\*\*|__(?P<bold2>.+?)__|`(?P<code>[^`]+)`|\*(?P<italic>[^*\n]+?)\*)',
     re.S,
@@ -30,10 +42,33 @@ _HR_RE = re.compile(r'^\s*([-*_])(\s*\1){2,}\s*$')
 _SEP_RE = re.compile(r'^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$')
 
 
+def find_truncated_internal_markers(text: str | None) -> list[str]:
+    """Return known parser markers whose closing ``-->`` was truncated away."""
+    value = text or ''
+    markers: list[str] = []
+    for match in _TRUNCATED_INTERNAL_COMMENT_RE.finditer(value):
+        tail = value[match.end():match.end() + 8]
+        if re.match(r'[ \t]*-->', tail):
+            continue
+        markers.append(match.group(0).strip())
+    return markers
+
+
+def find_internal_markup_residue(text: str | None) -> list[str]:
+    """Return internal markup fragments left after :func:`clean_internal_markup`."""
+    return _INTERNAL_RESIDUE_RE.findall(clean_internal_markup(text))
+
+
 def clean_internal_markup(text: str | None) -> str:
-    """Remove HTML comments and internal page markers before rendering."""
-    cleaned = _COMMENT_RE.sub('', text or '')
-    cleaned = _UNCLOSED_COMMENT_RE.sub('', cleaned)
+    """Remove HTML comments and internal page markers before rendering.
+
+    Truncated ``<!-- page:N`` / ``<!-- table page=...`` fragments are removed
+    only up to the end of the known marker token, so normal prose on the same
+    line is preserved. Unknown unclosed comments are left for residue checks
+    instead of deleting the remainder of the document.
+    """
+    cleaned = _TRUNCATED_INTERNAL_COMMENT_RE.sub('', text or '')
+    cleaned = _COMMENT_RE.sub('', cleaned)
     cleaned = _ORPHAN_COMMENT_END_RE.sub('', cleaned)
     cleaned = _PAGE_MARKER_RE.sub('', cleaned)
     return cleaned

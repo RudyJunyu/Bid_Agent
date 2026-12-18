@@ -131,6 +131,22 @@ def test_search_refreshes_index_version_when_corpus_changes(client):
     assert '最新的质量管理体系认证' in second.json()['hits'][0]['text']
 
 
+def test_llm_section_rejects_comment_only_output():
+    from bid_agent.services import evidence_section
+
+    class CommentOnlyLLM:
+        def think(self, messages, **kwargs):
+            return '<!--内部备注-->'
+
+    with pytest.raises(ValueError, match='模型返回空内容或无效正文'):
+        evidence_section.draft_section_with_llm('技术方案', {'items': [], 'assets': []}, CommentOnlyLLM())
+
+    assert evidence_section._has_effective_content('<!--内部备注-->') is False
+    assert evidence_section._has_effective_content('<!--\n内部备注\n-->') is False
+    assert evidence_section._has_effective_content('<!--备注-->\n【待补充】') is False
+    assert evidence_section._has_effective_content('<!--备注-->\n实际正文内容。') is True
+
+
 def test_llm_section_prompt_requires_preserving_existing_facts():
     from bid_agent.services import evidence_section
 

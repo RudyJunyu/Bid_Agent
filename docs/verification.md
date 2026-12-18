@@ -614,3 +614,15 @@ python scripts/eval_requirement_recall.py \
 - 新增离线质量指标脚本 `scripts/eval_quality_metrics.py`（含 4 项单测）：第一轮 → 本轮：必填事实缺失率 18.18% → 17.65%（4/22 → 3/17）；强制要求有效响应率 100% → 100%；无证据事实 39 → 50（每万字 5.04 → 4.22）；重复段落比例 3.36% → 0.46%；空／无效章节 0 → 0；暗标泄漏 0 → 0；自动化流程人工修改比例 0%。
 - 自动化检查：SQLite 全量 `pytest -q` **264 passed、4 skipped**；`ruff check backend tests scripts`、`node --check frontend/web/*.js frontend/desktop/*.js`、`git diff --check` 通过。
 - 未覆盖：真实企业材料与人工逐字修改量对照；Word 人工视觉与业务内容终审；暗标自然语言变体（简称／曾用名／图片／文本框）与模板页眉自带的身份信息（当前阻断而非自动脱敏）；PostgreSQL 全量回归、真实浏览器与扫描件 OCR。
+
+## 真实业务质量验收（三）：复核二轮五个问题修复（2026-12-18 12:55）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md) 第 9 节；复算明细 `quality-metrics-fixed.json`（两轮目录各一份，未入库）。
+
+- **P0-1**：`checks._is_mandatory_marker_item` 不再把 `scoring` 评分规则（「★项条款响应情况（第2包）」）当作具体强制条款；`scripts/eval_quality_metrics.py` 分列 `mandatory_clause_response`（逐条矩阵状态＋文本检查）、`scoring_rules`、`mandatory_clause_extraction`；分母为 0 显示「未检出／无法评估」且 `rate=null`。复算两轮：强制条款总数 0（三样例均未检出），评分规则 30/30，源文 ★／▲ 条款候选 38 条、逐条抽取 0 条、逐条覆盖率 0%、文本命中 22/38（57.89%）；旧 100% 指标作废。
+- **P0-2**：`_docx_identity_texts` 遍历 DOCX 包内全部 `/word/*.xml`（默认／首页／偶数页页眉页脚及脚注／尾注／批注／词汇表）并读取 alt-text 属性；回归覆盖普通页眉＋首页页眉页脚＋偶数页页眉页脚 5 处泄漏全部检出。
+- **P0-3**：`evidence_section._has_effective_content` 与 `draft_section_with_llm` 共用 `clean_internal_markup`，HTML 注释（含多行）清理后判空并拒绝覆盖，回归验证 `<!--内部备注-->` 输出抛 `ValueError`。
+- **P1-1**：新增 `repositories.assets.list_identity_fields()`（无分页）；`_collect_dark_identity_terms` 全量取身份词，身份查询失败抛 `ValueError` 阻断暗标导出；补 510＋条资产与阻断回归。
+- **P1-2**：`clean_internal_markup` 有限清理已知截断内部标记，不再跨行吞正文（`前段。 <!--page:20 后段必须保留。` 保留后段），新增 `find_truncated_internal_markers`／`find_internal_markup_residue`；回归覆盖截断标记、孤立结尾与未知未闭合注释残留检测。
+- 自动化检查：SQLite 全量 `pytest -q` **274 passed、4 skipped**；`ruff check backend tests scripts`、逐文件 `node --check frontend/web/*.js frontend/desktop/*.js` 通过。
+- 未覆盖：未重新调用真实模型、未运行 PostgreSQL 全量回归与 Word 人工验收；条款级 ★／▲ 抽取仍未实现（覆盖率 0%），真实投标交付仍不建议放行。

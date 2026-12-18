@@ -17,6 +17,38 @@ def _docx_bytes(text='证明材料'):
     return stream.getvalue()
 
 
+def test_list_identity_fields_returns_all_assets_beyond_page_limit(client):
+    from bid_agent.core.identity import Principal
+    from bid_agent.repositories import assets
+    from bid_agent.repositories.platform import transaction
+
+    admin = Principal('local', '__local__', True)
+    with transaction(immediate=True) as conn:
+        for index in range(510):
+            conn.execute(
+                '''INSERT INTO enterprise_assets(
+                     id,organization_key,category,title,subject_name,certificate_no,issuer,
+                     issued_on,expires_on,status,review_notes,tags_json,metadata_json,
+                     created_by,created_at,updated_by,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (
+                    f'ea_identity_{index:04d}', 'default', 'other',
+                    f'身份词样例{index:04d}', f'历史公司{index:04d}',
+                    f'CERT-{index:04d}', '', '', None, 'draft', '', '[]', '{}',
+                    'local', '2026-12-18', 'local', '2026-12-18',
+                ),
+            )
+    try:
+        rows = assets.list_identity_fields(admin)
+        names = {row['subject_name'] for row in rows}
+        assert '历史公司0000' in names
+        assert '历史公司0509' in names
+        assert all(set(row) == {'subject_name', 'certificate_no'} for row in rows[:5])
+    finally:
+        with transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM enterprise_assets WHERE id LIKE 'ea_identity_%'")
+
+
 def test_stranger_cannot_create_enterprise_asset(client):
     from bid_agent.core.identity import Principal
     from bid_agent.repositories import assets

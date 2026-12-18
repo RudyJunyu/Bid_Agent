@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import re
 from typing import Any
+from xml.etree import ElementTree
 
 from bid_agent.infrastructure.docx_markdown import (
     clean_internal_markup,
@@ -21,6 +22,7 @@ _DEVIATION_STATUS_LABELS = {
 
 _DARK_REDACTION = '（暗标隐去）'
 _IDENTITY_GAP = r'[\s\u3000\u200b\u200c\u200d*_`~]*'
+_W_NS = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 
 
 def _dark_identity_terms(cover_data: dict, extra_terms: Any = None) -> list[str]:
@@ -51,6 +53,32 @@ def _redact_identity(text: Any, terms: list[str]) -> str:
     return result
 
 
+def _xml_part_identity_texts(part: Any) -> list[str]:
+    """Extract visible text and alt-text attributes from an OOXML part."""
+    blob = getattr(part, 'blob', b'') or b''
+    if not blob:
+        return []
+    try:
+        root = ElementTree.fromstring(blob)
+    except ElementTree.ParseError:
+        raw = re.sub(r'<[^>]+>', ' ', blob.decode('utf-8', 'ignore'))
+        return [raw.strip()] if raw.strip() else []
+    texts: list[str] = []
+    paragraph_tag = f'{_W_NS}p'
+    text_tags = {f'{_W_NS}t', f'{_W_NS}instrText', f'{_W_NS}delText'}
+    for paragraph in root.iter(paragraph_tag):
+        joined = ''.join(
+            node.text or '' for node in paragraph.iter() if node.tag in text_tags
+        ).strip()
+        if joined:
+            texts.append(joined)
+    for node in root.iter():
+        for key, value in node.attrib.items():
+            if key.endswith(('}descr', '}title')) and value and value.strip():
+                texts.append(value.strip())
+    return texts
+
+
 def _docx_identity_texts(doc: Any) -> list[str]:
     """Collect every place a dark-bid identity could survive in a DOCX."""
     texts = [p.text for p in doc.paragraphs if p.text and p.text.strip()]
@@ -59,16 +87,6 @@ def _docx_identity_texts(doc: Any) -> list[str]:
             for cell in row.cells:
                 if cell.text and cell.text.strip():
                     texts.append(cell.text)
-    for section in doc.sections:
-        for story in (section.header, section.footer):
-            for paragraph in story.paragraphs:
-                if paragraph.text and paragraph.text.strip():
-                    texts.append(paragraph.text)
-            for table in story.tables:
-                for row in table.rows:
-                    for cell in row.cells:
-                        if cell.text and cell.text.strip():
-                            texts.append(cell.text)
     core = doc.core_properties
     for attr in (
         'title', 'subject', 'author', 'last_modified_by', 'keywords', 'category',
@@ -80,12 +98,25 @@ def _docx_identity_texts(doc: Any) -> list[str]:
     try:
         for part in doc.part.package.iter_parts():
             partname = str(part.partname)
-            if partname.startswith('/docProps/') and not partname.endswith('/core.xml'):
+            if (
+                partname.startswith('/docProps/')
+                and partname.endswith('.xml')
+                and not partname.endswith('/core.xml')
+            ):
                 blob = getattr(part, 'blob', b'') or b''
                 if blob:
                     raw = re.sub(r'<[^>]+>', ' ', blob.decode('utf-8', 'ignore'))
                     if raw.strip():
                         texts.append(raw)
+            elif (
+                partname.startswith('/word/')
+                and partname.endswith('.xml')
+                and partname != '/word/document.xml'
+            ):
+                # Every header/footer variant (default, first-page, even-page),
+                # plus footnotes/endnotes/comments and glossary parts. Body-level
+                # paragraphs and tables above already cover document.xml.
+                texts.extend(_xml_part_identity_texts(part))
     except Exception:  # noqa: BLE001 — scanning extras must not break inspection
         pass
     return texts

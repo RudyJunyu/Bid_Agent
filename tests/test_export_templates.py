@@ -2,6 +2,7 @@
 import io
 import re
 
+import pytest
 from docx import Document
 
 from bid_agent.infrastructure.docx_export import build_bid_docx, inspect_docx_structure
@@ -655,11 +656,101 @@ def test_dark_identity_terms_include_expired_and_unlinked_assets(monkeypatch):
     )
     monkeypatch.setattr(
         bid_export.asset_repo,
-        'list_assets',
-        lambda user, **kwargs: [
+        'list_identity_fields',
+        lambda user: [
             {'subject_name': '历史公司', 'certificate_no': None},
             {'subject_name': '停用公司', 'certificate_no': 'OLD-001'},
         ],
     )
     terms = bid_export._collect_dark_identity_terms('p1', user, '投标公司')
     assert terms == ['投标公司', '停用公司', 'OLD-001', '历史公司']
+
+
+def test_dark_identity_terms_cover_all_assets_without_page_truncation(monkeypatch):
+    from bid_agent.core.identity import Principal
+    from bid_agent.services import bid_export
+
+    user = Principal('local', '__local__', True)
+    org_assets = [
+        {'subject_name': f'历史公司{i:04d}', 'certificate_no': f'CERT-{i:04d}'}
+        for i in range(520)
+    ]
+    monkeypatch.setattr(
+        bid_export.asset_repo, 'list_for_project', lambda *args, **kwargs: [],
+    )
+    monkeypatch.setattr(
+        bid_export.asset_repo, 'list_identity_fields', lambda user: org_assets,
+    )
+    terms = bid_export._collect_dark_identity_terms('p1', user, '投标公司')
+    assert '历史公司0000' in terms
+    assert 'CERT-0000' in terms
+    assert '历史公司0519' in terms
+    assert 'CERT-0519' in terms
+
+
+def test_dark_identity_lookup_failure_blocks_export(monkeypatch):
+    from bid_agent.core.identity import Principal
+    from bid_agent.services import bid_export
+
+    user = Principal('local', '__local__', True)
+    monkeypatch.setattr(
+        bid_export.asset_repo, 'list_for_project', lambda *args, **kwargs: [],
+    )
+
+    def fail(user):
+        raise RuntimeError('asset store unavailable')
+
+    monkeypatch.setattr(bid_export.asset_repo, 'list_identity_fields', fail)
+    with pytest.raises(ValueError, match='阻断暗标导出'):
+        bid_export._collect_dark_identity_terms('p1', user, '投标公司')
+
+
+def test_docx_identity_scan_covers_first_page_and_even_page_headers_footers():
+    term = '暗标测试科技有限公司'
+    doc = Document()
+    doc.add_paragraph('正文内容')
+    section = doc.sections[0]
+    section.different_first_page_header_footer = True
+    section.odd_and_even_pages_header_footer = True
+    section.header.paragraphs[0].text = f'普通页眉 {term}'
+    section.first_page_header.paragraphs[0].text = f'首页页眉 {term}'
+    section.even_page_header.paragraphs[0].text = f'偶数页眉 {term}'
+    section.first_page_footer.paragraphs[0].text = f'首页页脚 {term}'
+    section.even_page_footer.paragraphs[0].text = f'偶数页脚 {term}'
+    stream = io.BytesIO()
+    doc.save(stream)
+    structure = inspect_docx_structure(stream.getvalue(), forbidden_terms=[term])
+    assert structure['identity_leak_count'] == 5
+    assert structure['identity_leaks'][term] == 5
+
+
+def test_internal_markup_cleanup_keeps_prose_after_truncated_comment():
+    from bid_agent.infrastructure.docx_markdown import (
+        clean_internal_markup,
+        find_internal_markup_residue,
+        find_truncated_internal_markers,
+    )
+
+    raw = '前段。 <!--page:20 后段必须保留。'
+    assert find_truncated_internal_markers(raw) == ['<!--page:20']
+    cleaned = clean_internal_markup(raw)
+    assert '前段。' in cleaned
+    assert '后段必须保留。' in cleaned
+    assert '<!--' not in cleaned
+    assert find_internal_markup_residue(cleaned) == []
+
+    table_raw = '前段。<!-- table page=25 bbox=84.60,548.04 后段'
+    table_cleaned = clean_internal_markup(table_raw)
+    assert '前段。' in table_cleaned
+    assert '后段' in table_cleaned
+    assert '<!--' not in table_cleaned
+
+    unknown = '前段。 <!--内部备注'
+    assert '前段。' in clean_internal_markup(unknown)
+    assert find_internal_markup_residue(unknown) == ['<!--']
+
+    truncated_with_later_end = '前段。 <!-- page:81\n中间正文保留\n:20-->后段保留'
+    combined = clean_internal_markup(truncated_with_later_end)
+    assert '中间正文保留' in combined
+    assert '后段保留' in combined
+    assert '<!--' not in combined

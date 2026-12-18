@@ -47,6 +47,93 @@ def test_unevidenced_facts_flags_numbers_not_in_source_corpus():
     assert stats['samples'] == ['99万元']
 
 
+def test_scoring_rule_with_star_in_title_is_not_a_mandatory_clause():
+    from bid_agent.compliance import checks
+
+    scoring = {
+        'id': 'req_score_star',
+        'category': 'scoring',
+        'title': '★项条款响应情况（第2包）',
+        'normalized_value': '45分',
+        'raw_text': '★项条款共有15项，每项3分，满分45分。',
+        'review_status': 'confirmed',
+    }
+    assert checks._is_mandatory_marker_item(scoring) is False
+    clause = {
+        'id': 'req_star_clause',
+        'category': 'technical',
+        'title': '★实质性技术条款',
+        'normalized_value': '★1、所投设备须满足射频参数要求',
+        'raw_text': '',
+        'review_status': 'confirmed',
+    }
+    assert checks._is_mandatory_marker_item(clause) is True
+
+
+def test_mandatory_clause_stats_zero_denominator_is_not_100_percent():
+    module = _load_script('eval_quality_metrics')
+    scoring = {
+        'id': 'req_score_star',
+        'category': 'scoring',
+        'title': '★项条款响应情况（第2包）',
+        'normalized_value': '45分',
+        'raw_text': '满分45分',
+        'review_status': 'confirmed',
+    }
+    stats = module.mandatory_clause_stats([scoring], {'req_score_star': {'response_status': 'drafted'}})
+    assert stats['total'] == 0
+    assert stats['rate'] is None
+    assert stats['status'] == 'not_detected'
+    assert stats['display'] == '未检出／无法评估'
+    rules = module.scoring_rule_stats([scoring], {'req_score_star': {'response_status': 'drafted'}})
+    assert rules['total'] == 1
+    assert rules['responded'] == 1
+
+
+def test_mandatory_clause_stats_requires_matrix_response_and_text_check():
+    module = _load_script('eval_quality_metrics')
+    first = {
+        'id': 'clause_1', 'category': 'technical', 'title': '★条款一',
+        'normalized_value': '★条款一内容', 'raw_text': '', 'review_status': 'confirmed',
+    }
+    second = {
+        'id': 'clause_2', 'category': 'commercial', 'title': '▲条款二',
+        'normalized_value': '▲条款二内容', 'raw_text': '', 'review_status': 'confirmed',
+    }
+    stats = module.mandatory_clause_stats(
+        [first, second],
+        {'clause_1': {'response_status': 'responded'}, 'clause_2': {'response_status': 'drafted'}},
+        star_missing_ids={'clause_2'},
+    )
+    assert stats['total'] == 2
+    assert stats['responded'] == 1
+    assert stats['missing'] == 1
+    assert stats['rate'] == 0.5
+    assert stats['status'] == 'evaluated'
+
+
+def test_source_clause_extraction_stats_skips_scoring_prose():
+    module = _load_script('eval_quality_metrics')
+    markdown = (
+        '★1、实质性要求一，须逐条响应。\n'
+        '“★”号条款为实质性条款。\n'
+        '★ 评分项，详见评分办法\n'
+        '★项条款响应情况（第2包）\n'
+    )
+    snippets = module.source_mandatory_clause_snippets(markdown)
+    assert snippets == ['实质性要求一须逐条响应']
+    requirements = [{
+        'id': 'clause_1', 'category': 'technical', 'title': '★实质性要求一',
+        'normalized_value': '★1、实质性要求一，须逐条响应。',
+        'raw_text': '', 'review_status': 'confirmed',
+    }]
+    stats = module.clause_extraction_stats(requirements, snippets)
+    assert stats['source_clause_total'] == 1
+    assert stats['extracted_clause_items'] == 1
+    assert stats['text_hit_count'] == 1
+    assert stats['itemized_coverage_rate'] == 1.0
+
+
 def test_manual_revision_ratio_compares_final_body_to_llm_version():
     module = _load_script('eval_quality_metrics')
     sections = [

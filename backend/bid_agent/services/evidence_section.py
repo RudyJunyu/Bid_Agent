@@ -5,6 +5,7 @@ import json
 import re
 
 from bid_agent.core.identity import Principal
+from bid_agent.infrastructure.docx_markdown import clean_internal_markup
 from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses
 from bid_agent.services import bid_sections, enterprise_assets, evidence_search
 from bid_agent.services.response_matrix import _substantive_body
@@ -54,7 +55,7 @@ def scrub_unsupported_facts(body: str, corpus: str) -> str:
 
 def _has_effective_content(body: str) -> bool:
     """Whether model output carries prose beyond blank lines, Markdown or headings."""
-    raw = str(body or '').strip()
+    raw = clean_internal_markup(body).strip()
     if not raw:
         return False
     lines: list[str] = []
@@ -96,7 +97,8 @@ def draft_section_with_llm(title: str, evidence: dict, llm) -> str:
         {'role': 'user', 'content': base},
     ]
     raw = llm.think(messages, temperature=0, stream=False)
-    cleaned = scrub_unsupported_facts(str(raw or ''), base)
+    cleaned = clean_internal_markup(str(raw or ''))
+    cleaned = scrub_unsupported_facts(cleaned, base)
     if not _has_effective_content(cleaned):
         raise ValueError(
             '模型返回空内容或无效正文（仅空白、Markdown 标记、标题或占位符），'

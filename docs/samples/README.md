@@ -39,6 +39,18 @@
 | [golden/02-anhui-wenxianxitong.json](golden/02-anhui-wenxianxitong.json) | 安徽样例概览（8 含 optional `project_category`）／资格 3／废标 8／评分项 13（`baseline_slug`: `02-anhui-goods`；评分项带 `group`：第1包 8 项 100 分含价格分 30、第2包 5 项 100 分，总 200） |
 | [golden/03-customs-shujuzhili.json](golden/03-customs-shujuzhili.json) | 海关总署 DOCX 样例概览 9／资格 5／废标 9／评分项 9（`baseline_slug`: `03-customs-docx`；评分项均带 `group`: 第2包，总 100） |
 
+### 条款黄金标注（`clause-golden-v1`）
+
+供 `scripts/eval_quality_metrics.py` 按 `baseline_slug` 自动加载，计算 ★／▲ 条款抽取的准确率（完全一致候选 ÷ 全部候选）、召回率（命中 golden ÷ golden 总数）与完整率（完全一致 ÷ golden 总数）；匹配前剥离 HTML 标签、空白与标点。
+
+| 标注 | 说明 |
+|---|---|
+| [golden/01-anyang-zhengwu-yunwei.clauses.json](golden/01-anyang-zhengwu-yunwei.clauses.json) | 1 条正文 ★ 条款（2.7.1，第 20 页）；0 条排除标记 |
+| [golden/02-anhui-wenxianxitong.clauses.json](golden/02-anhui-wenxianxitong.clauses.json) | 25 条（第1包 10＋第2包 15，含跨页 1.1.30 相邻条款与第 2 包 15 条）；15 条排除标记（图例／评分说明／引用／产品名标签）；25 条整页重复解析表格标记映射到条款 id |
+| [golden/03-customs-shujuzhili.clauses.json](golden/03-customs-shujuzhili.clauses.json) | 17 条（前附表 8＋投标文件组成 4＋项目需求 3＋▲整体质量要求 1＋★人员资格 1）；12 条排除标记；DOCX 无页码标记，`page=null` |
+
+每份文件含 `clauses`（`id`／`clause_no`／`package`／`page`／`marker`／`source_line`／`source_offset`／`text`／`note`）、`excluded_markers` 与 `duplicate_source_occurrences`；行号／偏移已按解析 Markdown 校验 `markdown[offset] == marker`。2026-12-19 复核六轮结果：01 1/1、02 25/26 精确（1 个 ▲ 产品名正文列交错假阳性）、03 17/17，合计准确率 43/44（97.73%）、召回率 1.0、完整率 1.0。
+
 ```bash
 # 规则抽取：
 curl -sS -X POST "http://127.0.0.1:8080/api/v1/document-versions/<version_id>/requirements/extract" \

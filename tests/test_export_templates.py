@@ -2,6 +2,7 @@
 import base64
 import io
 import re
+import zipfile
 
 import pytest
 from docx import Document
@@ -812,7 +813,7 @@ def test_docx_identity_scan_failure_blocks_dark_export(monkeypatch):
             docx_export.inspect_docx_structure(stream.getvalue(), forbidden_terms=['测试公司'])
 
     # build_bid_docx post-save dark scan also propagates scan errors.
-    def fail_dark_scan(doc, terms):
+    def fail_dark_scan(doc, terms, **kwargs):
         raise ValueError('暗标扫描失败，已阻断导出')
 
     monkeypatch.setattr(docx_export, '_docx_identity_leaks', fail_dark_scan)
@@ -832,6 +833,7 @@ def test_specific_html_comments_and_residue_are_rejected_by_section_draft():
     from bid_agent.infrastructure.docx_markdown import (
         clean_internal_markup,
         find_internal_markup_residue,
+        find_truncated_internal_markers,
         render_markdown_body,
     )
     from bid_agent.services import evidence_section
@@ -839,6 +841,7 @@ def test_specific_html_comments_and_residue_are_rejected_by_section_draft():
     comment_only_inputs = [
         '<!--内部备注-->',
         '<!--page:20 内部备注-->',
+        '<!--page:20 内部备注:123-->',
         '<!-- table 内部备注 -->',
         '<!--内部备注',
     ]
@@ -855,6 +858,8 @@ def test_specific_html_comments_and_residue_are_rejected_by_section_draft():
             )
 
     assert clean_internal_markup('<!--page:20 内部备注-->') == ''
+    assert clean_internal_markup('<!--page:20 内部备注:123-->') == ''
+    assert find_truncated_internal_markers('<!--page:20 内部备注:123-->') == []
     assert clean_internal_markup('<!-- table 内部备注 -->') == ''
     truncated = clean_internal_markup('前段。 <!--page:20 后段必须保留。')
     assert '前段。' in truncated and '后段必须保留。' in truncated
@@ -866,3 +871,371 @@ def test_specific_html_comments_and_residue_are_rejected_by_section_draft():
     doc = Document()
     with pytest.raises(ValueError, match='内部标记'):
         render_markdown_body(doc, '前段。 <!--内部备注')
+
+
+def test_export_blocks_internal_markup_residue_in_titles_outline_and_tables():
+    from bid_agent.infrastructure import docx_export
+
+    sections = [{
+        'section_key': 'technical', 'title': '技术方案', 'level': 1,
+        'sort_order': 0, 'body_markdown': '正文内容',
+    }]
+    # Complete special-format comments in titles are removed, not leaked.
+    content = build_bid_docx(
+        project_name='项目',
+        sections=[{
+            **sections[0],
+            'title': '技术方案<!--page:20 内部备注:123-->',
+        }],
+        template_id='full',
+    )
+    structure = inspect_docx_structure(content)
+    assert structure['markdown_leak_count'] == 0
+    doc = Document(io.BytesIO(content))
+    assert any(paragraph.text == '技术方案' for paragraph in doc.paragraphs)
+
+    bad_title = [{**sections[0], 'title': '技术方案<!--未闭合'}]
+    with pytest.raises(ValueError, match='章节标题包含未清理的内部标记'):
+        build_bid_docx(project_name='项目', sections=bad_title, template_id='full')
+    with pytest.raises(ValueError, match='封面标题包含未清理的内部标记'):
+        build_bid_docx(
+            project_name='项目',
+            cover={'title': '项目<!--未闭合', 'bidder_name': '某公司'},
+            sections=sections,
+            template_id='full',
+        )
+    with pytest.raises(ValueError, match='章节标题包含未清理的内部标记'):
+        build_bid_docx(
+            project_name='项目',
+            outline_tree={'chapters': [{
+                'title': '第1章<!--未闭合', 'body_markdown': '正文',
+            }]},
+            template_id='full',
+        )
+    with pytest.raises(ValueError, match='缺失材料标题包含未清理的内部标记'):
+        build_bid_docx(
+            project_name='项目',
+            sections=sections,
+            missing_materials=[{
+                'requirement_title': '待补<!--未闭合',
+                'requirement_category': 'technical',
+                'is_mandatory': True,
+                'response_status': 'mapped',
+            }],
+            template_id='full',
+        )
+    with pytest.raises(ValueError, match='表格单元格包含未清理的内部标记'):
+        build_bid_docx(
+            project_name='项目',
+            sections=sections,
+            matrix_rows=[{
+                'requirement_title': '要求<!--未闭合',
+                'requirement_category': 'technical',
+                'section_title': '技术方案',
+                'response_status': 'drafted',
+            }],
+            template_id='full',
+        )
+
+    # The final pre-save gate also catches residue introduced by any other path.
+    leftover = Document()
+    leftover.add_heading('标题 <!--残留', level=1)
+    with pytest.raises(ValueError, match='导出前检测到未清理的内部标记'):
+        docx_export._assert_no_internal_markup_residue(leftover)
+
+
+def _rewrite_docx_zip(
+    content: bytes,
+    edits: dict[str, bytes | str] | None = None,
+    additions: dict[str, bytes | str] | None = None,
+) -> bytes:
+    edits = edits or {}
+    additions = additions or {}
+    output = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(content)) as source, zipfile.ZipFile(
+        output, 'w', zipfile.ZIP_DEFLATED,
+    ) as target:
+        existing = {info.filename for info in source.infolist()}
+        for info in source.infolist():
+            target.writestr(info.filename, edits.get(info.filename, source.read(info.filename)))
+        for name, data in additions.items():
+            if name not in existing:
+                target.writestr(name, data)
+    return output.getvalue()
+
+
+def test_dark_scan_blocks_embedded_objects_by_path_content_type_and_relationship():
+    term = '嵌入对象测试有限公司'
+    doc = Document()
+    doc.add_paragraph('正文内容')
+    stream = io.BytesIO()
+    doc.save(stream)
+    base = stream.getvalue()
+    source = zipfile.ZipFile(io.BytesIO(base))
+    content_types = source.read('[Content_Types].xml').decode('utf-8')
+    rels = source.read('word/_rels/document.xml.rels').decode('utf-8')
+
+    # 1) Embeddings directory only (orphan zip entry, no relationship).
+    by_path = _rewrite_docx_zip(base, additions={
+        'word/embeddings/oleObject1.bin': b'OLE object bytes',
+    })
+    with pytest.raises(ValueError, match='嵌入对象'):
+        inspect_docx_structure(by_path, forbidden_terms=[term])
+
+    # 2) Embedded OOXML content type on a non-embeddings path.
+    by_content_type = _rewrite_docx_zip(
+        base,
+        edits={
+            '[Content_Types].xml': content_types.replace(
+                '</Types>',
+                '<Override PartName="/word/media/object.dat" '
+                'ContentType="application/vnd.openxmlformats-officedocument.oleObject"/>'
+                '</Types>',
+            ),
+        },
+        additions={'word/media/object.dat': b'OLE object bytes'},
+    )
+    with pytest.raises(ValueError, match='嵌入对象'):
+        inspect_docx_structure(by_content_type, forbidden_terms=[term])
+
+    # 3) Embedded OLE relationship type (external target, no local part).
+    by_relationship = _rewrite_docx_zip(
+        base,
+        edits={
+            'word/_rels/document.xml.rels': rels.replace(
+                '</Relationships>',
+                '<Relationship Id="rId99" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" '
+                'Target="https://example.com/ole" TargetMode="External"/>'
+                '</Relationships>',
+            ),
+        },
+    )
+    with pytest.raises(ValueError, match='嵌入对象'):
+        inspect_docx_structure(by_relationship, forbidden_terms=[term])
+
+
+def test_dark_scan_covers_comment_author_and_revision_author_attributes():
+    term = '批注作者测试有限公司'
+    doc = Document()
+    doc.add_paragraph('正文内容')
+    stream = io.BytesIO()
+    doc.save(stream)
+    base = stream.getvalue()
+    source = zipfile.ZipFile(io.BytesIO(base))
+    content_types = source.read('[Content_Types].xml').decode('utf-8')
+    rels = source.read('word/_rels/document.xml.rels').decode('utf-8')
+    document_xml = source.read('word/document.xml').decode('utf-8')
+
+    comments = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:comment w:id="0" w:author="{term}" w:initials="AB">'
+        '<w:p><w:r><w:t>普通批注内容</w:t></w:r></w:p></w:comment></w:comments>'
+    )
+    revision = (
+        f'<w:ins w:id="1" w:author="{term}" w:date="2026-01-01T00:00:00Z">'
+        '<w:r><w:t>修订新增文字</w:t></w:r></w:ins>'
+    )
+    combined = _rewrite_docx_zip(
+        base,
+        edits={
+            '[Content_Types].xml': content_types.replace(
+                '</Types>',
+                '<Override PartName="/word/comments.xml" '
+                'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/>'
+                '</Types>',
+            ),
+            'word/_rels/document.xml.rels': rels.replace(
+                '</Relationships>',
+                '<Relationship Id="rId98" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" '
+                'Target="comments.xml"/></Relationships>',
+            ),
+            'word/document.xml': document_xml.replace(
+                '</w:body>', revision + '</w:body>',
+            ),
+        },
+        additions={'word/comments.xml': comments},
+    )
+    structure = inspect_docx_structure(combined, forbidden_terms=[term])
+    assert structure['identity_leak_count'] == 2
+    assert structure['identity_leaks'][term] == 2
+
+
+def test_strict_markup_cleanup_blocks_multiline_comments_but_keeps_parser_recovery():
+    from bid_agent.infrastructure.docx_markdown import (
+        clean_internal_markup,
+        clean_internal_markup_strict,
+        find_internal_markup_residue,
+        find_internal_markup_tokens,
+        render_markdown_body,
+    )
+    from bid_agent.services import evidence_section
+
+    multiline_comment = '<!-- table 内部批注\n:123-->'
+    # Parser-side cleanup keeps its truncation recovery semantics for source text.
+    assert find_internal_markup_residue('前段。 <!--page:20 后段必须保留。') == []
+    # Strict cleanup (model output / formal export) removes the complete comment
+    # as a whole instead of recovering a synthetic "内部批注" body.
+    assert clean_internal_markup_strict(multiline_comment) == ''
+    assert clean_internal_markup_strict(f'甲{multiline_comment}乙') == '甲乙'
+    assert evidence_section._has_effective_content(multiline_comment) is False
+
+    class MultilineCommentLLM:
+        def think(self, messages, **kwargs):
+            return multiline_comment
+
+    with pytest.raises(ValueError, match='模型返回空内容或无效正文'):
+        evidence_section.draft_section_with_llm(
+            '技术方案', {'items': [], 'assets': []}, MultilineCommentLLM(),
+        )
+
+    # Unclosed markers are left for residue checks instead of salvaging prose.
+    assert clean_internal_markup_strict('前段。 <!--page:20 后段必须保留。') == (
+        '前段。 <!--page:20 后段必须保留。'
+    )
+    assert find_internal_markup_tokens(clean_internal_markup_strict(
+        '前段。 <!--page:20 后段必须保留。'
+    ))
+    doc = Document()
+    rendered = render_markdown_body(doc, f'{multiline_comment}后段')
+    assert rendered >= 1
+    assert '后段' in '\n'.join(p.text for p in doc.paragraphs)
+    assert '内部批注' not in '\n'.join(p.text for p in doc.paragraphs)
+    with pytest.raises(ValueError, match='内部标记'):
+        render_markdown_body(Document(), '前段。 <!--page:20 后段必须保留。')
+
+    content = build_bid_docx(
+        project_name='项目',
+        sections=[{
+            'section_key': 'technical',
+            'title': f'技术方案{multiline_comment}',
+            'level': 1,
+            'sort_order': 0,
+            'body_markdown': f'正文{multiline_comment}内容',
+        }],
+        template_id='full',
+    )
+    doc = Document(io.BytesIO(content))
+    combined = '\n'.join(p.text for p in doc.paragraphs)
+    assert '内部批注' not in combined
+    assert '技术方案' in combined
+    assert '正文内容' in combined
+    with pytest.raises(ValueError, match='章节标题包含未清理的内部标记'):
+        build_bid_docx(
+            project_name='项目',
+            sections=[{
+                'section_key': 'technical',
+                'title': '技术方案<!--page:20 未闭合',
+                'level': 1,
+                'sort_order': 0,
+                'body_markdown': '正文',
+            }],
+            template_id='full',
+        )
+
+
+def test_dark_scan_does_not_match_formatting_attributes_for_short_terms():
+    from bid_agent.infrastructure import docx_export
+
+    doc = Document()
+    doc.add_paragraph('正文内容')
+    stream = io.BytesIO()
+    doc.save(stream)
+    structure = inspect_docx_structure(
+        stream.getvalue(), forbidden_terms=['1000', 'IT', 'AI'],
+    )
+    assert structure['identity_leak_count'] == 0
+    assert structure['identity_leaks'] == {}
+
+    content = build_bid_docx(
+        project_name='正常暗标',
+        sections=[],
+        template_id='dark_technical',
+        identity_terms=['1000', 'IT', 'AI'],
+    )
+    structure = inspect_docx_structure(
+        content, forbidden_terms=['1000', 'IT', 'AI'],
+    )
+    assert structure['identity_leak_count'] == 0
+
+    # Short terms still match real identity-semantic attributes such as object names.
+    root = docx_export.ElementTree.fromstring(
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">'
+        '<w:body><wp:docPr id="1" name="AI图片对象"/></w:body></w:document>'
+    )
+    assert docx_export._xml_root_identity_attribute_texts(root) == ['AI图片对象']
+
+
+def test_dark_scan_covers_relationship_targets_and_orphan_xml_identity():
+    term = '关系与孤立部件测试有限公司'
+    doc = Document()
+    doc.add_paragraph('正文内容')
+    stream = io.BytesIO()
+    doc.save(stream)
+    base = stream.getvalue()
+    source = zipfile.ZipFile(io.BytesIO(base))
+    rels = source.read('word/_rels/document.xml.rels').decode('utf-8')
+
+    with_hyperlink = _rewrite_docx_zip(
+        base,
+        edits={
+            'word/_rels/document.xml.rels': rels.replace(
+                '</Relationships>',
+                '<Relationship Id="rId97" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+                f'Target="https://example.com/profile?company={term}" TargetMode="External"/>'
+                '</Relationships>',
+            ),
+        },
+    )
+    structure = inspect_docx_structure(with_hyperlink, forbidden_terms=[term])
+    assert structure['identity_leak_count'] >= 1
+    assert structure['identity_leaks'][term] >= 1
+
+    orphan_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:comment w:id="0" w:author="{term}">'
+        '<w:p><w:r><w:t>孤立部件批注</w:t></w:r></w:p></w:comment></w:comments>'
+    )
+    with_orphan = _rewrite_docx_zip(
+        base, additions={'word/orphan.xml': orphan_xml},
+    )
+    structure = inspect_docx_structure(with_orphan, forbidden_terms=[term])
+    assert structure['identity_leak_count'] == 1
+    assert structure['identity_leaks'][term] == 1
+
+
+def test_dark_scan_covers_chart_series_names_and_string_caches():
+    term = 'ExampleCompany'
+    doc = Document()
+    doc.add_paragraph('正文内容')
+    stream = io.BytesIO()
+    doc.save(stream)
+    base = stream.getvalue()
+    chart_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+        '<c:chart><c:plotArea><c:barChart><c:ser>'
+        f'<c:tx><c:v>{term}</c:v></c:tx>'
+        '<c:cat><c:strRef><c:f>Sheet1!$A$1:$A$2</c:f><c:strCache>'
+        f'<c:ptCount val="2"/><c:pt idx="0"><c:v>{term} 类别</c:v></c:pt>'
+        '</c:strCache></c:strRef></c:cat>'
+        '<c:val><c:numRef><c:f>Sheet1!$B$1:$B$2</c:f><c:numCache>'
+        '<c:ptCount val="1"/><c:pt idx="0"><c:v>1000</c:v></c:pt>'
+        '</c:numCache></c:numRef></c:val>'
+        '</c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>'
+    )
+    with_chart = _rewrite_docx_zip(
+        base, additions={'word/charts/chart1.xml': chart_xml},
+    )
+    structure = inspect_docx_structure(with_chart, forbidden_terms=[term])
+    assert structure['identity_leaks'].get(term, 0) == 2
+
+    # Numeric chart caches are data, not chart labels: short numeric terms
+    # must not false-positive on formatted values such as 1000.
+    numeric_structure = inspect_docx_structure(with_chart, forbidden_terms=['1000'])
+    assert numeric_structure['identity_leak_count'] == 0

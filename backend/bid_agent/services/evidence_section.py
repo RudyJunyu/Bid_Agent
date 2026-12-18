@@ -6,8 +6,8 @@ import re
 
 from bid_agent.core.identity import Principal
 from bid_agent.infrastructure.docx_markdown import (
-    clean_internal_markup,
-    find_internal_markup_residue,
+    clean_internal_markup_strict,
+    find_internal_markup_tokens,
 )
 from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses
 from bid_agent.services import bid_sections, enterprise_assets, evidence_search
@@ -58,8 +58,8 @@ def scrub_unsupported_facts(body: str, corpus: str) -> str:
 
 def _has_effective_content(body: str) -> bool:
     """Whether model output carries prose beyond blank lines, Markdown or headings."""
-    cleaned_markup = clean_internal_markup(body)
-    if find_internal_markup_residue(cleaned_markup):
+    cleaned_markup = clean_internal_markup_strict(body)
+    if find_internal_markup_tokens(cleaned_markup):
         # Unclosed or malformed internal markup must not pass as body text.
         return False
     raw = cleaned_markup.strip()
@@ -104,7 +104,7 @@ def draft_section_with_llm(title: str, evidence: dict, llm) -> str:
         {'role': 'user', 'content': base},
     ]
     raw = llm.think(messages, temperature=0, stream=False)
-    cleaned = clean_internal_markup(str(raw or ''))
+    cleaned = clean_internal_markup_strict(str(raw or ''))
     cleaned = scrub_unsupported_facts(cleaned, base)
     if not _has_effective_content(cleaned):
         raise ValueError(

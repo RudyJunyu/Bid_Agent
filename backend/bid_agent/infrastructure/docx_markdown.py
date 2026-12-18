@@ -26,7 +26,10 @@ _TRUNCATED_INTERNAL_COMMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _ORPHAN_COMMENT_END_RE = re.compile(r'(?::\s*\d+\s*)?-->')
-_ORPHAN_PAGE_TAIL_RE = re.compile(r':\s*\d+$')
+# An orphan page-end fragment is only recognised as a standalone line (e.g.
+# ``<!-- page:81\n正文\n:20-->``).  Prose ending in ``:123`` before ``-->`` on
+# the same line belongs to a complete comment and must not be preserved.
+_ORPHAN_PAGE_TAIL_RE = re.compile(r'\n[ \t]*:[ \t]*\d+[ \t]*$')
 _PAGE_MARKER_RE = re.compile(r'\[\[\s*(?:page|PAGE|页码)[^\]]*\]\]')
 _INTERNAL_RESIDUE_RE = re.compile(r'<!--|-->|\[\[\s*(?:page|PAGE|页码)[^\]]*\]\]')
 _INLINE_RE = re.compile(
@@ -42,11 +45,16 @@ _SEP_RE = re.compile(r'^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$')
 
 
 def _is_truncated_marker_span(value: str, match: re.Match[str], close: int) -> bool:
-    """Whether the ``-->`` at *close* is a later orphan end, not this comment's."""
+    """Whether the ``-->`` at *close* is a later orphan end, not this comment's.
+
+    Only a standalone ``:page`` line after the marker qualifies.  A normal
+    comment whose prose happens to end with ``:123`` (for example
+    ``<!--page:20 内部备注:123-->``) is a complete comment and is removed whole.
+    """
     between = value[match.end():close]
-    if not between.strip():
+    if '\n' not in between:
         return False
-    return bool(_ORPHAN_PAGE_TAIL_RE.search(value[match.end():close].rstrip()))
+    return bool(_ORPHAN_PAGE_TAIL_RE.search(between))
 
 
 def find_truncated_internal_markers(text: str | None) -> list[str]:
@@ -65,9 +73,68 @@ def find_truncated_internal_markers(text: str | None) -> list[str]:
     return markers
 
 
+def find_internal_markup_tokens(text: str | None) -> list[str]:
+    """Return raw internal markup tokens visible in *text* without cleaning."""
+    return _INTERNAL_RESIDUE_RE.findall(text or '')
+
+
 def find_internal_markup_residue(text: str | None) -> list[str]:
     """Return internal markup fragments left after :func:`clean_internal_markup`."""
-    return _INTERNAL_RESIDUE_RE.findall(clean_internal_markup(text))
+    return find_internal_markup_tokens(clean_internal_markup(text))
+
+
+def _kept_markup_slices(value: str) -> list[tuple[int, int]]:
+    """Return source slices kept by the lenient parser-markup cleaner."""
+    slices: list[tuple[int, int]] = []
+    pos = 0
+    length = len(value)
+    while pos < length:
+        start = value.find('<!--', pos)
+        if start == -1:
+            slices.append((pos, length))
+            break
+        if start > pos:
+            slices.append((pos, start))
+        next_open = value.find('<!--', start + 4)
+        close = value.find('-->', start + 4)
+        has_close = close != -1 and (next_open == -1 or close < next_open)
+        marker = _TRUNCATED_INTERNAL_COMMENT_RE.match(value, start)
+        if not has_close:
+            if marker is not None:
+                # Keep prose after a truncated marker; drop only the marker.
+                pos = marker.end()
+            else:
+                # Unknown unclosed opener: keep it for residue detection.
+                slices.append((start, start + 4))
+                pos = start + 4
+            continue
+        if marker is not None and _is_truncated_marker_span(value, marker, close):
+            # Known marker was cut off and a later page-end fragment appears:
+            # drop the marker token only, preserving the prose in between.
+            pos = marker.end()
+            continue
+        # Complete HTML comment (with or without known-marker prefix).
+        pos = close + 3
+    return slices
+
+
+def _remove_pattern_with_map(
+    text: str,
+    origins: list[int],
+    pattern: re.Pattern[str],
+) -> tuple[str, list[int]]:
+    if not pattern.search(text):
+        return text, origins
+    parts: list[str] = []
+    mapped: list[int] = []
+    last = 0
+    for match in pattern.finditer(text):
+        parts.append(text[last:match.start()])
+        mapped.extend(origins[last:match.start()])
+        last = match.end()
+    parts.append(text[last:])
+    mapped.extend(origins[last:])
+    return ''.join(parts), mapped
 
 
 def clean_internal_markup(text: str | None) -> str:
@@ -79,6 +146,55 @@ def clean_internal_markup(text: str | None) -> str:
     the end of the known marker token, so normal prose on the same line is
     preserved. Unknown unclosed comments are left for residue checks instead
     of deleting the remainder of the document.
+
+    This lenient recovery is intended for parsed source Markdown. Model output
+    and formal export use :func:`clean_internal_markup_strict` so ambiguous
+    multiline comments cannot be mistaken for truncated parser markers.
+    """
+    value = text or ''
+    cleaned = ''.join(value[start:end] for start, end in _kept_markup_slices(value))
+    cleaned = _ORPHAN_COMMENT_END_RE.sub('', cleaned)
+    cleaned = _PAGE_MARKER_RE.sub('', cleaned)
+    return cleaned
+
+
+def clean_internal_markup_with_map(text: str | None) -> tuple[str, list[int]]:
+    """Return lenient-cleaned text plus each kept character's source index.
+
+    The source map lets audit tooling report ``offset``/``line`` against the
+    original Markdown before comments and page markers were removed.
+    """
+    value = text or ''
+    slices = _kept_markup_slices(value)
+    parts: list[str] = []
+    origins: list[int] = []
+    for start, end in slices:
+        if end <= start:
+            continue
+        parts.append(value[start:end])
+        origins.extend(range(start, end))
+    cleaned = ''.join(parts)
+    cleaned, origins = _remove_pattern_with_map(
+        cleaned, origins, _ORPHAN_COMMENT_END_RE,
+    )
+    cleaned, origins = _remove_pattern_with_map(cleaned, origins, _PAGE_MARKER_RE)
+    return cleaned, origins
+
+
+def clean_internal_markup_strict(
+    text: str | None,
+    *,
+    recover_truncated: bool = False,
+) -> str:
+    """Strict cleanup for model output and formal export text.
+
+    Every ``<!-- ... -->`` span closed before the next opener is removed as a
+    whole, even when it starts with a known parser marker and spans multiple
+    lines (for example ``<!-- table 内部批注\\n:123-->``).  Unclosed markers are
+    left as residual ``<!--`` tokens for the caller to reject instead of
+    guessing that following text is prose.  ``recover_truncated`` keeps the
+    parser-debris recovery for source-derived cells where a truncated known
+    marker is expected, while still removing complete comments as a whole.
     """
     value = text or ''
     out: list[str] = []
@@ -93,25 +209,21 @@ def clean_internal_markup(text: str | None) -> str:
         next_open = value.find('<!--', start + 4)
         close = value.find('-->', start + 4)
         has_close = close != -1 and (next_open == -1 or close < next_open)
-        marker = _TRUNCATED_INTERNAL_COMMENT_RE.match(value, start)
-        if not has_close:
-            if marker is not None:
-                # Keep prose after a truncated marker; drop only the marker.
-                pos = marker.end()
-            else:
-                # Unknown unclosed opener: keep it for residue detection.
-                out.append('<!--')
-                pos = start + 4
+        if has_close:
+            # Complete HTML comment: always drop the entire span.
+            pos = close + 3
             continue
-        if marker is not None and _is_truncated_marker_span(value, marker, close):
-            # Known marker was cut off and a later page-end fragment appears:
-            # drop the marker token only, preserving the prose in between.
+        marker = _TRUNCATED_INTERNAL_COMMENT_RE.match(value, start)
+        if recover_truncated and marker is not None:
+            # Truncated parser marker in source-derived text: drop only token.
             pos = marker.end()
             continue
-        # Complete HTML comment (with or without known-marker prefix).
-        pos = close + 3
+        # Leave unclosed opener visible so residue checks fail closed.
+        out.append('<!--')
+        pos = start + 4
     cleaned = ''.join(out)
-    cleaned = _ORPHAN_COMMENT_END_RE.sub('', cleaned)
+    if recover_truncated:
+        cleaned = _ORPHAN_COMMENT_END_RE.sub('', cleaned)
     cleaned = _PAGE_MARKER_RE.sub('', cleaned)
     return cleaned
 
@@ -256,8 +368,8 @@ def render_markdown_body(
     A leading level-1 heading equal to the section title is skipped because the
     document already emits the section title as a heading.
     """
-    text = clean_internal_markup(markdown)
-    residue = find_internal_markup_residue(text)
+    text = clean_internal_markup_strict(markdown)
+    residue = find_internal_markup_tokens(text)
     if residue:
         raise ValueError(
             f'正文包含未清理的内部标记（{", ".join(sorted(set(residue)))}），已阻断导出'

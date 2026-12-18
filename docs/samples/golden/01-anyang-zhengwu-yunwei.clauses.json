@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "dataset": "clause-golden-v1",
+  "sample": "01-anyang-zhengwu-yunwei.pdf",
+  "baseline_slug": "01-anyang-service",
+  "source": "河南省政府采购网公开 PDF；仅评测用",
+  "annotated_at": "2026-12-19",
+  "scope": "正文中带 ★／▲ 且承载独立要求的条款；排除符号图例、评分办法说明、引用说明与货物名称/核心产品标签。",
+  "annotation_notes": "三份样例中标记最少的一份；仅有一处正文 ★ 条款。",
+  "clause_count": 1,
+  "clauses": [
+    {
+      "id": "01-C01",
+      "clause_no": "2.7.1",
+      "package": null,
+      "page": 20,
+      "marker": "★",
+      "source_line": 936,
+      "source_offset": 30909,
+      "text": "服务所涉货物材料设施的不接受负偏差，低于“具体服务（技术）要求”的、为无效投标。",
+      "note": "单一标段（未分包）；解析 PDF 页码来自 page 注释。"
+    }
+  ],
+  "excluded_markers": [],
+  "duplicate_source_occurrences": []
+}

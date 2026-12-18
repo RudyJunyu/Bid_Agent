@@ -115,7 +115,7 @@ python -m pip install --no-deps -e .
 | 整栈冒烟 | `docker compose up -d --build --wait`，再 `curl` `/healthz` 与 `/api/ready`，或 `python scripts/smoke_test.py` |
 | 仅 API 本地调试 | 须同时配置一致的 DB 与原件目录，并启动 worker（`python -m bid_agent.worker`）；只跑 uvicorn **不会**消费后台任务队列 |
 | 纯文档 | 检查链接与事实；不宣称完成业务回归 |
-| 离线质量验收指标 | `python scripts/eval_quality_metrics.py --run-dir <运行目录> --bidder-name <投标人名称>`（读取隔离 DB 与导出 DOCX，输出占位密度、必填事实缺失率、强制条款逐条响应（分母为 0 显示「未检出／无法评估」）、★／▲ 源文候选与逐条文本匹配覆盖率、评分规则草稿覆盖／正式响应／豁免／证据充分率、无证据事实、重复段落、暗标泄漏等） |
+| 离线质量验收指标 | `python scripts/eval_quality_metrics.py --run-dir <运行目录> --bidder-name <投标人名称>`（读取隔离 DB 与导出 DOCX，输出占位密度、必填事实缺失率、强制条款逐条响应（分母为 0 显示「未检出／无法评估」）、★／▲ 源文候选与逐条文本匹配覆盖率、按 `docs/samples/golden/*.clauses.json` 计算的条款抽取准确率／召回率／完整率、评分规则草稿覆盖／正式响应／豁免／正文及材料完整率（不等同证据充分）、无证据事实、重复段落、暗标泄漏等；可用 `--golden-dir` 指定黄金标注目录） |
 
 CI（`.github/workflows/ci.yml`）覆盖 pytest、ruff、前端 `node --check`、Compose 构建与健康检查。完整队列／恢复类验证以 [verification](docs/verification.md) 为准；本地未提交的额外脚本不得当作仓库默认可复现步骤。
 

@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import io
 import re
+import zipfile
 from typing import Any
+from urllib.parse import unquote
 from xml.etree import ElementTree
 
 from bid_agent.infrastructure.docx_markdown import (
-    clean_internal_markup,
+    clean_internal_markup_strict,
     find_internal_markup_residue,
+    find_internal_markup_tokens,
     inline_plain_text,
     render_markdown_body,
 )
@@ -25,10 +28,49 @@ _DARK_REDACTION = '（暗标隐去）'
 _IDENTITY_GAP = r'[\s\u3000\u200b\u200c\u200d*_`~]*'
 _W_NS = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 _A_NS = '{http://schemas.openxmlformats.org/drawingml/2006/main}'
+_C_NS = '{http://schemas.openxmlformats.org/drawingml/2006/chart}'
 _XML_PARAGRAPH_TAGS = {f'{_W_NS}p', f'{_A_NS}p'}
 _XML_TEXT_LOCAL_NAMES = {'t', 'instrText', 'delText'}
-_XML_ALT_TEXT_ATTRS = {'descr', 'title', 'alt'}
+# Chart series names and category/value string caches live in ``c:v`` leaves
+# (directly under ``c:tx`` or inside ``c:strCache`` / ``c:strLit``).  Numeric
+# caches (``c:numCache``) are deliberately excluded so formatting-like numbers
+# such as ``1000`` cannot match short identity terms.
+_XML_CHART_STRING_CONTEXT_TAGS = {
+    f'{_C_NS}tx', f'{_C_NS}strCache', f'{_C_NS}strLit',
+    f'{_C_NS}multiLvlStrCache',
+}
+# Identity-bearing attributes only. Formatting data such as font signatures,
+# theme positions, colours, RSIDs and proofing settings must not be scanned:
+# short identity terms (e.g. "1000", "IT", "AI") otherwise match normal Word
+# font/theme configuration and block unrelated dark-bid exports.
+_XML_IDENTITY_ATTRIBUTE_NAMES = {
+    'author', 'initials', 'lastmodifiedby',
+    'descr', 'title', 'alt',
+}
+_XML_OBJECT_NAME_TAGS = {'docpr', 'cnvpr'}
+_APP_PROPERTY_IDENTITY_TAGS = {
+    'company', 'manager', 'hyperlinkbase', 'template', 'titlesofparts',
+}
 _EMBEDDED_PACKAGE_SUFFIXES = ('.docx', '.xlsx', '.pptx')
+_EMBEDDED_PART_PATH_RE = re.compile(r'(?:^|/)embeddings/', re.IGNORECASE)
+_EMBEDDED_RELATION_SUFFIXES = (
+    '/oleobject',
+    '/package',
+    '/afchunk',
+    '/control',
+    '/vbaproject',
+    '/subdocument',
+    '/attachedtemplate',
+)
+_EMBEDDED_CONTENT_TYPE_RE = re.compile(
+    r'(?:oleobject|vbaproject|vnd\.ms-office|macroenabled|activex)'
+    r'|^application/(?:msword|vnd\.ms-excel|vnd\.ms-powerpoint)$'
+    r'|^application/vnd\.openxmlformats-officedocument\.'
+    r'(?:wordprocessingml\.(?:document|template)'
+    r'|spreadsheetml\.(?:sheet|template)'
+    r'|presentationml\.(?:presentation|slideshow|template))$',
+    re.IGNORECASE,
+)
 
 
 def _dark_identity_terms(cover_data: dict, extra_terms: Any = None) -> list[str]:
@@ -84,35 +126,305 @@ def _collect_xml_paragraph_texts(node: Any, texts: list[str], buffer: list[str])
         _collect_xml_paragraph_texts(child, texts, buffer)
 
 
-def _xml_part_identity_texts(part: Any, partname: str = 'XML') -> list[str]:
-    """Extract visible text and alt-text attributes from any OOXML part.
-
-    Word stores image alternative text in un-namespaced ``descr`` / ``title``
-    attributes (and occasionally ``alt``); namespaced forms are matched by
-    local attribute name too. Parse failures raise so dark-bid scans fail
-    closed instead of silently skipping a part.
-    """
-    blob = getattr(part, 'blob', b'') or b''
+def _xml_root_from_blob(blob: bytes, partname: str = 'XML') -> ElementTree.Element | None:
     if not blob:
-        return []
+        return None
     try:
-        root = ElementTree.fromstring(blob)
+        return ElementTree.fromstring(blob)
     except ElementTree.ParseError as exc:
         raise ValueError(f'无法解析 DOCX XML 部件 {partname}，暗标扫描已阻断') from exc
+
+
+def _xml_part_root(part: Any, partname: str = 'XML') -> ElementTree.Element | None:
+    return _xml_root_from_blob(getattr(part, 'blob', b'') or b'', partname)
+
+
+def _xml_root_all_texts(root: ElementTree.Element) -> list[str]:
+    """Extract element text and every attribute value from an XML root."""
     texts: list[str] = []
-    _collect_xml_paragraph_texts(root, texts, [])
     for node in root.iter():
+        if node.text and node.text.strip():
+            texts.append(node.text.strip())
+        if node.tail and node.tail.strip():
+            texts.append(node.tail.strip())
+        for value in node.attrib.values():
+            if value and value.strip():
+                texts.append(value.strip())
+    return texts
+
+
+def _xml_part_all_texts(part: Any, partname: str = 'XML') -> list[str]:
+    """Extract element text and every attribute value from an XML part."""
+    root = _xml_part_root(part, partname)
+    if root is None:
+        return []
+    return _xml_root_all_texts(root)
+
+
+def _xml_blob_all_texts(blob: bytes, partname: str = 'XML') -> list[str]:
+    root = _xml_root_from_blob(blob, partname)
+    if root is None:
+        return []
+    return _xml_root_all_texts(root)
+
+
+def _xml_root_identity_attribute_texts(root: ElementTree.Element) -> list[str]:
+    """Collect only attributes that can carry author/alt/object identity data."""
+    texts: list[str] = []
+    for node in root.iter():
+        tag_local = _xml_local_name(str(node.tag)).lower()
         for key, value in node.attrib.items():
-            if (
-                _xml_local_name(str(key)).lower() in _XML_ALT_TEXT_ATTRS
-                and value
-                and value.strip()
+            if not value or not value.strip():
+                continue
+            attr_local = _xml_local_name(str(key)).lower()
+            if attr_local in _XML_IDENTITY_ATTRIBUTE_NAMES or (
+                attr_local == 'name' and tag_local in _XML_OBJECT_NAME_TAGS
             ):
                 texts.append(value.strip())
     return texts
 
 
-def _docx_identity_texts(doc: Any) -> list[str]:
+def _collect_chart_string_texts(
+    node: Any,
+    texts: list[str],
+    in_string_context: bool = False,
+) -> None:
+    """Collect chart series names and string caches (``c:tx`` / ``c:strCache``)."""
+    for child in node:
+        tag = str(child.tag or '')
+        local = _xml_local_name(tag)
+        if tag == f'{_C_NS}v' and in_string_context:
+            if child.text and child.text.strip():
+                texts.append(child.text.strip())
+        next_context = in_string_context or tag in _XML_CHART_STRING_CONTEXT_TAGS
+        _collect_chart_string_texts(child, texts, next_context)
+
+
+def _xml_root_identity_texts(root: ElementTree.Element) -> list[str]:
+    """Extract visible text plus identity-semantic attributes from an XML root."""
+    texts: list[str] = []
+    _collect_xml_paragraph_texts(root, texts, [])
+    _collect_chart_string_texts(root, texts)
+    texts.extend(_xml_root_identity_attribute_texts(root))
+    return texts
+
+
+def _xml_part_identity_texts(part: Any, partname: str = 'XML') -> list[str]:
+    """Extract visible text and identity attributes from an OOXML part.
+
+    Word stores image alternative text in un-namespaced ``descr`` / ``title``
+    attributes, while comments and tracked revisions store identities in
+    ``author`` / ``initials`` attributes.  Only identity-semantic attributes
+    are scanned so formatting values (font signatures, theme coordinates,
+    colours, RSIDs) cannot trigger false positives for short identity terms.
+    Parse failures raise so dark-bid scans fail closed.
+    """
+    root = _xml_part_root(part, partname)
+    if root is None:
+        return []
+    return _xml_root_identity_texts(root)
+
+
+def _xml_root_app_property_texts(root: ElementTree.Element) -> list[str]:
+    """Extract identity-bearing fields from docProps/app.xml.
+
+    Extended properties include fixed structural labels such as ``Title`` in
+    ``HeadingPairs``; scanning every text node would make short terms like
+    ``IT`` match normal template metadata.  Company/Manager/Template/
+    HyperlinkBase and TitlesOfParts are user/template identity fields.
+    """
+    texts: list[str] = []
+    for node in root.iter():
+        local = _xml_local_name(str(node.tag)).lower()
+        if local not in _APP_PROPERTY_IDENTITY_TAGS:
+            continue
+        text = ''.join(node.itertext()).strip()
+        if text:
+            texts.append(text)
+    return texts
+
+
+def _xml_part_app_property_texts(part: Any, partname: str = 'XML') -> list[str]:
+    root = _xml_part_root(part, partname)
+    if root is None:
+        return []
+    return _xml_root_app_property_texts(root)
+
+
+def _xml_blob_app_property_texts(blob: bytes, partname: str = 'XML') -> list[str]:
+    root = _xml_root_from_blob(blob, partname)
+    if root is None:
+        return []
+    return _xml_root_app_property_texts(root)
+
+
+def _xml_blob_identity_texts(blob: bytes, partname: str = 'XML') -> list[str]:
+    root = _xml_root_from_blob(blob, partname)
+    if root is None:
+        return []
+    return _xml_root_identity_texts(root)
+
+
+def _is_embedded_relationship_type(rel_type: str) -> bool:
+    normalized = str(rel_type or '').strip().lower()
+    return any(normalized.endswith(suffix) for suffix in _EMBEDDED_RELATION_SUFFIXES)
+
+
+def _is_embedded_part(partname: str, content_type: str = '') -> bool:
+    normalized = str(partname or '').replace('\\', '/')
+    if _EMBEDDED_PART_PATH_RE.search(normalized):
+        return True
+    if normalized.lower().endswith(_EMBEDDED_PACKAGE_SUFFIXES):
+        return True
+    return bool(_EMBEDDED_CONTENT_TYPE_RE.search(str(content_type or '').strip()))
+
+
+def _iter_package_relationships(doc: Any):
+    package = doc.part.package
+    containers = [package, *list(package.iter_parts())]
+    for container in containers:
+        rels = getattr(container, 'rels', None)
+        if not rels:
+            continue
+        for rel in rels.values():
+            yield rel
+
+
+def _assert_safe_docx_package(content: bytes) -> None:
+    """Fail closed on embedded objects in the raw OPC zip package.
+
+    Checks part paths (``*/embeddings/*``), package content types and
+    relationship types, including orphan zip entries that python-docx drops
+    when opening the package.
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            names = [
+                info.filename for info in archive.infolist() if not info.is_dir()
+            ]
+            embedded: list[str] = []
+            for name in names:
+                normalized = '/' + name.replace('\\', '/').lstrip('/')
+                if _is_embedded_part(normalized):
+                    embedded.append(name)
+            name_set = set(names)
+            content_type_map: dict[str, str] = {}
+            default_types: dict[str, str] = {}
+            if '[Content_Types].xml' in name_set:
+                try:
+                    types_root = ElementTree.fromstring(
+                        archive.read('[Content_Types].xml')
+                    )
+                except ElementTree.ParseError as exc:
+                    raise ValueError(
+                        '无法解析 DOCX [Content_Types].xml，暗标扫描已阻断'
+                    ) from exc
+                for node in types_root:
+                    local = _xml_local_name(str(node.tag))
+                    content_type = str(node.attrib.get('ContentType') or '')
+                    if local == 'Default':
+                        key = str(node.attrib.get('Extension') or '').lower()
+                        if key:
+                            default_types[key] = content_type
+                    elif local == 'Override':
+                        key = str(node.attrib.get('PartName') or '').lstrip('/').lower()
+                        if key:
+                            content_type_map[key] = content_type
+            for name in names:
+                if name == '[Content_Types].xml':
+                    continue
+                key = name.lstrip('/').lower()
+                content_type = content_type_map.get(key)
+                if content_type is None and '.' in key:
+                    content_type = default_types.get(key.rsplit('.', 1)[-1], '')
+                if content_type and _EMBEDDED_CONTENT_TYPE_RE.search(content_type):
+                    embedded.append(f'{name} ({content_type})')
+            for name in names:
+                if not name.lower().endswith('.rels'):
+                    continue
+                try:
+                    rels_root = ElementTree.fromstring(archive.read(name))
+                except ElementTree.ParseError as exc:
+                    raise ValueError(
+                        f'无法解析 DOCX 关系部件 {name}，暗标扫描已阻断'
+                    ) from exc
+                for node in rels_root:
+                    if _xml_local_name(str(node.tag)) != 'Relationship':
+                        continue
+                    rel_type = str(node.attrib.get('Type') or '')
+                    if _is_embedded_relationship_type(rel_type):
+                        target = str(node.attrib.get('Target') or '')
+                        embedded.append(f'{name}:{rel_type}:{target}')
+            if embedded:
+                details = '、'.join(sorted(set(embedded))[:5])
+                raise ValueError(
+                    f'DOCX 包含未扫描的嵌入对象（{details}），暗标扫描已阻断'
+                )
+    except zipfile.BadZipFile as exc:
+        raise ValueError('无法解析 DOCX 压缩包，暗标扫描已阻断') from exc
+
+
+def _raw_docx_package_identity_texts(
+    content: bytes,
+    known_parts: set[str] | None = None,
+) -> list[str]:
+    """Scan raw zip entries python-docx does not expose as package parts.
+
+    Covers relationship targets (including external hyperlinks) from every
+    ``.rels`` file and orphan XML entries such as ``word/orphan.xml`` that are
+    present in the archive but unreachable from the package root.  Parts that
+    python-docx already exposes are skipped to avoid double-counting leaks.
+    """
+    known = known_parts or set()
+    texts: list[str] = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename
+                key = name.replace('\\', '/').lstrip('/').lower()
+                if key.endswith('.rels'):
+                    try:
+                        root = ElementTree.fromstring(archive.read(info))
+                    except ElementTree.ParseError as exc:
+                        raise ValueError(
+                            f'无法解析 DOCX 关系部件 {name}，暗标扫描已阻断'
+                        ) from exc
+                    for node in root:
+                        if _xml_local_name(str(node.tag)) != 'Relationship':
+                            continue
+                        rel_type = str(node.attrib.get('Type') or '')
+                        target_mode = str(node.attrib.get('TargetMode') or '').lower()
+                        # Internal part paths such as stylesWithEffects.xml or
+                        # itemProps1.xml contain short substrings like "IT";
+                        # only external/hyperlink targets are identity-bearing.
+                        if target_mode != 'external' and 'hyperlink' not in rel_type.lower():
+                            continue
+                        target = str(node.attrib.get('Target') or '').strip()
+                        if target:
+                            texts.append(target)
+                            decoded = unquote(target)
+                            if decoded != target:
+                                texts.append(decoded)
+                    continue
+                if not key.endswith('.xml'):
+                    continue
+                if key == '[content_types].xml' or key in known:
+                    continue
+                blob = archive.read(info)
+                if key.startswith('docprops/') and key.endswith('app.xml'):
+                    texts.extend(_xml_blob_app_property_texts(blob, name))
+                elif key.startswith('word/'):
+                    texts.extend(_xml_blob_identity_texts(blob, name))
+                else:
+                    texts.extend(_xml_blob_all_texts(blob, name))
+    except zipfile.BadZipFile as exc:
+        raise ValueError('无法解析 DOCX 压缩包，暗标扫描已阻断') from exc
+    return texts
+
+
+def _docx_identity_texts(doc: Any, *, content: bytes | None = None) -> list[str]:
     """Collect every place a dark-bid identity could survive in a DOCX."""
     texts: list[str] = []
     core = doc.core_properties
@@ -123,27 +435,38 @@ def _docx_identity_texts(doc: Any) -> list[str]:
         value = getattr(core, attr, None)
         if value:
             texts.append(str(value))
+    for rel in _iter_package_relationships(doc):
+        rel_type = str(getattr(rel, 'reltype', '') or '')
+        if _is_embedded_relationship_type(rel_type):
+            target = str(getattr(rel, 'target_ref', '') or '')
+            raise ValueError(
+                f'DOCX 包含未扫描的嵌入对象关系（{rel_type}：{target}），暗标扫描已阻断'
+            )
     scanned_document = False
+    known_parts: set[str] = set()
     for part in doc.part.package.iter_parts():
         partname = str(part.partname)
+        known_parts.add(partname.replace('\\', '/').lstrip('/').lower())
+        content_type = str(getattr(part, 'content_type', '') or '')
+        if _is_embedded_part(partname, content_type):
+            raise ValueError(
+                f'DOCX 包含未扫描的嵌入对象 {partname}，暗标扫描已阻断'
+            )
         if partname.startswith('/docProps/') and partname.endswith('.xml'):
             if partname.endswith('/core.xml'):
                 continue
-            blob = getattr(part, 'blob', b'') or b''
-            if blob:
-                raw = re.sub(r'<[^>]+>', ' ', blob.decode('utf-8', 'ignore'))
-                if raw.strip():
-                    texts.append(raw)
+            if partname.lower() == '/docprops/app.xml':
+                texts.extend(_xml_part_app_property_texts(part, partname))
+            else:
+                texts.extend(_xml_part_all_texts(part, partname))
         elif partname.startswith('/word/') and partname.endswith('.xml'):
             if partname == '/word/document.xml':
                 scanned_document = True
             texts.extend(_xml_part_identity_texts(part, partname))
-        elif partname.endswith(_EMBEDDED_PACKAGE_SUFFIXES):
-            blob = getattr(part, 'blob', b'') or b''
-            if blob:
-                raise ValueError(
-                    f'DOCX 包含未扫描的嵌入对象 {partname}，暗标扫描已阻断'
-                )
+        elif partname.endswith('.xml'):
+            texts.extend(_xml_part_all_texts(part, partname))
+    if content is not None:
+        texts.extend(_raw_docx_package_identity_texts(content, known_parts))
     if not scanned_document:
         # Fallback for unusual packages lacking a standard document part.
         texts.extend(p.text for p in doc.paragraphs if p.text and p.text.strip())
@@ -155,8 +478,13 @@ def _docx_identity_texts(doc: Any) -> list[str]:
     return texts
 
 
-def _docx_identity_leaks(doc: Any, terms: list[str]) -> dict[str, int]:
-    texts = _docx_identity_texts(doc)
+def _docx_identity_leaks(
+    doc: Any,
+    terms: list[str],
+    *,
+    content: bytes | None = None,
+) -> dict[str, int]:
+    texts = _docx_identity_texts(doc, content=content)
     leaks: dict[str, int] = {}
     for term in terms:
         pattern = _identity_pattern(term)
@@ -166,6 +494,41 @@ def _docx_identity_leaks(doc: Any, terms: list[str]) -> dict[str, int]:
         if count:
             leaks[term] = count
     return leaks
+
+
+def _clean_export_text(
+    value: Any,
+    *,
+    label: str,
+    recover_truncated: bool = False,
+) -> str:
+    """Clean internal markup from export text and block residue."""
+    text = clean_internal_markup_strict(
+        str(value or ''), recover_truncated=recover_truncated,
+    )
+    residue = find_internal_markup_tokens(text)
+    if residue:
+        raise ValueError(
+            f'{label}包含未清理的内部标记（{", ".join(sorted(set(residue)))}），已阻断导出'
+        )
+    return text
+
+
+def _assert_no_internal_markup_residue(doc: Any) -> None:
+    """Final gate: no visible Word XML text may contain internal markup."""
+    residues: list[str] = []
+    for part in doc.part.package.iter_parts():
+        partname = str(part.partname)
+        if not (partname.startswith('/word/') and partname.endswith('.xml')):
+            continue
+        for text in _xml_part_identity_texts(part, partname):
+            tokens = find_internal_markup_tokens(text)
+            if tokens:
+                residues.extend(tokens)
+    if residues:
+        raise ValueError(
+            f'DOCX 导出前检测到未清理的内部标记（{", ".join(sorted(set(residues)))}），已阻断导出'
+        )
 
 
 def build_bid_docx(
@@ -220,7 +583,9 @@ def build_bid_docx(
 
     cover_data = cover or {}
     dark_terms = _dark_identity_terms(cover_data, identity_terms) if template.get('dark_bid') else []
-    title = cover_data.get('title') or project_name or '投标文件'
+    title = _clean_export_text(
+        cover_data.get('title') or project_name or '投标文件', label='封面标题',
+    )
     if dark_terms:
         title = _redact_identity(title, dark_terms)
     if template.get('dark_bid'):
@@ -254,9 +619,12 @@ def build_bid_docx(
     if selected:
         for section in sorted(selected, key=lambda item: int(item.get('sort_order') or 0)):
             level = min(max(int(section.get('level') or 1), 1), 3)
-            section_title = _redact_identity(section.get('title') or '章节', dark_terms)
+            section_title = _redact_identity(
+                _clean_export_text(section.get('title') or '章节', label='章节标题'),
+                dark_terms,
+            )
             doc.add_heading(inline_plain_text(section_title), level=level)
-            body = clean_internal_markup(section.get('body_markdown')).strip()
+            body = clean_internal_markup_strict(section.get('body_markdown')).strip()
             if dark_terms:
                 body = _redact_identity(body, dark_terms)
             rendered = render_markdown_body(doc, body, section_title=section_title) if body else 0
@@ -320,13 +688,15 @@ def build_bid_docx(
         core.identifier = ''
         core.language = ''
 
+    _assert_no_internal_markup_residue(doc)
     buffer = io.BytesIO()
     doc.save(buffer)
     content = buffer.getvalue()
     if dark_terms:
         from docx import Document
+        _assert_safe_docx_package(content)
         saved_doc = Document(io.BytesIO(content))
-        leaks = _docx_identity_leaks(saved_doc, dark_terms)
+        leaks = _docx_identity_leaks(saved_doc, dark_terms, content=content)
         if leaks:
             raise ValueError(
                 f'暗标导出检测到投标人身份信息泄漏（{sum(leaks.values())} 处），已阻断导出；'
@@ -407,6 +777,7 @@ def inspect_docx_structure(
 
     from docx.oxml.ns import qn
 
+    _assert_safe_docx_package(content)
     doc = Document(io.BytesIO(content))
     headings = [
         p.text.strip() for p in doc.paragraphs
@@ -445,7 +816,7 @@ def inspect_docx_structure(
         ),
     }
     terms = [str(term).strip() for term in (forbidden_terms or []) if str(term or '').strip()]
-    identity_leaks = _docx_identity_leaks(doc, terms)
+    identity_leaks = _docx_identity_leaks(doc, terms, content=content)
     return {
         'heading_count': len(headings),
         'paragraph_count': len(texts),
@@ -502,12 +873,7 @@ def _deviation_description(row: dict) -> str:
 
 
 def _clean_cell(value: Any) -> str:
-    text = clean_internal_markup(str(value or ''))
-    residue = find_internal_markup_residue(text)
-    if residue:
-        raise ValueError(
-            f'表格单元格包含未清理的内部标记（{", ".join(sorted(set(residue)))}），已阻断导出'
-        )
+    text = _clean_export_text(value, label='表格单元格', recover_truncated=True)
     text = text.replace('\r', ' ').replace('\n', ' ')
     return ' '.join(text.split())
 
@@ -650,11 +1016,14 @@ def _add_tree(
 ) -> None:
     terms = redact_terms or []
     for chapter in chapters or []:
-        title = inline_plain_text(_redact_identity(chapter.get('title') or '章节', terms))
+        title = inline_plain_text(_redact_identity(
+            _clean_export_text(chapter.get('title') or '章节', label='章节标题'),
+            terms,
+        ))
         doc.add_heading(title, level=min(level, 3))
         key = str(chapter.get('id') or title)
         written_keys.add(key)
-        body = clean_internal_markup(chapter.get('body_markdown')).strip()
+        body = clean_internal_markup_strict(chapter.get('body_markdown')).strip()
         if terms:
             body = _redact_identity(body, terms)
         rendered = render_markdown_body(doc, body, section_title=title) if body else 0
@@ -675,10 +1044,13 @@ def _append_missing_materials(
     doc.add_heading('缺失材料与待办清单', level=1)
     doc.add_paragraph('以下条目来自响应矩阵，导出时仍未闭环；定稿前请逐项处理。')
     for index, item in enumerate(missing_materials, start=1):
-        title = inline_plain_text(clean_internal_markup(_redact_identity(
-            item.get('requirement_title') or item.get('title') or f'条目 {index}',
-            terms,
-        )))
+        title = inline_plain_text(_clean_export_text(
+            _redact_identity(
+                item.get('requirement_title') or item.get('title') or f'条目 {index}',
+                terms,
+            ),
+            label='缺失材料标题',
+        ))
         status = item.get('response_status') or ''
         mandatory = '强制' if item.get('is_mandatory') else '普通'
         doc.add_heading(f'{index}. [{mandatory}] {title}', level=2)
@@ -686,8 +1058,9 @@ def _append_missing_materials(
             doc.add_paragraph(f'状态：{status}')
         if item.get('section_title'):
             doc.add_paragraph(
-                '关联章节：' + inline_plain_text(clean_internal_markup(
-                    _redact_identity(item["section_title"], terms)
+                '关联章节：' + inline_plain_text(_clean_export_text(
+                    _redact_identity(item['section_title'], terms),
+                    label='缺失材料关联章节',
                 ))
             )
         materials = item.get('materials') or item.get('missing_materials') or []
@@ -695,7 +1068,9 @@ def _append_missing_materials(
             doc.add_paragraph('待补：')
             for material in materials:
                 doc.add_paragraph(
-                    clean_internal_markup(_redact_identity(str(material), terms)),
+                    _clean_export_text(
+                        _redact_identity(str(material), terms), label='缺失材料条目',
+                    ),
                     style='List Bullet',
                 )
         else:

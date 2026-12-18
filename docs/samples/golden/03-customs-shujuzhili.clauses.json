@@ -1,0 +1,287 @@
+{
+  "version": 1,
+  "dataset": "clause-golden-v1",
+  "sample": "海关总署2025年数据治理咨询及实施服务采购项目(CG2025-BJ-GK-FW-017-包2)招标文件.docx",
+  "baseline_slug": "03-customs-docx",
+  "source": "中国海关政府采购网公开 DOCX；仅评测用",
+  "annotated_at": "2026-12-19",
+  "scope": "正文中带 ★／▲ 且承载独立要求的条款；排除符号图例、评分办法说明、引用说明与货物名称/核心产品标签。",
+  "annotation_notes": "DOCX 解析结果无页码标记，page 统一为 null；项目为包2（项目名称含“（包2）”）。",
+  "clause_count": 17,
+  "clauses": [
+    {
+      "id": "03-C01",
+      "clause_no": "前附表-2 项目预算",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 101,
+      "source_offset": 2325,
+      "text": "本项目预算金额合计总金额人民币9,600,000.00元，其中包1人民币6,000,000.00元，包2人民币3,600,000.00元。",
+      "note": ""
+    },
+    {
+      "id": "03-C02",
+      "clause_no": "前附表-3 最高限价",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 105,
+      "source_offset": 2430,
+      "text": "本项目最高限价为 3,600,000.00元。",
+      "note": ""
+    },
+    {
+      "id": "03-C03",
+      "clause_no": "前附表-5 开标一览表",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 112,
+      "source_offset": 2506,
+      "text": "投标人在提交投标文件时，应按照投标工具的流程和提示编制并上传开标一览表。",
+      "note": ""
+    },
+    {
+      "id": "03-C04",
+      "clause_no": "前附表-7 投标人资格审查材料",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 117,
+      "source_offset": 2568,
+      "text": "投标人在提交投标文件时，应按照投标工具的流程和提示编制并上传资格审查材料；资格审查材料包括：投标人资格审查一览表、联合体投标协议书（如本表第6条已要求且投标人是联合体的提交）。",
+      "note": ""
+    },
+    {
+      "id": "03-C05",
+      "clause_no": "前附表-8 投标文件提交方式",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 120,
+      "source_offset": 2669,
+      "text": "本项目采用海关智慧政采综合管理平台进行网上投标，请符合投标条件的投标人安装投标工具（下载地址：中国海关政府采购网首页--供应商专栏--投标工具），编制并加密上传投标文件。除上述方式之外，不接受投标人以纸质文件以及其他任何方式提交的投标文件。",
+      "note": ""
+    },
+    {
+      "id": "03-C06",
+      "clause_no": "前附表-10 投标有效期",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 126,
+      "source_offset": 2852,
+      "text": "120日历天（投标有效期从提交投标文件的截止之日起算。有效期短于该规定期限的投标无效）。",
+      "note": "前导数值“120日历天”保留。"
+    },
+    {
+      "id": "03-C07",
+      "clause_no": "前附表-13（1） 节能环保",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 139,
+      "source_offset": 3574,
+      "text": "本次采购产品属于政府强制采购产品类别的，须按照要求提供依据国家确定的认证机构出具的、处于有效期之内的节能产品认证证书，否则投标无效；",
+      "note": "原文行首为“（1）★”。"
+    },
+    {
+      "id": "03-C08",
+      "clause_no": "前附表-14 信用记录查询",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 143,
+      "source_offset": 3723,
+      "text": "资格审查时，通过“信用中国”网站(www.creditchina.gov.cn)、中国政府采购网(www.ccgp.gov.cn)等渠道查询投标人信用记录，经查询列入失信被执行人、重大税收违法案件当事人名单、政府采购严重违法失信行为记录名单的，截至本项目开标前三年内因违法经营收到刑事处罚或者责令停产停业、吊销许可证或者执照、较大数额罚款等行政处罚的，其投标无效，无效投标人的信用记录查询结果截图将作为项目材料的组成部分。根据财库〔2022〕3号文件，较大数额的罚款，认定为200万元以上的罚款，法律、行政法规以及国务院有关部门明确规定相关领域“较大数额罚款”标准高于200万元的，从其规定。",
+      "note": "解析结果中“中国政府采购网”带 <a> HTML 标签，逐字比对时先剥离 HTML 标签。"
+    },
+    {
+      "id": "03-C09",
+      "clause_no": "10 投标文件的组成-第一类文件",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 211,
+      "source_offset": 6268,
+      "text": "第一类文件：资格审核材料：（一）投标人资格审查材料包括：投标人资格审查一览表（格式见第六部分）、联合体投标协议书。（加盖投标人电子签章）",
+      "note": "条款跨第 211–212 行。"
+    },
+    {
+      "id": "03-C10",
+      "clause_no": "10 投标文件的组成-评审证明材料（一）",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 214,
+      "source_offset": 6353,
+      "text": "（一）基本文件",
+      "note": "★ 标记的短标题条目，保留。"
+    },
+    {
+      "id": "03-C11",
+      "clause_no": "10 投标文件的组成-（二）商务资质（1）",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 222,
+      "source_offset": 6562,
+      "text": "《商务偏离表》，格式见第六部分（加盖投标人电子签章）。",
+      "note": "原文为“★（1）《商务偏离表》…”。"
+    },
+    {
+      "id": "03-C12",
+      "clause_no": "10 投标文件的组成-（三）技术应答（1）",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 228,
+      "source_offset": 6871,
+      "text": "《技术偏离表》：须对本招标文件第三部分《项目需求书》中相关内容，按附件格式逐项应答，如有缺项进行相应扣分，格式见第六部分（加盖投标人电子签章）。",
+      "note": "原文行首为“（1）★”。"
+    },
+    {
+      "id": "03-C13",
+      "clause_no": "项目需求-信息安全要求",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 424,
+      "source_offset": 14370,
+      "text": "保密管理要求。投标人要严格遵守国家保密规定和职业道德准则，未经采购人批准，不得以任何形式向任何单位或个人披露项目的有关信息，更不得对外提供、泄露或公开数据管理工作和项目文本有关情况，中标后签订政务数据安全管理承诺书。",
+      "note": ""
+    },
+    {
+      "id": "03-C14",
+      "clause_no": "项目需求-是否收取履约保证金",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 427,
+      "source_offset": 14505,
+      "text": "是否收取履约保证金 是，签订合同后10个工作日内，供应商须按海关要求的格式向海关交付合同金额的10%的履约保证金。",
+      "note": "DOCX 表格转写为“标签行 + 取值行”，合并为一条。"
+    },
+    {
+      "id": "03-C15",
+      "clause_no": "项目需求-项目履约时间",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 465,
+      "source_offset": 16359,
+      "text": "自合同签订12个月内完成项目主要建设；建设项目通过采购人验收后，供应商提供24个月售后服务（服务内容见七.1)。",
+      "note": ""
+    },
+    {
+      "id": "03-C16",
+      "clause_no": "服务要求-整体质量要求",
+      "package": "包2",
+      "page": null,
+      "marker": "▲",
+      "source_line": 524,
+      "source_offset": 18906,
+      "text": "整体质量要求",
+      "note": "▲ 单独成行，后接同名标题行；按标记段落标题计。"
+    },
+    {
+      "id": "03-C17",
+      "clause_no": "人员资格标准-项目负责人",
+      "package": "包2",
+      "page": null,
+      "marker": "★",
+      "source_line": 552,
+      "source_offset": 20330,
+      "text": "具有5年（含）以上数据管理相关项目工作经验并近2年内有数据治理等同类项目管理经验，且承担过项目负责人角色。",
+      "note": "★ 单独成行，要求正文在下一行；中间“人员资格标准-项目负责人”为表格行标签。"
+    }
+  ],
+  "excluded_markers": [
+    {
+      "source_line": 149,
+      "source_offset": 4237,
+      "marker": "★",
+      "reason": "note_reference",
+      "context": "注： ①上表中加 ★项目若有缺失或无效，投标将被拒绝或投标无效且不允许在开标后补正；"
+    },
+    {
+      "source_line": 151,
+      "source_offset": 4308,
+      "marker": "★",
+      "reason": "note_reference",
+      "context": "③上表中未加“★”且无法律法规明确规定的不得作为投标被拒绝或投标无效条款；"
+    },
+    {
+      "source_line": 164,
+      "source_offset": 4642,
+      "marker": "★",
+      "reason": "definition_note",
+      "context": "2.5“★”标志的为实质性条款，如有其中一项不符合即将按无效投标处理。"
+    },
+    {
+      "source_line": 291,
+      "source_offset": 9371,
+      "marker": "★",
+      "reason": "quoted_reference",
+      "context": "22.1投标文件符合性检查。评标委员会依据招标文件，对投标文件的有效性、完整性以及对招标文件中所有标明“★”号条款的响应程度进行逐项审查，以确定投标人是否对招标文件的实质性要求做出响应。"
+    },
+    {
+      "source_line": 303,
+      "source_offset": 10048,
+      "marker": "★",
+      "reason": "quoted_reference",
+      "context": "（5）不满足招标文件其他“★”号条款的；"
+    },
+    {
+      "source_line": 390,
+      "source_offset": 13797,
+      "marker": "▲",
+      "reason": "symbol_note",
+      "context": "说明：未经采购人同意，投标人不得向与此项目无关的任何第三方透露招标文件技术内容部分。注：加 “▲”标记表示为重要指标项，如不满足将影响评分。加 “★”标记表示为必须满足条款，否则做为无效投标处理。"
+    },
+    {
+      "source_line": 390,
+      "source_offset": 13823,
+      "marker": "★",
+      "reason": "symbol_note",
+      "context": "说明：未经采购人同意，投标人不得向与此项目无关的任何第三方透露招标文件技术内容部分。注：加 “▲”标记表示为重要指标项，如不满足将影响评分。加 “★”标记表示为必须满足条款，否则做为无效投标处理。"
+    },
+    {
+      "source_line": 473,
+      "source_offset": 16474,
+      "marker": "★",
+      "reason": "symbol_note",
+      "context": "①★代表实质性指标，不满足该指标项将导致投标被拒绝；加 “▲”标记表示为重要指标项，无标识则表示一般指标项，如不满足将影响评分。"
+    },
+    {
+      "source_line": 473,
+      "source_offset": 16502,
+      "marker": "▲",
+      "reason": "symbol_note",
+      "context": "①★代表实质性指标，不满足该指标项将导致投标被拒绝；加 “▲”标记表示为重要指标项，无标识则表示一般指标项，如不满足将影响评分。"
+    },
+    {
+      "source_line": 651,
+      "source_offset": 23488,
+      "marker": "★",
+      "reason": "quoted_reference",
+      "context": "实质性要求的技术指标（带“★”号项）"
+    },
+    {
+      "source_line": 652,
+      "source_offset": 23505,
+      "marker": "★",
+      "reason": "quoted_reference",
+      "context": "招标文件中标注的其他“★”号条款”或无效投标情形"
+    },
+    {
+      "source_line": 680,
+      "source_offset": 24152,
+      "marker": "▲",
+      "reason": "scoring_prose",
+      "context": "完全满足文件指标要求得46分，▲标记重要指标项每有一项不满足扣2.3分。 注：一共有20个重要指标，分别在："
+    }
+  ],
+  "duplicate_source_occurrences": []
+}

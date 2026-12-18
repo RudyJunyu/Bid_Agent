@@ -93,8 +93,9 @@ def test_mandatory_clause_stats_zero_denominator_is_not_100_percent():
     assert rules['formal_responded'] == 0
     assert rules['formal_response_rate'] == 0.0
     assert rules['waived'] == 0
-    assert rules['evidence_sufficient'] is None
-    assert rules['evidence_sufficiency_rate'] is None
+    assert rules['content_material_complete'] is None
+    assert rules['content_material_completeness_rate'] is None
+    assert 'evidence_sufficient' not in rules
 
 
 def test_scoring_rule_stats_separate_draft_formal_waived_and_evidence():
@@ -148,11 +149,48 @@ def test_scoring_rule_stats_separate_draft_formal_waived_and_evidence():
     assert stats['formal_response_rate'] == 0.25
     assert stats['waived'] == 1
     assert stats['waived_rate'] == 0.25
-    assert stats['evidence_sufficient'] == 2
-    assert stats['evidence_sufficiency_rate'] == 0.5
+    assert stats['content_material_complete'] == 2
+    assert stats['content_material_completeness_rate'] == 0.5
     assert stats['response_status_counts'] == {
         'drafted': 2, 'responded': 1, 'waived': 1,
     }
+
+
+def test_scoring_rule_body_material_completeness_excludes_uncovered_and_renames_evidence():
+    module = _load_script('eval_quality_metrics')
+    rules = [
+        {
+            'id': 's1', 'category': 'scoring', 'title': '评分1',
+            'review_status': 'confirmed',
+        },
+        {
+            'id': 's2', 'category': 'scoring', 'title': '评分2',
+            'review_status': 'confirmed',
+        },
+    ]
+    responses = {
+        's1': {
+            'response_status': 'uncovered', 'section_id': 'sec1',
+            'missing_materials_json': '[]',
+        },
+        's2': {
+            'response_status': 'drafted', 'section_id': 'sec2',
+            'missing_materials_json': '[]',
+        },
+    }
+    sections = {
+        'sec1': {'id': 'sec1', 'body_markdown': '我们将提供优质服务。'},
+        'sec2': {'id': 'sec2', 'body_markdown': '我们将提供优质服务。'},
+    }
+    stats = module.scoring_rule_stats(rules, responses, sections)
+    # Uncovered response is never counted as complete even if a section body
+    # happens to exist; generic prose only measures body/material completeness,
+    # not evidence sufficiency.
+    assert stats['content_material_complete'] == 1
+    assert stats['content_material_completeness_rate'] == 0.5
+    assert 'evidence_sufficient' not in stats
+    assert 'evidence_sufficiency_rate' not in stats
+    assert '不等同证据充分' in stats['note']
 
 
 def test_mandatory_clause_stats_requires_matrix_response_and_text_check():
@@ -233,6 +271,73 @@ def test_extraction_coverage_rejects_unrelated_clause_and_keeps_shared_prefix():
     assert partial['itemized_coverage_rate'] == 0.5
 
 
+def test_source_clause_extraction_preserves_long_text_and_leading_numbers():
+    module = _load_script('eval_quality_metrics')
+    snippets = module.source_mandatory_clause_snippets(
+        '★10年质保服务。\n'
+        '★20年质保服务。\n'
+        '★120日历天投标有效期从提交截止之日起算。\n'
+        '★1、实质性要求一，须逐条响应。\n'
+        '★（2）实质性要求二，须逐条响应。\n'
+    )
+    assert snippets == [
+        '10年质保服务',
+        '20年质保服务',
+        '120日历天投标有效期从提交截止之日起算',
+        '实质性要求一须逐条响应',
+        '实质性要求二须逐条响应',
+    ]
+
+    prefix = '投标人须提供完整的技术方案并覆盖全部服务内容实施计划培训安排保障措施' * 4
+    long_snippets = module.source_mandatory_clause_snippets(
+        f'★{prefix}甲要求。\n★{prefix}乙要求。\n'
+    )
+    assert len(long_snippets) == 2
+    assert long_snippets[0] != long_snippets[1]
+    assert long_snippets[0].endswith('甲要求')
+    assert long_snippets[1].endswith('乙要求')
+
+
+def test_clause_extraction_mapping_is_one_to_one_and_reports_source_locations():
+    module = _load_script('eval_quality_metrics')
+    markdown = (
+        '★必须提供原厂授权证明。\n'
+        '★必须提供原厂授权证明及发票。\n'
+    )
+    clauses = module.source_mandatory_clauses(markdown)
+    assert [item['line'] for item in clauses] == [1, 2]
+    requirement = {
+        'id': 'clause_invoice', 'category': 'technical', 'title': '★原厂授权',
+        'normalized_value': '★必须提供原厂授权证明及发票。', 'raw_text': '',
+        'review_status': 'confirmed',
+    }
+    stats = module.clause_extraction_stats([requirement], clauses)
+    assert stats['source_clause_total'] == 2
+    assert stats['extracted_clause_items'] == 1
+    # One extracted item can map to only one source clause (exact match wins).
+    assert stats['matched_clause_count'] == 1
+    assert stats['itemized_coverage_rate'] == 0.5
+    # Text-presence hits remain a separate, looser signal.
+    assert stats['text_hit_count'] == 2
+    assert stats['text_coverage_rate'] == 1.0
+    matched = [item for item in stats['source_clauses'] if item['matched_item_id']]
+    assert len(matched) == 1
+    assert matched[0]['line'] == 2
+    assert matched[0]['text'] == '必须提供原厂授权证明及发票'
+    assert stats['extracted_items'][0]['matched_source_line'] == 2
+    assert stats['extracted_items'][0]['matched_source_index'] == 1
+
+    # Multiple extracted copies of one clause still only cover one source clause.
+    duplicate_items = [
+        requirement,
+        {**requirement, 'id': 'clause_invoice_copy'},
+    ]
+    duplicate_stats = module.clause_extraction_stats(duplicate_items, clauses)
+    assert duplicate_stats['extracted_clause_items'] == 2
+    assert duplicate_stats['matched_clause_count'] == 1
+    assert duplicate_stats['itemized_coverage_rate'] == 0.5
+
+
 def test_manual_revision_ratio_compares_final_body_to_llm_version():
     module = _load_script('eval_quality_metrics')
     sections = [
@@ -247,3 +352,240 @@ def test_manual_revision_ratio_compares_final_body_to_llm_version():
     stats = module.manual_revision_ratio(sections, versions)
     assert stats['sections_with_generation_baseline'] == 1
     assert 0.0 < stats['ratio'] <= 1.0
+
+
+def test_same_line_clauses_split_at_next_marker_table_cell_and_numbering():
+    module = _load_script('eval_quality_metrics')
+    markdown = (
+        '★必须提供原厂授权证明；▲必须提交发票原件。\n'
+        '| 序号 | 要求 |\n| --- | --- |\n'
+        '| 1 | 3、★必须提供设备检测报告。 ★必须提供售后服务承诺。 |\n'
+        '1.★提供统一管理功能。2.支持自定义审批流程。3.★提供数据导出功能。\n'
+    )
+    clauses = module.source_mandatory_clauses(markdown)
+    assert [item['text'] for item in clauses] == [
+        '必须提供原厂授权证明',
+        '必须提交发票原件',
+        '必须提供设备检测报告',
+        '必须提供售后服务承诺',
+        '提供统一管理功能',
+        '提供数据导出功能',
+    ]
+    assert all('★' not in item['raw'] and '▲' not in item['raw'] for item in clauses)
+
+    requirements = [
+        {'id': 'c1', 'category': 'technical', 'title': '★原厂授权证明',
+         'normalized_value': '★必须提供原厂授权证明。', 'raw_text': '', 'review_status': 'confirmed'},
+        {'id': 'c2', 'category': 'technical', 'title': '▲发票原件',
+         'normalized_value': '▲必须提交发票原件。', 'raw_text': '', 'review_status': 'confirmed'},
+    ]
+    stats = module.clause_extraction_stats(requirements, clauses[:2])
+    assert stats['matched_clause_count'] == 2
+    assert stats['itemized_coverage_rate'] == 1.0
+
+
+def test_cross_line_long_clauses_keep_continuation_differences():
+    module = _load_script('eval_quality_metrics')
+    prefix = '投标人须提供完整的技术方案并覆盖全部服务内容实施计划培训安排保障措施' * 4
+    markdown = (
+        f'★{prefix}\n甲要求。\n'
+        f'★{prefix}\n乙要求。\n'
+    )
+    clauses = module.source_mandatory_clauses(markdown)
+    assert len(clauses) == 2
+    assert clauses[0]['text'].endswith('甲要求')
+    assert clauses[1]['text'].endswith('乙要求')
+    assert clauses[0]['text'] != clauses[1]['text']
+
+    # Blank-line paragraph boundary stops continuation even without a full stop.
+    separated = module.source_mandatory_clauses(
+        f'★{prefix}\n甲要求\n\n下一段普通说明。\n'
+    )
+    assert len(separated) == 1
+    assert separated[0]['text'].endswith('甲要求')
+    assert '下一段' not in separated[0]['text']
+
+
+def test_source_clause_offsets_map_back_to_original_markdown():
+    module = _load_script('eval_quality_metrics')
+    markdown = (
+        '<!-- page:1\n多行内部备注 -->\n\n'
+        '前段。\n'
+        '★必须提供原厂授权证明。\n'
+        '<!-- page:2 -->\n'
+        '▲必须提交发票原件。\n'
+    )
+    clauses = module.source_mandatory_clauses(markdown)
+    assert len(clauses) == 2
+    for clause in clauses:
+        assert markdown[clause['offset']] == clause['marker']
+        assert clause['line'] == markdown.count('\n', 0, clause['offset']) + 1
+    assert clauses[0]['line'] == 5
+    assert clauses[1]['line'] == 7
+
+
+def test_multilevel_numbering_splits_inline_clause_without_polluting_tail():
+    module = _load_script('eval_quality_metrics')
+    markdown = (
+        '1.1.30★达到预计交付日期当日，若投标人存在未到记录则输出预警文件。'
+        '（投标文件中提供功能截图证明） 1.1.31图书一次性接收支持订购验收。 '
+        '1.1.32验收时支持检索查重。 1.1.33支持总签、分签、不签。\n'
+        '1.1.42★支持批量导入验收（提供截图）。\n'
+        '1.1.43支持自动查重。\n'
+    )
+    clauses = module.source_mandatory_clauses(markdown)
+    assert [item['text'] for item in clauses] == [
+        '达到预计交付日期当日若投标人存在未到记录则输出预警文件投标文件中提供功能截图证明',
+        '支持批量导入验收提供截图',
+    ]
+    assert '图书' not in clauses[0]['text']
+    assert '自动查重' not in clauses[1]['text']
+
+
+def test_cross_page_clause_heals_over_page_marker_and_page_table_dump():
+    module = _load_script('eval_quality_metrics')
+    markdown = (
+        '<!-- page:30 -->\n'
+        '★1、所投型号设备通过环境试验（冲击）检测，符合 GB/T2423.5-2019\n'
+        '标准，投标文件中提供第三方检测机构出具的带有 CNAS 或CMA 标识的检\n'
+        '\n'
+        '<!-- table page=30 bbox=44.00,72.24,551.25,751.74 -->\n'
+        '|  |  | 4、具有操作人员权限管理功能。 |\n'
+        '| --- | --- | --- |\n'
+        '|  |  |  |\n'
+        '\n'
+        '<!-- page:31 -->\n'
+        '\n'
+        '测报告扫描件。\n'
+    )
+    clauses = module.source_mandatory_clauses(markdown)
+    assert len(clauses) == 1
+    clause = clauses[0]
+    assert clause['text'].endswith('标识的检测报告扫描件')
+    assert clause['line'] == 2
+    assert markdown[clause['offset']] == '★'
+    assert clause['page'] == 30
+
+
+def test_table_marker_column_adjacent_requirement_and_legend_distinction():
+    module = _load_script('eval_quality_metrics')
+    marked = (
+        '| 序号 | 标记 | 技术要求 |\n'
+        '| --- | --- | --- |\n'
+        '| 1 | ★ | 必须提供原厂授权书 |\n'
+    )
+    clauses = module.source_mandatory_clauses(marked)
+    assert [item['text'] for item in clauses] == ['必须提供原厂授权书']
+    assert clauses[0]['line'] == 3
+    assert marked[clauses[0]['offset']] == '★'
+
+    reversed_columns = (
+        '| 技术要求 | 标记 |\n'
+        '| --- | --- |\n'
+        '| 必须提供售后服务承诺 | ▲ |\n'
+    )
+    assert [item['text'] for item in module.source_mandatory_clauses(reversed_columns)] == [
+        '必须提供售后服务承诺'
+    ]
+
+    legend = (
+        '| 标识符号 | 代表意思 |\n'
+        '| --- | --- |\n'
+        '| ★ | 评分项，详见评分办法 |\n'
+        '| ▲ | 重要指标项 |\n'
+    )
+    assert module.source_mandatory_clauses(legend) == []
+
+    # A marker attached to the product-name column labels the item, not a clause.
+    product_label = (
+        '| 序号 | 货物名称 | 技术参数及要求 |\n'
+        '| --- | --- | --- |\n'
+        '| 1 | ▲核心产品名称 | ★必须提供原厂授权书 |\n'
+    )
+    assert [item['text'] for item in module.source_mandatory_clauses(product_label)] == [
+        '必须提供原厂授权书'
+    ]
+
+
+def test_duplicate_parse_table_does_not_double_count_but_distinct_rows_do():
+    module = _load_script('eval_quality_metrics')
+    dual_parse = (
+        '★必须提供原厂授权书。\n'
+        '\n'
+        '<!-- table page=3 bbox=0,0,1,1 -->\n'
+        '|  |  | ★必须提供原厂授权书。 |\n'
+        '| --- | --- | --- |\n'
+        '|  |  |  |\n'
+        '\n'
+        '<!-- page:4 -->\n'
+        '后续正文。\n'
+    )
+    assert len(module.source_mandatory_clauses(dual_parse)) == 1
+
+    repeated_rows = (
+        '第一项设备要求：\n★必须提供原厂授权书。\n'
+        '第二项设备要求：\n★必须提供原厂授权书。\n'
+    )
+    clauses = module.source_mandatory_clauses(repeated_rows)
+    assert len(clauses) == 2
+    assert clauses[0]['offset'] != clauses[1]['offset']
+
+
+def test_golden_clause_stats_distinguishes_exact_polluted_truncated_and_miss():
+    module = _load_script('eval_quality_metrics')
+    golden = {
+        'dataset': 'clause-golden-v1',
+        'clauses': [
+            {'id': 'G1', 'clause_no': '1', 'text': '必须提供原厂授权书。'},
+            {'id': 'G2', 'clause_no': '2', 'text': '所投设备通过环境试验检测并出具带有CMA标识的报告。'},
+            {'id': 'G3', 'clause_no': '3', 'text': '跨页条款完整内容。'},
+            {'id': 'G4', 'clause_no': '4', 'text': '没有任何候选的遗漏条款。'},
+        ],
+    }
+    candidates = [
+        {'line': 1, 'offset': 0, 'kind': 'prose', 'page': 1,
+         'text': '必须提供原厂<a href="http://example.test">授权书</a>'},
+        {'line': 2, 'offset': 10, 'kind': 'prose', 'page': 1,
+         'text': '所投设备通过环境试验检测并出具带有CMA标识的报告另外还有后续无关要求'},
+        {'line': 3, 'offset': 20, 'kind': 'table', 'page': 2,
+         'text': '跨页条款完整'},
+        {'line': 4, 'offset': 30, 'kind': 'prose', 'page': 2,
+         'text': '完全无关的评分说明不得计入'},
+    ]
+    stats = module.golden_clause_stats('', golden, candidates)
+    assert stats['golden_clause_count'] == 4
+    assert stats['candidate_count'] == 4
+    assert stats['matched_count'] == 3
+    assert stats['exact_match_count'] == 1
+    assert stats['false_positive_count'] == 1
+    assert stats['false_negative_count'] == 1
+    assert stats['precision'] == 0.25
+    assert stats['recall'] == 0.75
+    assert stats['completeness_rate'] == 0.25
+    relations = {row['clause_id']: row['relation'] for row in stats['matched_items']}
+    assert relations == {'G1': 'exact', 'G2': 'covered', 'G3': 'truncated'}
+    assert [row['clause_id'] for row in stats['unmatched_clauses']] == ['G4']
+    assert stats['false_positive_candidates'][0]['line'] == 4
+
+
+def test_golden_clause_dataset_files_cover_three_samples():
+    module = _load_script('eval_quality_metrics')
+    expected = {
+        '01-anyang-service': 1,
+        '02-anhui-goods': 25,
+        '03-customs-docx': 17,
+    }
+    for slug, count in expected.items():
+        golden = module.load_golden_clauses(slug)
+        assert golden is not None, slug
+        clauses = golden['clauses']
+        assert len(clauses) == count
+        ids = [item['id'] for item in clauses]
+        assert len(set(ids)) == count
+        offsets = [item['source_offset'] for item in clauses]
+        assert offsets == sorted(offsets)
+        assert all(item['text'] and item['marker'] in {'★', '▲'} for item in clauses)
+        for dup in golden.get('duplicate_source_occurrences', []):
+            assert dup['clause_id'] in ids
+        for excluded in golden['excluded_markers']:
+            assert excluded['reason']

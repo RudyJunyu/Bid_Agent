@@ -638,3 +638,40 @@ python scripts/eval_requirement_recall.py \
 - **两轮指标复算**：常规指标不变（第一轮→第二轮正文 77,421→118,590、占位 309→168、密度 3.99→1.42、必填缺失 18.18%→17.65%、无证据事实 39→50、重复率 3.36%→0.46%、暗标泄漏 0→0）；强制条款均「未检出／无法评估」；源文 ★／▲ 候选由旧口径 38 条修正为 64 条（01/02/03＝1/48/15），逐条抽取 0、匹配覆盖率 0/64（0%）、文本命中 36/64（56.25%）。
 - **自动化检查**：SQLite 全量 `pytest -q` **279 passed、4 skipped**；`ruff check backend tests scripts`、逐文件 `node --check frontend/web/*.js frontend/desktop/*.js`、`git diff --check` 通过。
 - **未覆盖**：未重新调用真实模型、未运行 PostgreSQL 全量回归与 Word 人工验收；条款级 ★／▲ 抽取落库与来源文档／包号／页码／条款编号映射尚未实现，真实投标交付仍不建议放行；暗标扫描不做图片 OCR 视觉识别，嵌入 Office 包按 fail-closed 阻断。
+
+## 真实业务质量验收（五）：复核四轮五个问题修复（2026-12-18 22:50）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md) 第 11 节；本轮只做代码修复、回归测试与两轮已有产物复算，未重新调用真实模型。
+
+- **P0-1 特殊完整注释与标题残留**：`_is_truncated_marker_span()` 仅把标记后换行、独立成行的 `:数字` 页尾当作截断残片，`<!--page:20 内部备注:123-->` 按完整注释整体删除；`draft_section_with_llm()` 拒绝该输出。`docx_export` 封面／章节／大纲／缺失材料标题与表格统一清理并抛错阻断未闭合残留，保存前 `_assert_no_internal_markup_residue()` 扫描全部 `/word/*.xml` 文本与属性做终检。
+- **P0-2 暗标嵌入对象与批注／修订作者**：新增 `_assert_safe_docx_package()` 检查原始 OPC zip 的 `embeddings` 路径、扩展名、`[Content_Types].xml` 内容类型与 `.rels` 关系类型（含孤立 zip 条目），`_docx_identity_texts()` 复核包内关系／部件并扫描全部 XML 属性值；构造孤立 `word/embeddings/oleObject1.bin`、OLE 内容类型、外部 `oleObject` 关系均阻断；批注 `w:author` 与修订 `w:ins w:author` 两处泄漏均检出。
+- **P1-1／P1-2 条款口径**：取消 `_clause_after_text()` 与去重键 120 字截断，编号剥离仅接受显式分隔符且保护 `10年`／`120日历天`；`source_mandatory_clauses()` 保留来源行号／偏移，`clause_extraction_stats()` 改为最高分候选＋一对一最大匹配，独立统计 `matched_clause_count`／`itemized_coverage_rate` 与宽松的 `text_hit_count`／`text_coverage_rate`。构造前缀包含两条源条款仅抽较长一条：匹配 1/2（50%）、文本命中 2/2（100%）；重复抽取同一较长条款仍只映射 1 条。
+- **P1-3 证据充分率更名**：`scoring_rule_stats()` 原 `evidence_sufficient`／`evidence_sufficiency_rate` 改为 `content_material_complete`／`content_material_completeness_rate`（正文及材料完整率），排除 `uncovered`，并注明不等同证据充分；构造 `uncovered`＋泛泛正文＋空缺失列表现为 0/1（0%）。
+- **两轮复算**：候选总数仍为 64（01/02/03＝1/48/15），25 条候选文本变化（02 23 条、03 2 条，`120日历天` 已恢复）；常规指标与 `text_hit` 36/64 不变；评分规则正文及材料完整第一轮 8/30（26.67%）、第二轮 2/30（6.67%，分样例 1/8、1/13、0/9），全部评分行仍为 `drafted`、正式响应 0/30、豁免 0/30。
+- **自动化检查**：SQLite 全量 `pytest -q` **285 passed、4 skipped**；`ruff check backend tests scripts`、逐文件 `node --check frontend/web/*.js frontend/desktop/*.js`、`git diff --check` 通过。
+- **未覆盖**：未重新调用真实模型、未运行 PostgreSQL 全量回归与 Word 人工验收；条款级 ★／▲ 抽取落库与来源文档／包号／页码／条款编号映射尚未实现，逐条覆盖率仍为 0/64；数据库尚无逐条证据引用／来源／评分规则关联，证据充分性仍无法度量，真实投标仍不建议放行。
+
+## 真实业务质量验收（六）：复核五轮六个问题修复（2026-12-18 23:18）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md) 第 12 节；本轮只做代码修复、回归测试与两轮已有产物复算，未重新调用真实模型。
+
+- **P0 多行完整注释绕过空输出保护**：`docx_markdown` 拆分宽松解析清理与严格模型／导出清理：新增 `clean_internal_markup_strict()`，闭合的多行注释（如 `<!-- table 内部批注\n:123-->`）整体删除，未闭合标记留给残留检测；`draft_section_with_llm()`／`_has_effective_content()`／正文与封面／章节／大纲／缺失材料标题统一走严格清理，来源表格单元格保留截断恢复但完整注释仍整体删除。构造多行注释回归验证成章拒绝、标题与正文不残留。
+- **P1 暗标属性误报**：`_xml_part_identity_texts()` 仅扫描身份语义属性（`author`／`initials`／`lastModifiedBy`／`descr`／`title`／`alt`、对象 `name`），排除 `val`／`pos`／`usb1`／`tint`／`rsid` 等格式数据；`docProps/app.xml` 只扫描 `Company`／`Manager`／`Template`／`HyperlinkBase`／`TitlesOfParts`，跳过固定 `HeadingPairs` 标签；正常文档与空白暗标以 `1000`／`IT`／`AI` 检查泄漏数为 0。
+- **P1 同行／跨行条款边界与原始坐标**：`source_mandatory_clauses()` 以同行下一有效 ★／▲ 或表格 `|` 为边界并剥离下一标记前编号，句末后同行未标记编号项切分；`_clause_after_text()` 去掉 90 字限制，改按句末标点／空行／下一结构项判断续行；新增 `clean_internal_markup_with_map()`，`offset`／`line` 映射回原始 Markdown；真实两轮 55/55 候选可回查原文且 0 条含后续标记。
+- **P2 关系目标与孤立 XML**：`_raw_docx_package_identity_texts()` 扫描全部 `.rels` 的外部／超链接目标和 python-docx 未暴露的孤立 XML；构造超链接目标与孤立 `word/orphan.xml` 的 `author` 均检出。
+- **两轮复算**：源文 ★／▲ 候选由 64 调整为 55（01/02/03＝1/37/17），可回查率 55/55，逐条抽取 0、独立映射覆盖率 0/55（0%），文本命中 30/55（54.55%，分样例 1/1、17/37、12/17）；评分规则正文及材料完整仍为第一轮 8/30（26.67%）、第二轮 2/30（6.67%）；其余常规指标与暗标泄漏 0 不变；两轮 24 份已导出 DOCX 均通过 `inspect_docx_structure` 包预检与解析（暗标模板泄漏计数 0）。
+- **自动化检查**：SQLite 全量 `pytest -q` **291 passed、4 skipped**；`ruff check backend tests scripts`、逐文件 `node --check frontend/web/*.js frontend/desktop/*.js`、`git diff --check` 通过。
+- **未覆盖**：未重新调用真实模型、未运行 PostgreSQL 全量回归与 Word 人工验收；条款级 ★／▲ 抽取落库与来源文档／包号／页码／条款编号映射仍未实现，逐条覆盖率仍为 0/55；真实证据充分率仍无法度量，真实投标仍不建议放行。
+
+## 真实业务质量验收（七）：复核六轮切分问题修复与条款黄金基准（2026-12-19 00:35）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md) 第 13 节；本轮只做代码修复、回归测试、黄金标注与两轮已有产物复算，未重新调用真实模型。
+
+- **P1-1 多级编号污染**：`source_mandatory_clauses()` 的多级编号正则支持 `1.1.31图书`、`1.4 资源典藏`、`3.4 支持` 这类点号数字紧接中文或带空格的编号，并支持 `*4、`／`＊` 前导标记；真实 02 第 1570 行 `1.1.30★… 1.1.31图书…` 只保留 1.1.30，两轮 02 长前缀包含对 11 → 0。
+- **P1-2 跨页截断**：新增正文流扫描，剥离 Markdown 表格单元格并把 page／table／mineru 注释作为软断点折叠；02 第 1118–1128 行「…标识的检」＋「测报告扫描件。」与第 2130 行「允许每」＋「日取消预约的次数……」均完整愈合；无软标记表格与真实空行仍保留段落边界。
+- **P1-3 独立标记列表格漏检**：新增 `_scan_table_clauses()` 结构化表格扫描，区分同单元格标记＋要求、独立标记列（左／右相邻）、图例／符号表整表跳过、货物名称列产品标签跳过；构造 `| 序号 | 标记 | 技术要求 |`／`| 1 | ★ | 必须提供原厂授权书 |` 现返回 1 条「必须提供原厂授权书」。
+- **P2 暗标图表文本漏扫**：`docx_export` 新增 `_collect_chart_string_texts()`，扫描 `c:tx`／`c:strCache`／`c:strLit`／`c:multiLvlStrCache` 上下文的 `c:v` 文本，跳过 `c:numCache`；构造 `c:ser/c:tx/c:v=ExampleCompany` 与 `c:strCache` 两处均计入泄漏（`identity_leak_count=2`），数字身份词 `1000` 不误报。
+- **Golden Dataset 与指标**：新增 `docs/samples/golden/{01-anyang-zhengwu-yunwei,02-anhui-wenxianxitong,03-customs-shujuzhili}.clauses.json`（1／25／17 条，共 43 条；含 27 条排除标记与 25 条重复解析标记映射）。`scripts/eval_quality_metrics.py` 按 `baseline_slug` 自动加载 golden，输出 `golden_clause_extraction`（`precision`／`recall`／`completeness_rate`／假阳性与未召回明细）；两轮复算：01＝1/1 完全一致，02 候选 26、命中 25、完全一致 25、1 个假阳性（第 1439 行 ▲ 产品名正文列交错，准确率 0.9615、召回 1.0、完整率 1.0），03＝17/17 完全一致；合计准确率 **0.9773（43/44）**、召回率 **1.0（43/43）**、完整率 **1.0（43/43）**。
+- **候选与常规指标**：第二轮源文候选由 55 调整为 44（01/02/03＝1/26/17），44/44 回查原文 ★／▲；`text_hit` 26/44（59.09%，分样例 1/1、13/26、12/17）；强制条款逐条响应仍为「未检出／无法评估」、逐条抽取 0；评分规则草稿覆盖 30/30、正式响应 0/30、豁免 0/30、正文及材料完整 2/30（第一轮 8/30）；常规指标与暗标泄漏 0 不变。
+- **自动化检查**：SQLite 全量 `pytest -q` **298 passed、4 skipped**（较上轮 291 增加 7 项：4 个 P1 回归、1 个图表暗标回归、2 个 golden 指标／数据校验回归）；`ruff check backend tests scripts`、逐文件 `node --check frontend/web/*.js frontend/desktop/*.js`、`git diff --check` 通过。
+- **未实现／未覆盖**：条款级落库及来源文档／包号／页码／条款编号业务关联仍未实现（golden 已预留 `clause_no`／`package`／`page`／`source_offset` 字段作为下一阶段 v15／`b08_0007` 设计基线），逐条 ★／▲ 响应覆盖率仍为 0/44；未重新调用真实模型、未运行 PostgreSQL 全量回归与 Word 人工验收；真实投标仍不建议放行。

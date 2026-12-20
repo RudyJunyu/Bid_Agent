@@ -357,6 +357,94 @@ def _list_style(base: str, indent: int) -> str:
     return base if level == 1 else f'{base} {level}'
 
 
+_MANUAL_CN_HEADING_PREFIX_RE = re.compile(
+    r'^(?:'
+    r'[（(][一二三四五六七八九十百]+[)）]\s*'
+    r'|[（(]\d+[)）]\s*'
+    r'|[一二三四五六七八九十百]+[、.．]\s*'
+    r')'
+)
+_DOTTED_HEADING_PREFIX_RE = re.compile(
+    r'^(?P<number>\d+(?:[.．]\d+)+)(?P<space>[ \t\u3000]*)(?P<rest>.*)$'
+)
+_SIMPLE_HEADING_PREFIX_RE = re.compile(
+    r'^(?P<number>\d+)(?P<sep>[、.．])(?P<space>[ \t\u3000]*)(?P<rest>.*)$'
+)
+# Measurement/quantity units that make ``2.4GHz`` / ``3.5mm`` / ``3.5 mm`` a
+# technical value instead of a chapter number.  Single ASCII letters are
+# deliberately absent so ordinary English headings (``1.1 System``) still strip.
+_HEADING_VALUE_UNIT_RE = re.compile(
+    r'^(?:GHz|MHz|kHz|THz|Hz|km/h|m/s|mm|cm|dm|km|kg|mg|ms|min|kW|kV|mA|mV|mL|ml|'
+    r'GB|MB|TB|KB|Mbps|Gbps|Kbps|fps|dpi|ppi|px|mAh|Wh|kWh|MWh|℃|°C|%|％|'
+    r'年|月|日|天|小时|分钟|秒|英寸|英尺|平方米|立方米|平方千米|万套|万台|万个|'
+    r'万件|万份|万人次|万平方米|万公里|千瓦时|千瓦|兆瓦|公顷|亩|米|毫米|厘米|公里|千米|'
+    r'千克|公斤|克|吨|升|度|元|万元|亿元|伏|瓦|安|倍|个|台|套|件|项|条|人|名)'
+)
+_YEAR_HEADING_RE = re.compile(r'^(?:19|20)\d{2}$')
+# ``5.1 前交付`` is a deadline, not section 5.1.
+_RELATIVE_DEADLINE_HEAD_RE = re.compile(
+    r'^(?:前|后)(?:交付|完成|上线|实施|验收|启动|投入|启用|竣工|建设|提供|提交|安装|调试)'
+)
+
+
+def _dotted_heading_number_is_protected(number: str, space: str, rest: str) -> bool:
+    """Whether a dotted number is a value/date rather than a chapter number."""
+    parts = [part for part in re.split(r'[.．]', number) if part]
+    if not parts:
+        return True
+    # 2026.12 / 2026.12.19 are dates, not section 2026.12.
+    if _YEAR_HEADING_RE.match(parts[0]) and len(parts) >= 2 and len(parts[1]) <= 2:
+        return True
+    head = rest.lstrip()
+    if re.match(r'^(?:V|A|W|m|g|L|s)(?![A-Za-z])', head):
+        return True
+    if space and head.startswith(('人员', '人才', '项目', '条款', '个人', '设备', '年度')):
+        return False
+    if space and _RELATIVE_DEADLINE_HEAD_RE.match(head):
+        return True
+    if head and _HEADING_VALUE_UNIT_RE.match(head):
+        return True
+    # ``2.4GHz`` / ``3.5mm``: a unit directly attached to the number.
+    if rest and not space and rest[0].isascii() and rest[0].isalnum():
+        return True
+    return False
+
+
+def _clean_heading_title(title: str) -> str:
+    """Remove hand-written numbering now that Word supplies heading numbers.
+
+    Technical values (``2.4GHz 无线通信`` / ``3.5mm 接口``) and dates
+    (``2026.12 交付计划``) are protected so numbering cleanup never deletes
+    substantive content.
+    """
+    raw = str(title or '')
+    stripped = raw.strip()
+    if not stripped:
+        return raw
+    cn_cleaned = _MANUAL_CN_HEADING_PREFIX_RE.sub('', stripped, count=1).strip()
+    if cn_cleaned != stripped:
+        return cn_cleaned or stripped
+    dotted = _DOTTED_HEADING_PREFIX_RE.match(stripped)
+    if dotted is not None:
+        if _dotted_heading_number_is_protected(
+            dotted.group('number'), dotted.group('space'), dotted.group('rest'),
+        ):
+            return raw
+        cleaned = dotted.group('rest').strip()
+        return cleaned or raw
+    simple = _SIMPLE_HEADING_PREFIX_RE.match(stripped)
+    if simple is not None:
+        number = simple.group('number')
+        rest = simple.group('rest').lstrip()
+        if _YEAR_HEADING_RE.match(number):
+            return raw
+        if rest and _HEADING_VALUE_UNIT_RE.match(rest):
+            return raw
+        cleaned = simple.group('rest').strip()
+        return cleaned or raw
+    return raw
+
+
 def render_markdown_body(
     doc,
     markdown: str | None,
@@ -444,7 +532,7 @@ def render_markdown_body(
                 i += 1
                 continue
             if title:
-                doc.add_heading(title, level=level)
+                doc.add_heading(_clean_heading_title(title), level=level)
                 paragraphs_added += 1
             i += 1
             continue

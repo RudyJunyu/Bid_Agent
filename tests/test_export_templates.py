@@ -191,7 +191,10 @@ def test_markdown_body_is_rendered_to_word_and_internal_markers_removed():
     assert '[[page:13]]' not in combined
     # 目录只保留真实 Word TOC 域，不再追加重复的静态章节清单。
     assert sum(1 for text in texts if text.strip() == '技术方案') == 1
-    assert any(text.strip() == '一、实施方案' for text in texts)
+    # Hand-written heading numbers are removed because Word applies automatic
+    # 1 / 1.1 / 1.1.1 numbering to Heading 1-3 after export.
+    assert any(text.strip() == '实施方案' for text in texts)
+    assert not any(text.strip() == '一、实施方案' for text in texts)
     bold_paragraph = next(paragraph for paragraph in doc.paragraphs if '加粗重点' in paragraph.text)
     assert any(run.bold and '加粗重点' in run.text for run in bold_paragraph.runs)
     bullet = next(paragraph for paragraph in doc.paragraphs if paragraph.text == '列表项一')
@@ -1239,3 +1242,76 @@ def test_dark_scan_covers_chart_series_names_and_string_caches():
     # must not false-positive on formatted values such as 1000.
     numeric_structure = inspect_docx_structure(with_chart, forbidden_terms=['1000'])
     assert numeric_structure['identity_leak_count'] == 0
+
+
+def test_markdown_heading_numbering_is_normalized_for_word_auto_numbers():
+    from bid_agent.infrastructure.docx_markdown import render_markdown_body
+
+    content = build_bid_docx(
+        project_name='编号规范化样例',
+        sections=[{
+            'section_key': 'technical',
+            'title': '技术方案',
+            'level': 1,
+            'sort_order': 0,
+            'body_markdown': (
+                '## 一、项目理解\n\n正文一。\n\n'
+                '### （一）需求分析\n\n正文二。\n\n'
+                '#### 1.1 实施安排\n\n正文三。\n'
+            ),
+        }],
+        template_id='full',
+    )
+    doc = Document(io.BytesIO(content))
+    heading_texts = [p.text for p in doc.paragraphs if p.style.name.startswith('Heading')]
+    assert '项目理解' in heading_texts
+    assert '需求分析' in heading_texts
+    assert '实施安排' in heading_texts
+    assert all(
+        not re.match(r'^(?:[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[)）]|\d+\.\d+\s)', text)
+        for text in heading_texts
+    )
+    # The renderer helper itself also strips a top-level manual prefix.
+    doc2 = Document()
+    render_markdown_body(doc2, '## （二）售后服务')
+    assert doc2.paragraphs[-1].text == '售后服务'
+
+
+def test_package_chapters_follow_volume_and_unknown_stays_pending():
+    from bid_agent.infrastructure.export_templates import filter_sections, get_template
+    from bid_agent.services.response_matrix import _suggest_section
+    from bid_agent.services.score_coverage import build_aligned_outline
+
+    items = [
+        {'title': '★响应', 'category': category, 'field_key': f'clause:{group}:★:k'}
+        for group, category in [('第1包', 'technical'), ('第2包', 'commercial'), ('unknown', 'technical')]
+    ]
+    sections = build_aligned_outline(project_name='测试', scoring_rows=[], clause_items=items)['sections']
+    keys = {s['section_key']: s for s in sections}
+    tech, business, unknown = [_suggest_section(i, sections, keys, {}) for i in items]
+    assert unknown is None
+    for name in ('technical', 'dark_technical', 'commercial', 'full'):
+        volume = filter_sections(sections, get_template(name))
+        assert (tech in volume) == (name != 'commercial')
+        assert (business in volume) == (name in {'commercial', 'full'})
+
+
+def test_round5_numbering_and_spaced_voltage():
+    from bid_agent.infrastructure.docx_markdown import _clean_heading_title
+
+    assert _clean_heading_title('3.3 V 电源') == '3.3 V 电源'
+    assert _clean_heading_title('1.1 人员配备') == '人员配备'
+    assert _clean_heading_title('1.2 项目理解') == '项目理解'
+
+
+def test_round6_heading_units_and_deadline_bounds():
+    from bid_agent.infrastructure.docx_markdown import _clean_heading_title
+
+    assert _clean_heading_title('3.5 英寸 显示屏') == '3.5 英寸 显示屏'
+    assert _clean_heading_title('2.5万套 交付计划') == '2.5万套 交付计划'
+    assert _clean_heading_title('5.1 前交付') == '5.1 前交付'
+    assert _clean_heading_title('5.1 后完成验收') == '5.1 后完成验收'
+    assert _clean_heading_title('3.3 V 电源') == '3.3 V 电源'
+    assert _clean_heading_title('1.1 人员配备') == '人员配备'
+    assert _clean_heading_title('1.2 项目实施') == '项目实施'
+    assert _clean_heading_title('1.1 系统架构') == '系统架构'

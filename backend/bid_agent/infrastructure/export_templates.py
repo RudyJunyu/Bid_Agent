@@ -129,6 +129,8 @@ def filter_sections(sections: list[dict], template: dict[str, Any]) -> list[dict
             current_parent = key
         if key in allowed:
             result.append(section)
+        elif level == 2 and current_parent in allowed and key.startswith(f'{current_parent}_clauses_'):
+            result.append(section)
         elif any(key.startswith(prefix) for prefix in prefixes) and current_parent in allowed:
             result.append(section)
     return result

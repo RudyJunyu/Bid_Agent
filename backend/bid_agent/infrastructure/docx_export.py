@@ -531,6 +531,136 @@ def _assert_no_internal_markup_residue(doc: Any) -> None:
         )
 
 
+def _configure_heading_numbering(doc: Any) -> None:
+    """Attach Word multilevel numbering (1 / 1.1 / 1.1.1) to Heading 1-3.
+
+    Templates that already define heading numbering are left untouched.  The
+    visible numbering lives in Word's numbering part; paragraph text (and thus
+    the structure inspection / TOC field) is unchanged.
+    """
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    styles: dict[int, Any] = {}
+    for level in (1, 2, 3):
+        style_name = f'Heading {level}'
+        if style_name not in doc.styles:
+            return
+        style = doc.styles[style_name]
+        ppr = style.element.pPr
+        if ppr is not None and ppr.find(qn('w:numPr')) is not None:
+            return
+        styles[level] = style
+    try:
+        numbering = doc.part.numbering_part.element
+    except Exception:  # noqa: BLE001 — template without numbering part
+        return
+    existing_abstract = [
+        int(el.get(qn('w:abstractNumId')))
+        for el in numbering.findall(qn('w:abstractNum'))
+        if el.get(qn('w:abstractNumId'), '').isdigit()
+    ]
+    abstract_id = max(existing_abstract) + 1 if existing_abstract else 0
+    abstract = OxmlElement('w:abstractNum')
+    abstract.set(qn('w:abstractNumId'), str(abstract_id))
+    multi = OxmlElement('w:multiLevelType')
+    multi.set(qn('w:val'), 'multilevel')
+    abstract.append(multi)
+    for ilvl in range(3):
+        lvl = OxmlElement('w:lvl')
+        lvl.set(qn('w:ilvl'), str(ilvl))
+        start = OxmlElement('w:start')
+        start.set(qn('w:val'), '1')
+        lvl.append(start)
+        fmt = OxmlElement('w:numFmt')
+        fmt.set(qn('w:val'), 'decimal')
+        lvl.append(fmt)
+        pstyle = OxmlElement('w:pStyle')
+        pstyle.set(qn('w:val'), f'Heading{ilvl + 1}')
+        lvl.append(pstyle)
+        level_text = OxmlElement('w:lvlText')
+        level_text.set(qn('w:val'), '.'.join(f'%{index + 1}' for index in range(ilvl + 1)))
+        lvl.append(level_text)
+        jc = OxmlElement('w:lvlJc')
+        jc.set(qn('w:val'), 'left')
+        lvl.append(jc)
+        suff = OxmlElement('w:suff')
+        suff.set(qn('w:val'), 'space')
+        lvl.append(suff)
+        lvl_ppr = OxmlElement('w:pPr')
+        ind = OxmlElement('w:ind')
+        ind.set(qn('w:left'), '0')
+        ind.set(qn('w:hanging'), '0')
+        lvl_ppr.append(ind)
+        lvl.append(lvl_ppr)
+        abstract.append(lvl)
+    first_num = numbering.find(qn('w:num'))
+    if first_num is not None:
+        first_num.addprevious(abstract)
+    else:
+        numbering.append(abstract)
+    existing_nums = [
+        int(el.get(qn('w:numId')))
+        for el in numbering.findall(qn('w:num'))
+        if el.get(qn('w:numId'), '').isdigit()
+    ]
+    num_id = max(existing_nums) + 1 if existing_nums else 1
+    num = OxmlElement('w:num')
+    num.set(qn('w:numId'), str(num_id))
+    abstract_ref = OxmlElement('w:abstractNumId')
+    abstract_ref.set(qn('w:val'), str(abstract_id))
+    num.append(abstract_ref)
+    numbering.append(num)
+
+    later_tags = {
+        'suppressLineNumbers', 'pBdr', 'shd', 'tabs', 'suppressAutoHyphens',
+        'kinsoku', 'wordWrap', 'overflowPunct', 'topLinePunct', 'autoSpaceDE',
+        'autoSpaceDN', 'bidi', 'adjustRightInd', 'snapToGrid', 'spacing', 'ind',
+        'contextualSpacing', 'mirrorIndents', 'suppressOverlap', 'jc',
+        'textDirection', 'textAlignment', 'textboxTightWrap', 'outlineLvl',
+        'divId', 'cnfStyle', 'rPr', 'sectPr', 'pPrChange',
+    }
+    for level, style in styles.items():
+        ppr = style.element.get_or_add_pPr()
+        num_pr = OxmlElement('w:numPr')
+        ilvl_el = OxmlElement('w:ilvl')
+        ilvl_el.set(qn('w:val'), str(level - 1))
+        num_pr.append(ilvl_el)
+        num_id_el = OxmlElement('w:numId')
+        num_id_el.set(qn('w:val'), str(num_id))
+        num_pr.append(num_id_el)
+        insert_before = None
+        for child in ppr:
+            local = str(child.tag).rsplit('}', 1)[-1]
+            if local in later_tags:
+                insert_before = child
+                break
+        if insert_before is not None:
+            insert_before.addprevious(num_pr)
+        else:
+            ppr.append(num_pr)
+
+
+def _suppress_heading_numbering(paragraph: Any) -> None:
+    """Keep the 目录 heading outside the automatic chapter numbering."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    ppr = paragraph._p.get_or_add_pPr()
+    num_pr = OxmlElement('w:numPr')
+    ilvl = OxmlElement('w:ilvl')
+    ilvl.set(qn('w:val'), '0')
+    num_id = OxmlElement('w:numId')
+    num_id.set(qn('w:val'), '0')
+    num_pr.append(ilvl)
+    num_pr.append(num_id)
+    pstyle = ppr.find(qn('w:pStyle'))
+    if pstyle is not None:
+        pstyle.addnext(num_pr)
+    else:
+        ppr.insert(0, num_pr)
+
+
 def build_bid_docx(
     *,
     project_name: str,
@@ -580,6 +710,7 @@ def build_bid_docx(
             style.font.name = '黑体'
             if style.element.rPr is not None and style.element.rPr.rFonts is not None:
                 style.element.rPr.rFonts.set(qn('w:eastAsia'), '黑体')
+    _configure_heading_numbering(doc)
 
     cover_data = cover or {}
     dark_terms = _dark_identity_terms(cover_data, identity_terms) if template.get('dark_bid') else []
@@ -839,7 +970,8 @@ def inspect_docx_structure(
 def _append_toc(doc: Any, sections: list[dict], outline_tree: dict | list | None) -> None:
     # Only the real Word TOC field is emitted; a static copy after the field
     # duplicated the table of contents once Word refreshed it.
-    doc.add_heading('目录', level=1)
+    toc_heading = doc.add_heading('目录', level=1)
+    _suppress_heading_numbering(toc_heading)
     _add_toc_field(doc)
     doc.add_paragraph('（打开 Word 后如目录未自动刷新，请右键选择「更新域」生成目录与页码。）')
 

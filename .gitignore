@@ -33,3 +33,4 @@ htmlcov/
 .DS_Store
 Thumbs.db
 LOCAL_GITHUB_GUIDE.md
+.tmp-e2e/

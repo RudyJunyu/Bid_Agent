@@ -1,0 +1,256 @@
+{
+  "dataset": "clause-extraction-regression-v1",
+  "note": "首批独立标注已转为自动回归样本（原15个 case，18条期望条款）；正反例覆盖包号继承/终止、跨标题表格、多包歧义、编号、空白与参数范围。",
+  "cases": [
+    {
+      "id": "H01",
+      "category": "single_package_document",
+      "intent": "positive",
+      "markdown": "项目名称：某市城建档案数字化服务采购项目（第3包）\n\n第一章 采购需求\n★必须提供原厂授权书。",
+      "expected": [
+        {
+          "text": "必须提供原厂授权书",
+          "marker": "★",
+          "package": "第3包",
+          "package_candidates": [
+            "第3包"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "H02",
+      "category": "cross_heading_table",
+      "intent": "positive",
+      "markdown": "# 第2包 档案管理系统\n\n<!-- page:12 -->\n\n## 二、功能要求\n\n| 序号 | 标记 | 技术要求 |\n| --- | --- | --- |\n| 1 | ▲ | 必须支持双因子登录认证。 |",
+      "expected": [
+        {
+          "text": "必须支持双因子登录认证",
+          "marker": "▲",
+          "package": "第2包",
+          "package_candidates": [
+            "第2包"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "H03",
+      "category": "inheritance_switch",
+      "intent": "positive",
+      "markdown": "第1包 硬件终端：\n★必须提供节能认证证书。\n\n第2包 软件平台：\n★必须提供软件著作权登记证书。",
+      "expected": [
+        {
+          "text": "必须提供节能认证证书",
+          "marker": "★",
+          "package": "第1包",
+          "package_candidates": [
+            "第1包"
+          ]
+        },
+        {
+          "text": "必须提供软件著作权登记证书",
+          "marker": "★",
+          "package": "第2包",
+          "package_candidates": [
+            "第2包"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "H04",
+      "category": "inheritance_termination",
+      "intent": "negative",
+      "markdown": "第2包 软件平台：\n★必须提供原型演示视频。\n\n第四部分 通用商务条款（不区分包号）\n★投标人须提交售后服务承诺函。",
+      "expected": [
+        {
+          "text": "必须提供原型演示视频",
+          "marker": "★",
+          "package": "第2包",
+          "package_candidates": [
+            "第2包"
+          ]
+        },
+        {
+          "text": "投标人须提交售后服务承诺函",
+          "marker": "★",
+          "package": null,
+          "package_candidates": []
+        }
+      ]
+    },
+    {
+      "id": "H05",
+      "category": "multi_package_same_line",
+      "intent": "negative",
+      "markdown": "第1包、第4包：★必须提供联合体协议书。",
+      "expected": [
+        {
+          "text": "必须提供联合体协议书",
+          "marker": "★",
+          "package": null,
+          "package_candidates": [
+            "第1包",
+            "第4包"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "H06",
+      "category": "multi_package_table_cell",
+      "intent": "negative",
+      "markdown": "| 包号 | 标记 | 技术要求 |\n| --- | --- | --- |\n| 第2包、第3包 | ▲ | 必须支持热备切换。 |",
+      "expected": [
+        {
+          "text": "必须支持热备切换",
+          "marker": "▲",
+          "package": null,
+          "package_candidates": [
+            "第2包",
+            "第3包"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "H07",
+      "category": "package_token_vs_device_count",
+      "intent": "negative",
+      "markdown": "第2包：6台采集器\n★必须提供原厂授权书。",
+      "expected": [
+        {
+          "text": "必须提供原厂授权书",
+          "marker": "★",
+          "package": "第2包",
+          "package_candidates": [
+            "第2包"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "H08",
+      "category": "table_package_column_overrides_section",
+      "intent": "positive",
+      "markdown": "第1包 终端设备：\n| 包号 | 标记 | 技术要求 |\n| --- | --- | --- |\n| 2 | ★ | 必须支持国密算法。 |",
+      "expected": [
+        {
+          "text": "必须支持国密算法",
+          "marker": "★",
+          "package": "第2包",
+          "package_candidates": [
+            "第2包"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "H09",
+      "category": "inline_spec_and_parameter_range",
+      "intent": "positive",
+      "markdown": "★应配备 2.5英寸触摸屏。\n★设备应在0.5秒至 1.2秒内完成切换。",
+      "expected": [
+        {
+          "text": "应配备2.5英寸触摸屏",
+          "marker": "★",
+          "package": null,
+          "package_candidates": []
+        },
+        {
+          "text": "设备应在0.5秒至1.2秒内完成切换",
+          "marker": "★",
+          "package": null,
+          "package_candidates": []
+        }
+      ]
+    },
+    {
+      "id": "H10",
+      "category": "numbering_boundary",
+      "intent": "negative",
+      "markdown": "★必须提供原厂授权书 3.12工作日内须完成注册。\n★投标人须提交售后服务承诺\n3.15 安全要求应符合国家标准。",
+      "expected": [
+        {
+          "text": "必须提供原厂授权书",
+          "marker": "★",
+          "package": null,
+          "package_candidates": []
+        },
+        {
+          "text": "投标人须提交售后服务承诺",
+          "marker": "★",
+          "package": null,
+          "package_candidates": []
+        }
+      ]
+    },
+    {
+      "id": "H11",
+      "category": "whitespace_boundary",
+      "intent": "negative",
+      "markdown": "★必须提供授权书 3.16工作日 内须提交纸质材料。",
+      "expected": [
+        {
+          "text": "必须提供授权书",
+          "marker": "★",
+          "package": null,
+          "package_candidates": []
+        }
+      ]
+    },
+    {
+      "id": "H12",
+      "category": "inline_multilevel_numbering",
+      "intent": "positive",
+      "markdown": "★1.2.9系统须支持双因子认证。\n1.2.10审计日志须保存180天。",
+      "expected": [
+        {
+          "text": "系统须支持双因子认证",
+          "marker": "★",
+          "package": null,
+          "package_candidates": []
+        }
+      ]
+    },
+    {
+      "id": "H13",
+      "category": "product_label_interleaved_negative",
+      "intent": "negative",
+      "markdown": "<!-- page:7 -->\n▲智 2. 加密要求：系统必须支持SM4算法。\n\n<!-- table page=7 bbox=0,0,1,1 -->\n| 货物名称 | 技术要求 |\n| --- | --- |\n| ▲智慧档案馆管理系统 | 普通技术要求 |",
+      "expected": []
+    },
+    {
+      "id": "H14",
+      "category": "product_label_obligation_positive",
+      "intent": "positive",
+      "markdown": "<!-- page:8 -->\n▲采集器 必须支持断点续传。\n\n<!-- table page=8 bbox=0,0,1,1 -->\n| 货物名称 | 技术要求 |\n| --- | --- |\n| ▲采集器终端 | 普通技术要求 |",
+      "expected": [
+        {
+          "text": "采集器必须支持断点续传",
+          "marker": "▲",
+          "package": null,
+          "package_candidates": []
+        }
+      ]
+    },
+    {
+      "id": "H15",
+      "category": "multipackage_does_not_inherit_section",
+      "intent": "negative",
+      "markdown": "第2包 软件平台：\n第1包、第3包：★必须提交联合体协议。",
+      "expected": [
+        {
+          "text": "必须提交联合体协议",
+          "marker": "★",
+          "package": null,
+          "package_candidates": [
+            "第1包",
+            "第3包"
+          ]
+        }
+      ]
+    }
+  ]
+}

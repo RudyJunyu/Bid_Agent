@@ -16,7 +16,7 @@ from bid_agent.core.package_scope import (
 )
 from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses
 from bid_agent.services import enterprise_assets, scoring_requirements
-from bid_agent.services.response_matrix import _substantive_body
+from bid_agent.core.body_validity import has_substantive_content as _substantive_body
 from bid_agent.services.score_coverage import (
     format_score,
     parse_score_value,

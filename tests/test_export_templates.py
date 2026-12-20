@@ -1315,3 +1315,22 @@ def test_round6_heading_units_and_deadline_bounds():
     assert _clean_heading_title('1.1 人员配备') == '人员配备'
     assert _clean_heading_title('1.2 项目实施') == '项目实施'
     assert _clean_heading_title('1.1 系统架构') == '系统架构'
+
+
+def test_round7_heading_units_boundary_preserves_values_and_strips_numbers():
+    from bid_agent.infrastructure.docx_markdown import _clean_heading_title
+
+    # Technical values with complete unit tokens keep their numbers.
+    assert _clean_heading_title('2.4 GHz 无线通信') == '2.4 GHz 无线通信'
+    assert _clean_heading_title('3.3 V 电源') == '3.3 V 电源'
+    assert _clean_heading_title('1.5 MPa 设计压力') == '1.5 MPa 设计压力'
+    assert _clean_heading_title('2.5 GPa 弹性模量') == '2.5 GPa 弹性模量'
+    assert _clean_heading_title('3.0 m³/h 循环流量') == '3.0 m³/h 循环流量'
+    assert _clean_heading_title('1.2 kN 荷载') == '1.2 kN 荷载'
+    # Ordinary Chinese headings whose first character is also a unit (安/人/日)
+    # still drop the chapter number.
+    assert _clean_heading_title('1.1 安全管理') == '安全管理'
+    assert _clean_heading_title('1.2 安装调试') == '安装调试'
+    assert _clean_heading_title('1.3 人力资源') == '人力资源'
+    assert _clean_heading_title('1.4 日常巡检') == '日常巡检'
+    assert _clean_heading_title('1.2 项目实施') == '项目实施'

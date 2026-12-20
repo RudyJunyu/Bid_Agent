@@ -533,10 +533,21 @@ def test_reextract_after_hybrid_and_mixed_conflict_keeps_matrix_rows_stable(clie
     )
     assert reviewed.status_code == 200, reviewed.text
     human_row = next(row for row in first_rows if row['requirement_item_id'] == human_item['id'])
+    human_section_id = human_row.get('section_id') or next(
+        section['id']
+        for section in client.get(f'/v1/bid-versions/{bid_id}').json()['sections']
+        if section['section_key'] == 'technical'
+    )
+    saved_body = client.patch(
+        f'/v1/bid-sections/{human_section_id}',
+        json={'body_markdown': '我方已按条款要求提交完整响应措施与证明材料，供人工复核。'},
+    )
+    assert saved_body.status_code == 200, saved_body.text
     responded = client.patch(
         f'/v1/requirement-responses/{human_row["id"]}',
         json={
             'response_status': 'responded',
+            'section_id': human_section_id,
             'response_summary': '人工确认响应内容',
             'notes': '人工复核保留',
         },

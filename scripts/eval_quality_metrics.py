@@ -980,41 +980,108 @@ def _response_template_only(response_text: str, item: dict[str, Any]) -> bool:
     return not meaningful
 
 
-def _quantities(text: str, *, ignore_score_points: bool = False) -> list[tuple]:
+_CONDITION_FILLER_RE = re.compile(
+    r'(?:不超过|不高于|不大于|至多|最多|不低于|不小于|不少于|至少|大于|高于|超过|小于|低于|少于|'
+    r'以内|以下|以上|须|必须|应当|需要|要求|达到|承诺|保证|确保|提供|'
+    r'我方|我公司|本公司|投标人|供应商|中标人|本项目|项目|并且|同时|以及|和|与|及|且|并|对|按|按照|符合|'
+    r'时间|期限|周期|时长|能力|速率|指标|实际)+'
+)
+_OFFER_NEGATION_RE = re.compile(
+    r'无法|不能|未能|未提供|未承诺|不满足|不符合|达不到|不具备|没有|拒绝|不含|不包含|'
+    r'不可|不提供|不承诺|不支持|未达到|未满足'
+)
+_RESTATEMENT_CLAUSE_RE = re.compile(
+    r'招标(?:文件|人|要求|规定)|采购人(?:要求|规定)|评分标准(?:要求)?|用户需求'
+)
+_COMMITMENT_CLAUSE_RE = re.compile(
+    r'我方|我公司|本公司|投标人|承诺|实际|确保|保证|满足|完全响应|达到|提供'
+)
+
+
+def _split_condition_segments(text: str) -> list[str]:
+    return [
+        segment.strip()
+        for segment in re.split(
+            r'[\n。；;]+|(?<!\d)[，,]|[，,](?!\d{3}(?:\D|$))|并且|同时|以及|且',
+            str(text or ''),
+        )
+        if segment.strip()
+    ]
+
+
+def _quantity_tuple(text: str, match: re.Match, *, ignore_score_points: bool = False):
     from decimal import Decimal
 
-    text = re.sub(r'(?<=\d)[,，](?=\d{3}(?:\D|$))', '', text.replace('％', '%'))
+    prefix = text[:match.start()].rstrip()
+    suffix = text[match.end():].lstrip()
+    number = re.match(r'\d+(?:\.\d+)?', match.group())[0]
+    unit = match.group()[len(number):].strip()
+    if ignore_score_points and unit == '分':
+        return None
+    direction = '='
+    for pattern, op in (
+        (r'不超过|不高于|不大于|至多|最多|≤|<=', '<='),
+        (r'不低于|不小于|不少于|至少|≥|>=', '>='),
+        (r'大于|高于|超过|>', '>'), (r'小于|低于|少于|<', '<'),
+    ):
+        if re.search(f'(?:{pattern})$', prefix):
+            direction = op
+            break
+    else:
+        if suffix.startswith(('内', '以内', '以下')):
+            direction = '<='
+        elif suffix.startswith('以上'):
+            direction = '>='
+    base, multiplier = {
+        '小时': ('秒', 3600), '分钟': ('秒', 60), '万元': ('元', 10000),
+        '年': ('个月', 12), '个工作日': ('工作日', 1),
+    }.get(unit, (unit, 1))
+    return base, Decimal(number) * multiplier, direction
+
+
+def _quantities(text: str, *, ignore_score_points: bool = False) -> list[tuple]:
+    cleaned = re.sub(r'(?<=\d)[,，](?=\d{3}(?:\D|$))', '', str(text or '').replace('％', '%'))
     values = []
-    for match in _CLAUSE_NUMERIC_RE.finditer(text):
-        prefix = text[:match.start()].rstrip()
-        suffix = text[match.end():].lstrip()
-        number = re.match(r'\d+(?:\.\d+)?', match.group())[0]
-        unit = match.group()[len(number):].strip()
-        if ignore_score_points and unit == '分':
-            # Scoring rules use “X分/得Y分/满分Z分” as weights, not as the
-            # bidder's deliverable metrics; requiring them in prose makes every
-            # scoring rule fail by construction.
-            continue
-        direction = '='
-        for pattern, op in (
-            (r'不超过|不高于|不大于|至多|最多|≤|<=', '<='),
-            (r'不低于|不小于|不少于|至少|≥|>=', '>='),
-            (r'大于|高于|超过|>', '>'), (r'小于|低于|少于|<', '<'),
-        ):
-            if re.search(f'(?:{pattern})$', prefix):
-                direction = op
-                break
-        else:
-            if suffix.startswith(('内', '以内', '以下')):
-                direction = '<='
-            elif suffix.startswith('以上'):
-                direction = '>='
-        base, multiplier = {
-            '小时': ('秒', 3600), '分钟': ('秒', 60), '万元': ('元', 10000),
-            '年': ('个月', 12), '个工作日': ('工作日', 1),
-        }.get(unit, (unit, 1))
-        values.append((base, Decimal(number) * multiplier, direction))
+    for match in _CLAUSE_NUMERIC_RE.finditer(cleaned):
+        value = _quantity_tuple(cleaned, match, ignore_score_points=ignore_score_points)
+        if value is not None:
+            values.append(value)
     return values
+
+
+def _subject_terms(segment: str, match: re.Match) -> frozenset[str]:
+    leftover = (segment[:match.start()] + ' ' + segment[match.end():]).replace('★', ' ')
+    terms: set[str] = set()
+    for part in _CONDITION_FILLER_RE.split(leftover):
+        part = re.sub(r'^[0-9.%]+|[^0-9A-Za-z\u4e00-\u9fff]+', '', part)
+        if len(part) < 2 or part in _CLAUSE_GENERIC_TERMS:
+            continue
+        terms.add(part)
+        if len(part) >= 3:
+            for index in range(len(part) - 1):
+                gram = part[index:index + 2]
+                if gram not in _CLAUSE_GENERIC_TERMS:
+                    terms.add(gram)
+    return frozenset(terms)
+
+
+def _quantity_conditions(text: str, *, ignore_score_points: bool = False) -> list[dict[str, Any]]:
+    """Numeric conditions paired with the metric subject they constrain."""
+    cleaned = re.sub(r'(?<=\d)[,，](?=\d{3}(?:\D|$))', '', str(text or '').replace('％', '%'))
+    conditions: list[dict[str, Any]] = []
+    seen: set[tuple] = set()
+    for segment in _split_condition_segments(cleaned):
+        for match in _CLAUSE_NUMERIC_RE.finditer(segment):
+            value = _quantity_tuple(segment, match, ignore_score_points=ignore_score_points)
+            if value is None:
+                continue
+            subjects = _subject_terms(segment, match)
+            key = (*value, tuple(sorted(subjects)))
+            if key in seen:
+                continue
+            seen.add(key)
+            conditions.append({'value': value, 'subjects': subjects})
+    return conditions
 
 
 def _meets_quantity(required: tuple, offered: tuple) -> bool:
@@ -1036,12 +1103,13 @@ def _clause_substance(
 ) -> bool:
     """Whether the clause's own response addresses its concrete conditions.
 
-    Numeric conditions (``2小时``/``5年``/``99.9%``) must all appear in the
-    response text; standard codes or distinctive subject terms otherwise.
-    A restatement-only or boilerplate block fails this check.  For scoring
-    rules, point weights (``10分``/``3分``) are excluded from numeric
-    conditions; otherwise a perfect response could never pass unless it
-    repeated the scoring table's own scores.
+    Numeric conditions (``2小时``/``5年``/``99.9%``) are matched one by one with
+    the metric subject they constrain (``响应≤2小时`` cannot be satisfied by a
+    ``1小时`` value that belongs to ``修复``).  Restatements of the tender text,
+    negated statements and exception clauses never count as an offered value.
+    Standard codes or distinctive subject terms are checked otherwise.  A
+    restatement-only or boilerplate block fails this check.  For scoring rules,
+    point weights (``10分``/``3分``) are excluded from numeric conditions.
     """
     response_compact = _strip_markdown_noise(response_text)
     if len(response_compact) < 8:
@@ -1055,10 +1123,36 @@ def _clause_substance(
     standards = codes(clause_text)
     if standards and not standards.issubset(codes(response_text)):
         return False
-    required = _quantities(clause_text, ignore_score_points=(category == 'scoring'))
-    if required:
-        offered = _quantities(response_text)
-        return all(any(_meets_quantity(target, value) for value in offered) for target in required)
+    conditions = _quantity_conditions(
+        clause_text, ignore_score_points=(category == 'scoring'),
+    )
+    if conditions:
+        offered_clauses: list[tuple[str, list[tuple]]] = []
+        for segment in _split_condition_segments(response_text):
+            if _OFFER_NEGATION_RE.search(segment):
+                continue
+            if _RESTATEMENT_CLAUSE_RE.search(segment) and not _COMMITMENT_CLAUSE_RE.search(segment):
+                continue
+            quantities = _quantities(segment)
+            if quantities:
+                offered_clauses.append((segment, quantities))
+        if not offered_clauses:
+            return False
+        for condition in conditions:
+            subjects = condition['subjects']
+            candidates = [
+                (segment, quantities) for segment, quantities in offered_clauses
+                if subjects and any(term in segment for term in subjects)
+            ]
+            if not candidates and len(conditions) == 1:
+                # Single-condition legacy replies often state just “90分钟”.
+                candidates = offered_clauses
+            if not candidates:
+                return False
+            offered = [value for _segment, quantities in candidates for value in quantities]
+            if not any(_meets_quantity(condition['value'], value) for value in offered):
+                return False
+        return True
     if standards:
         return True
     terms: list[str] = []
@@ -1102,12 +1196,15 @@ def _legacy_link_predates_asset_version(
     asset: dict[str, Any],
     section: dict[str, Any] | None,
     row: dict[str, Any],
+    *,
+    source: str = 'body',
 ) -> bool:
-    """Summary/legacy links must postdate the latest asset version they cite.
+    """A summary or body reference must postdate the latest asset version it cites.
 
-    Explicit current-version ``evidence-asset`` markers bypass this check; for
-    markerless legacy or LLM prose, an asset version uploaded after the section
-    was last written cannot have been the source of that text.
+    Summary references are checked against the response row's own timestamp and
+    body references against the section timestamp; a later edit to the chapter
+    can no longer make an older summary reference look current (and vice versa).
+    Explicit current-version ``evidence-asset`` markers bypass this check.
     """
     latest = asset.get('latest_version')
     created = _parse_iso_timestamp(
@@ -1115,9 +1212,10 @@ def _legacy_link_predates_asset_version(
     )
     if created is None:
         return False
-    reference = _parse_iso_timestamp((section or {}).get('updated_at'))
-    if reference is None:
+    if source == 'summary':
         reference = _parse_iso_timestamp(row.get('updated_at'))
+    else:
+        reference = _parse_iso_timestamp((section or {}).get('updated_at'))
     if reference is None:
         return False
     return created > reference
@@ -1226,16 +1324,24 @@ def evaluate_clause_evidence(
     linked_ids: set[str] = set()
     inapplicable_ids: set[str] = set()
     stale_ids: set[str] = set()
+    stale_objs: dict[str, dict[str, Any]] = {}
+    unverified_marker_ids: set[str] = set()
 
     def _asset_key(asset: dict[str, Any]) -> str:
         return str(asset.get('id') or asset.get('title') or '')
 
-    def _link_asset(asset: dict[str, Any], *, from_marker: bool = False) -> None:
+    def _link_asset(
+        asset: dict[str, Any], *, from_marker: bool = False, source: str = 'body',
+    ) -> None:
         key = _asset_key(asset)
         if key in linked_ids or key in stale_ids:
             return
-        if not from_marker and _legacy_link_predates_asset_version(asset, section, row):
-            stale_ids.add(key)
+        if not from_marker and _legacy_link_predates_asset_version(
+            asset, section, row, source=source,
+        ):
+            # Do not fail immediately: another source with its own (newer)
+            # timestamp may legitimately bind the current asset version.
+            stale_objs[key] = asset
             return
         verdict = asset_applicability(
             asset, requirement_text=clause_text, scope_info=scope_info,
@@ -1243,11 +1349,14 @@ def evaluate_clause_evidence(
         if not verdict.get('applicable', True):
             inapplicable_ids.add(key)
             return
+        stale_objs.pop(key, None)
         linked_ids.add(key)
         linked.append(asset)
 
-    # 1) Explicit evidence-asset markers written by evidence_section, verified
-    #    against requirement id and the asset's latest version.
+    # 1) Explicit evidence-asset markers written by evidence_section.  Any asset
+    #    that has versions must bind an explicit, currently latest version;
+    #    versionless markers are routed to manual review instead of skipping
+    #    the staleness check.
     marker_found_for_clause = False
     for match in _EVIDENCE_ASSET_RE.finditer(block):
         attrs = _marker_attrs(match.group(1))
@@ -1263,17 +1372,26 @@ def evaluate_clause_evidence(
         if asset is None:
             continue
         marker_version = attrs.get('asset_version_id') or ''
+        latest = asset.get('latest_version')
+        latest_id = str(latest.get('id') or '') if isinstance(latest, dict) else ''
+        has_versions = bool(
+            isinstance(latest, dict) and (latest.get('id') or latest.get('version'))
+        )
+        if has_versions and not marker_version:
+            unverified_marker_ids.add(_asset_key(asset))
+            continue
         if marker_version:
-            latest = asset.get('latest_version')
-            latest_id = str(latest.get('id') or '') if isinstance(latest, dict) else ''
             if not latest_id or marker_version != latest_id:
-                stale_ids.add(_asset_key(asset))
-                linked_ids.discard(_asset_key(asset))
-                linked[:] = [entry for entry in linked if _asset_key(entry) != _asset_key(asset)]
+                key = _asset_key(asset)
+                stale_ids.add(key)
+                stale_objs.pop(key, None)
+                linked_ids.discard(key)
+                linked[:] = [entry for entry in linked if _asset_key(entry) != key]
                 continue
         _link_asset(asset, from_marker=True)
 
-    # 2) Positive response summary listing (notes never count as proof).
+    # 2) Positive response summary listing (notes never count as proof).  Its
+    #    timestamp is the response row's updated_at, not the chapter's.
     positive_summary = '\n'.join(_positive_reference_lines(summary))
     for asset in assets:
         title = str(asset.get('title') or '').strip()
@@ -1282,7 +1400,7 @@ def evaluate_clause_evidence(
             (len(title) >= 4 and title in positive_summary)
             or (len(certificate_no) >= 4 and certificate_no in positive_summary)
         ):
-            _link_asset(asset)
+            _link_asset(asset, source='summary')
     if positive_summary.startswith('可用资产：'):
         names = [
             part.strip()
@@ -1294,9 +1412,10 @@ def evaluate_clause_evidence(
             if title and any(
                 name == title or (len(name) >= 4 and name in title) for name in names
             ):
-                _link_asset(asset)
+                _link_asset(asset, source='summary')
 
     # 3) Legacy clause-block references limited to this clause's own block.
+    #    Their timestamp is the section's updated_at.
     attachment_lines: list[str] = []
     if block:
         link_text = _clause_link_text(block, item)
@@ -1309,7 +1428,7 @@ def evaluate_clause_evidence(
                 (len(title) >= 4 and title in link_text)
                 or (len(certificate_no) >= 4 and certificate_no in link_text)
             ):
-                _link_asset(asset)
+                _link_asset(asset, source='body')
         for line in block.splitlines():
             if '附件证据' not in line:
                 continue
@@ -1324,9 +1443,10 @@ def evaluate_clause_evidence(
                 if _asset_key(asset) in stale_ids:
                     continue
                 if quote[:24] in _asset_evidence_text(asset):
-                    _link_asset(asset)
+                    _link_asset(asset, source='body')
                     break
 
+    stale_ids.update(stale_objs.keys() - linked_ids)
     has_listed_asset_summary = bool(
         positive_summary.startswith('可用资产：')
         and positive_summary[len('可用资产：'):].strip()
@@ -1339,8 +1459,18 @@ def evaluate_clause_evidence(
     result['linked_asset_ids'] = [_asset_key(asset) for asset in linked]
     result['inapplicable_asset_ids'] = sorted(inapplicable_ids)
     result['stale_asset_ids'] = sorted(stale_ids)
+    result['unverified_asset_ids'] = sorted(unverified_marker_ids)
     if stale_ids:
         result.update(evidence_status='insufficient', evidence_reason='stale_asset_version')
+        return result
+    if unverified_marker_ids:
+        # A marker without an explicit version cannot prove which attachment
+        # version it cites; never treat evidence as sufficient without review.
+        result.update(
+            evidence_status='pending_manual_review',
+            evidence_reason='marker_missing_asset_version',
+            manual_review=True,
+        )
         return result
     if not evidence_linked:
         if inapplicable_ids:

@@ -435,6 +435,22 @@ def init_platform_schema(db_path: Path = DB_PATH) -> None:
         _ensure_column(conn, 'requirement_responses', 'deviation_confirmed_by', 'TEXT')
         _ensure_column(conn, 'requirement_responses', 'deviation_confirmed_at', 'TEXT')
         conn.execute('INSERT OR IGNORE INTO platform_migrations(version,applied_at) VALUES(14,?)', (now(),))
+        # B15+ round 7: keep deviation editor identity separate from the ordinary
+        # row operator (updated_by) so unrelated matrix rebuilds/notes edits do
+        # not invalidate a legitimate independent approval.
+        _ensure_column(conn, 'requirement_responses', 'deviation_edited_by', 'TEXT')
+        _ensure_column(conn, 'requirement_responses', 'deviation_edited_at', 'TEXT')
+        conn.execute(
+            '''UPDATE requirement_responses
+               SET deviation_edited_by=updated_by, deviation_edited_at=updated_at
+               WHERE deviation_edited_by IS NULL AND (
+                   COALESCE(deviation_status,'pending_review') != 'pending_review'
+                   OR COALESCE(deviation_description,'') != ''
+                   OR deviation_confirmed_by IS NOT NULL
+                   OR deviation_confirmed_at IS NOT NULL
+               )'''
+        )
+        conn.execute('INSERT OR IGNORE INTO platform_migrations(version,applied_at) VALUES(15,?)', (now(),))
     # SQLite cannot drop NOT NULL in place; rebuild jobs outside the transaction with FKs off.
     _upgrade_jobs_for_asset_parse(db_path)
 

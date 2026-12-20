@@ -370,16 +370,57 @@ _DOTTED_HEADING_PREFIX_RE = re.compile(
 _SIMPLE_HEADING_PREFIX_RE = re.compile(
     r'^(?P<number>\d+)(?P<sep>[、.．])(?P<space>[ \t\u3000]*)(?P<rest>.*)$'
 )
-# Measurement/quantity units that make ``2.4GHz`` / ``3.5mm`` / ``3.5 mm`` a
-# technical value instead of a chapter number.  Single ASCII letters are
-# deliberately absent so ordinary English headings (``1.1 System``) still strip.
-_HEADING_VALUE_UNIT_RE = re.compile(
-    r'^(?:GHz|MHz|kHz|THz|Hz|km/h|m/s|mm|cm|dm|km|kg|mg|ms|min|kW|kV|mA|mV|mL|ml|'
-    r'GB|MB|TB|KB|Mbps|Gbps|Kbps|fps|dpi|ppi|px|mAh|Wh|kWh|MWh|℃|°C|%|％|'
-    r'年|月|日|天|小时|分钟|秒|英寸|英尺|平方米|立方米|平方千米|万套|万台|万个|'
-    r'万件|万份|万人次|万平方米|万公里|千瓦时|千瓦|兆瓦|公顷|亩|米|毫米|厘米|公里|千米|'
-    r'千克|公斤|克|吨|升|度|元|万元|亿元|伏|瓦|安|倍|个|台|套|件|项|条|人|名)'
+# Complete measurement / quantity units.  Recognised as full tokens (with a
+# boundary) instead of bare character prefixes so ``1.5 MPa 设计压力`` keeps
+# its value while ordinary headings such as ``1.1 安全管理`` / ``1.3 人力资源``
+# still drop the chapter number (安/人/日 are also units when standing alone).
+_HEADING_VALUE_UNITS = (
+    'GHz', 'MHz', 'kHz', 'THz', 'Hz', 'km/h', 'm/s', 'MPa', 'kPa', 'GPa', 'hPa',
+    'Pa', 'bar', 'psi', 'atm', 'mm²', 'cm²', 'm²', 'mm³', 'cm³', 'm³', 'm³/h',
+    'm3/h', 'L/min', 'L/h', 'L/s', 'N·m', 'kN·m', 'r/min', 'rpm', 'kWh', 'MWh',
+    'mAh', 'kVA', 'Mbps', 'Gbps', 'Kbps', 'fps', 'dpi', 'ppi', 'px',
+    'mm', 'cm', 'dm', 'km', 'μm', 'um', 'nm', 'kg', 'mg', 'ms', 'μs', 'us', 'ns',
+    'min', 'kW', 'MW', 'kV', 'mV', 'kA', 'mA', 'VA', 'GB', 'MB', 'TB', 'KB',
+    'kN', 'Wh', '℃', '°C', '%', '％', 'V', 'A', 'W', 'm', 'g', 'L', 's',
+    '个工作日', '工作日', '小时', '分钟', '英寸', '英尺', '平方米', '立方米',
+    '平方千米', '万套', '万台', '万个', '万件', '万份', '万人次', '万平方米',
+    '万公里', '千瓦时', '千瓦', '兆瓦', '公顷', '年', '月', '日', '天', '周',
+    '秒', '米', '毫米', '厘米', '公里', '千米', '千克', '公斤', '克', '吨', '升',
+    '度', '元', '万元', '亿元', '伏', '瓦', '安', '倍', '个', '台', '套', '件',
+    '项', '条', '人', '名', '亩',
 )
+_ASCII_UNITS = tuple(sorted(
+    (unit for unit in _HEADING_VALUE_UNITS if unit[0].isascii()), key=len, reverse=True,
+))
+_CJK_UNITS = tuple(sorted(
+    (unit for unit in _HEADING_VALUE_UNITS if not unit[0].isascii()), key=len, reverse=True,
+))
+_UNIT_TOKEN_RE = re.compile(r'^[^\s，。；;、,:：（）()]+')
+
+
+def _heading_rest_starts_with_unit(rest: str, space: str) -> bool:
+    head = rest.lstrip()
+    if not head:
+        return False
+    for unit in _ASCII_UNITS:
+        if head.startswith(unit):
+            tail = head[len(unit):len(unit) + 1]
+            if not tail or not tail.isascii() or not tail.isalnum() or tail in '²³':
+                return True
+    if space:
+        token_match = _UNIT_TOKEN_RE.match(head)
+        token = token_match.group(0).rstrip('.,;') if token_match else ''
+        if token in _HEADING_VALUE_UNITS:
+            return True
+    for unit in _CJK_UNITS:
+        if not head.startswith(unit):
+            continue
+        tail = head[len(unit):len(unit) + 1]
+        if len(unit) >= 2 or not tail or not ('\u4e00' <= tail <= '\u9fff'):
+            return True
+    return False
+
+
 _YEAR_HEADING_RE = re.compile(r'^(?:19|20)\d{2}$')
 # ``5.1 前交付`` is a deadline, not section 5.1.
 _RELATIVE_DEADLINE_HEAD_RE = re.compile(
@@ -396,13 +437,9 @@ def _dotted_heading_number_is_protected(number: str, space: str, rest: str) -> b
     if _YEAR_HEADING_RE.match(parts[0]) and len(parts) >= 2 and len(parts[1]) <= 2:
         return True
     head = rest.lstrip()
-    if re.match(r'^(?:V|A|W|m|g|L|s)(?![A-Za-z])', head):
-        return True
-    if space and head.startswith(('人员', '人才', '项目', '条款', '个人', '设备', '年度')):
-        return False
     if space and _RELATIVE_DEADLINE_HEAD_RE.match(head):
         return True
-    if head and _HEADING_VALUE_UNIT_RE.match(head):
+    if _heading_rest_starts_with_unit(head, space):
         return True
     # ``2.4GHz`` / ``3.5mm``: a unit directly attached to the number.
     if rest and not space and rest[0].isascii() and rest[0].isalnum():
@@ -413,9 +450,10 @@ def _dotted_heading_number_is_protected(number: str, space: str, rest: str) -> b
 def _clean_heading_title(title: str) -> str:
     """Remove hand-written numbering now that Word supplies heading numbers.
 
-    Technical values (``2.4GHz 无线通信`` / ``3.5mm 接口``) and dates
-    (``2026.12 交付计划``) are protected so numbering cleanup never deletes
-    substantive content.
+    Technical values (``2.4GHz 无线通信`` / ``3.3 V 电源`` / ``1.5 MPa 设计压力``)
+    and dates (``2026.12 交付计划``) are protected so numbering cleanup never
+    deletes substantive content.  Units are matched as complete tokens or
+    symbol prefixes with a boundary, never as bare Chinese characters.
     """
     raw = str(title or '')
     stripped = raw.strip()
@@ -438,7 +476,7 @@ def _clean_heading_title(title: str) -> str:
         rest = simple.group('rest').lstrip()
         if _YEAR_HEADING_RE.match(number):
             return raw
-        if rest and _HEADING_VALUE_UNIT_RE.match(rest):
+        if rest and _heading_rest_starts_with_unit(rest, simple.group('space')):
             return raw
         cleaned = simple.group('rest').strip()
         return cleaned or raw

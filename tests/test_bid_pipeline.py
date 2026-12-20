@@ -149,6 +149,99 @@ def test_placeholder_body_does_not_count_as_drafted(client):
     assert all(item['response_status'] != 'drafted' for item in technical)
 
 
+def test_placeholder_body_blocked_at_write_approval_gate_and_export(client):
+    from bid_agent.repositories.platform import transaction
+
+    project_id, version_id = _seed_project_with_version(client)
+    client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
+    outline = client.post(
+        f'/v1/projects/{project_id}/outline/from-requirements',
+        json={'document_version_id': version_id},
+    ).json()
+    bid_id = outline['bid_version']['id']
+    sections = client.get(f'/v1/bid-versions/{bid_id}').json()['sections']
+    technical = next(item for item in sections if item['section_key'] == 'technical')
+    seeded = client.post(f'/v1/bid-sections/{technical["id"]}/seed-placeholder', json={})
+    assert seeded.status_code == 200, seeded.text
+    assert '请在此填写本章响应要点' in seeded.json()['section']['body_markdown']
+
+    matrix = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    assert matrix.status_code == 200, matrix.text
+    star_row = next(
+        item for item in matrix.json()['rows']
+        if item['requirement_category'] == 'technical' and '★' in item['requirement_title']
+    )
+    blocked_write = client.patch(
+        f'/v1/requirement-responses/{star_row["id"]}',
+        json={
+            'response_status': 'responded',
+            'section_id': technical['id'],
+            'missing_materials': [],
+        },
+    )
+    assert blocked_write.status_code == 400, blocked_write.text
+    assert '占位' in blocked_write.json()['detail']
+
+    # Simulate a legacy row that bypassed the write-time guard: approval, the
+    # check gate and export preflight must still block the placeholder body.
+    with transaction() as conn:
+        conn.execute(
+            """UPDATE requirement_responses
+               SET response_status='responded', section_id=?, missing_materials_json='[]'
+               WHERE id=?""",
+            (technical['id'], star_row['id']),
+        )
+    refreshed = client.get(f'/v1/bid-versions/{bid_id}/response-matrix').json()
+    legacy_row = next(item for item in refreshed['rows'] if item['id'] == star_row['id'])
+    assert legacy_row['section_has_body'] is False
+    assert legacy_row['formal_body_problem'] == 'placeholder_body'
+
+    review = client.post(
+        f'/v1/projects/{project_id}/review-runs',
+        json={'bid_version_id': bid_id, 'document_version_id': version_id, 'use_llm': False},
+    )
+    assert review.status_code == 201, review.text
+    for finding in review.json()['findings']:
+        if finding['decision_status'] == 'open':
+            client.post(
+                f'/v1/review-findings/{finding["id"]}/decide',
+                json={'decision_status': 'accepted', 'notes': '人工复核确认已处理'},
+            )
+    approve = client.post(
+        f'/v1/review-runs/{review.json()["id"]}/approve',
+        json={'approval_status': 'approved', 'notes': '普通审批'},
+    )
+    assert approve.status_code == 400, approve.text
+    check = client.post(
+        f'/v1/projects/{project_id}/stages/check',
+        json={'status': 'passed', 'force_skip_high_risk': True, 'notes': '尝试强制'},
+    )
+    assert check.status_code == 400, check.text
+    export = client.post(
+        f'/v1/projects/{project_id}/export-jobs',
+        json={
+            'bid_version_id': bid_id,
+            'force_skip_gate': True,
+            'notes': '尝试强制导出',
+            'bidder_name': '测试公司',
+        },
+    )
+    assert export.status_code == 400, export.text
+
+    # Once real prose replaces the placeholder template, formal response works.
+    saved = client.patch(
+        f'/v1/bid-sections/{technical["id"]}',
+        json={'body_markdown': '我方提供7×24小时值守，故障响应时间不超过2小时，并配置备件保障。'},
+    )
+    assert saved.status_code == 200, saved.text
+    accepted = client.patch(
+        f'/v1/requirement-responses/{star_row["id"]}',
+        json={'response_status': 'responded', 'missing_materials': []},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()['row']['formal_body_problem'] is None
+
+
 def test_reextract_keeps_requirement_id_and_matrix_status(client):
     project_id, version_id = _seed_project_with_version(client)
     user = Principal('local', '__local__', True)
@@ -176,10 +269,25 @@ def test_reextract_keeps_requirement_id_and_matrix_status(client):
     ).json()['bid_version']['id']
     matrix = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild').json()
     row = next(item for item in matrix['rows'] if item['requirement_item_id'] == draft['id'])
-    client.patch(
-        f'/v1/requirement-responses/{row["id"]}',
-        json={'response_status': 'responded', 'response_summary': '已响应，重新抽取后应保留'},
+    section_id = row.get('section_id') or next(
+        section['id']
+        for section in client.get(f'/v1/bid-versions/{bid_id}').json()['sections']
+        if section['section_key'] == 'commercial'
     )
+    saved = client.patch(
+        f'/v1/bid-sections/{section_id}',
+        json={'body_markdown': '我方承诺按合同约定节点支付进度款，并配合验收与结算。'},
+    )
+    assert saved.status_code == 200, saved.text
+    patched = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={
+            'response_status': 'responded',
+            'section_id': section_id,
+            'response_summary': '已响应，重新抽取后应保留',
+        },
+    )
+    assert patched.status_code == 200, patched.text
     refreshed = requirement_repo.replace_drafts(
         project_id=project_id,
         document_version_id=version_id,
@@ -409,10 +517,21 @@ def test_response_matrix_preserves_manual_status(client):
         json={'document_version_id': version_id},
     ).json()['bid_version']['id']
     first = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild').json()
-    row_id = first['rows'][0]['id']
+    row = next(item for item in first['rows'] if item.get('section_id'))
+    row_id = row['id']
+    saved = client.patch(
+        f'/v1/bid-sections/{row["section_id"]}',
+        json={'body_markdown': '我方已按要求完成实质性响应，正文包含可核实措施与说明。'},
+    )
+    assert saved.status_code == 200, saved.text
     patched = client.patch(
         f'/v1/requirement-responses/{row_id}',
-        json={'response_status': 'responded', 'notes': '业务确认响应', 'response_summary': '响应说明'},
+        json={
+            'response_status': 'responded',
+            'section_id': row['section_id'],
+            'notes': '业务确认响应',
+            'response_summary': '响应说明',
+        },
     )
     assert patched.status_code == 200, patched.text
     second = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild').json()

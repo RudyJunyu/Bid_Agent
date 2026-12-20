@@ -61,4 +61,4 @@ python scripts/offline_quality.py --source .tmp-e2e/quality-20261218/round4-fina
 
 SQLite 全量 `pytest`：**413 passed、4 skipped、1 warning**（4 条跳过为未配置独立 PostgreSQL 测试库的集成测试，1 条 Starlette/httpx 弃用警告）。`ruff check backend tests scripts` 通过；6 个前端 JS 文件 `node --check` 通过；`git diff --check` 无空白错误。
 
-未执行：PostgreSQL 集成回归、真实模型调用、真实企业资料联合验证、浏览器逐项点击验收、Word 人工排版及目录刷新验收。全部代码与文档改动保留在本地工作区，未提交 Git。
+未执行：PostgreSQL 集成回归、真实模型调用、真实企业资料联合验证、浏览器逐项点击验收、Word 人工排版及目录刷新验收。该轮代码与文档改动已随本轮修复提交推送；后续第七轮复核修复见[第七轮复核修复](2026-12-20-round7-review-fixes.md)。

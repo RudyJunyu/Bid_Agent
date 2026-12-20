@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import re
 
+from bid_agent.core.body_validity import has_substantive_content
 from bid_agent.core.identity import Principal
+from bid_agent.core.waivers import item_view_from_row, validate_waiver
 from bid_agent.core.package_scope import (
     SCOPE_GENERAL,
     package_tokens,
@@ -30,23 +32,9 @@ from bid_agent.services.scoring_requirements import sync_scoring_requirements
 
 MATRIX_CATEGORIES = {'qualification', 'rejection', 'commercial', 'technical', 'scoring'}
 AUTO_RESPONSE_STATUSES = {'uncovered', 'mapped', 'drafted'}
-_BOILERPLATE = (
-    '请在此填写本章响应要点、证据引用与企业材料对应说明。',
-    '缺少企业侧事实时保留【待补充】，不要编造证书编号、金额或人员姓名。',
-    '【待补充】',
-)
-
-
 def _substantive_body(body: str) -> bool:
     """Placeholder-only chapter text is not a drafted response."""
-    text = str(body or '')
-    for marker in _BOILERPLATE:
-        text = text.replace(marker, '')
-    lines = [
-        line.strip(' \t，。；、') for line in text.splitlines()
-        if line.strip() and not line.strip().startswith('#')
-    ]
-    return any(line for line in lines)
+    return has_substantive_content(body)
 CATEGORY_DEFAULT_SECTION = {
     'qualification': 'qualification',
     'commercial': 'commercial',
@@ -348,23 +336,81 @@ def matrix_payload(
 
 
 def summarize(rows: list[dict]) -> dict:
+    """Separate mapping, draft, formal-response and evidence readiness rates.
+
+    A ``drafted`` row is *mapped/drafted*, not a formally closed response:
+    showing a single “coverage 100%” while mandatory high-risk findings remain
+    misleads operators.  ``evidence_sufficient_rate`` here is a matrix-level
+    readiness proxy (formal response + valid body + no missing materials or
+    section conflict); asset-level proof sufficiency is evaluated separately by
+    the offline quality metrics and review checks.
+    """
     by_status: dict[str, int] = {}
     mandatory_total = 0
     mandatory_open = 0
+    section_mapped = 0
+    draft_covered = 0
+    formal_responded = 0
+    evidence_sufficient = 0
     for row in rows:
         status = row.get('response_status') or 'uncovered'
         by_status[status] = by_status.get(status, 0) + 1
+        if row.get('section_id'):
+            section_mapped += 1
+        if status in {'drafted', 'responded', 'waived'}:
+            draft_covered += 1
+        formal_valid = (
+            status == 'responded'
+            and not row.get('formal_body_problem')
+            and bool(row.get('section_has_body'))
+        )
+        if formal_valid:
+            formal_responded += 1
+        evidence_ready = (
+            formal_valid
+            and not (row.get('missing_materials') or [])
+            and not row.get('section_group_conflict')
+        )
+        if evidence_ready:
+            evidence_sufficient += 1
         if row.get('is_mandatory'):
             mandatory_total += 1
-            if status in {'uncovered', 'mapped', 'missing_material'}:
+            waiver_valid = False
+            if status == 'waived':
+                waiver_valid, _reasons = validate_waiver(item_view_from_row(row), row)
+            formally_closed = (
+                evidence_ready
+                or (status == 'waived' and bool(waiver_valid) and not row.get('section_group_conflict'))
+            )
+            if not formally_closed:
                 mandatory_open += 1
+    total = len(rows)
+
+    def _rate(count: int) -> float:
+        return round((count / total) if total else 1.0, 4)
+
+    legacy_open = sum(
+        1 for row in rows
+        if row.get('is_mandatory')
+        and (row.get('response_status') or 'uncovered') in {'uncovered', 'mapped', 'missing_material'}
+    )
     return {
-        'total': len(rows),
+        'total': total,
         'by_status': by_status,
         'mandatory_total': mandatory_total,
         'mandatory_open': mandatory_open,
+        'section_mapped_count': section_mapped,
+        'section_mapping_rate': _rate(section_mapped),
+        'draft_coverage_count': draft_covered,
+        'draft_coverage_rate': _rate(draft_covered),
+        'formal_response_count': formal_responded,
+        'formal_response_rate': _rate(formal_responded),
+        'evidence_sufficient_count': evidence_sufficient,
+        'evidence_sufficient_rate': _rate(evidence_sufficient),
+        # Legacy draft/mapping coverage kept for API compatibility; new UI
+        # surfaces consume the split rates above.
         'coverage_rate': round(
-            ((mandatory_total - mandatory_open) / mandatory_total) if mandatory_total else 1.0,
+            ((mandatory_total - legacy_open) / mandatory_total) if mandatory_total else 1.0,
             4,
         ),
     }

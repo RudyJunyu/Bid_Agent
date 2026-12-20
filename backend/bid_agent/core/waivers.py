@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from bid_agent.core.body_validity import formal_body_problem_label
+
 WAIVER_REASON_LABELS: dict[str, str] = {
     'not_waived': '状态不是已豁免',
     'non_waivable_mandatory_clause': '★实质性/资格/否决类条款不可豁免',
@@ -114,8 +116,12 @@ def validate_waiver(item: dict[str, Any], row: dict[str, Any]) -> tuple[bool, li
     confirmed_by = str(row.get('deviation_confirmed_by') or '').strip()
     if not (confirmed_by and str(row.get('deviation_confirmed_at') or '').strip()):
         reasons.append('missing_approval_record')
-    elif confirmed_by == str(row.get('updated_by') or '').strip():
-        reasons.append('approval_separate_from_editor')
+    else:
+        deviation_editor = str(
+            row.get('deviation_edited_by') or row.get('updated_by') or ''
+        ).strip()
+        if confirmed_by == deviation_editor:
+            reasons.append('approval_separate_from_editor')
     if len(''.join(str(row.get('deviation_description') or '').split())) < 4:
         reasons.append('missing_approval_basis')
     return (not reasons, reasons)
@@ -164,10 +170,41 @@ def require_star_responses(items: list[dict], rows: list[dict]) -> None:
 
 
 def star_response_pending(row: dict) -> bool:
+    formal_problem = row.get('formal_body_problem')
     return (
         row.get('response_status') != 'responded' or not row.get('section_has_body')
+        or bool(formal_problem)
         or bool(row.get('missing_materials') or row.get('section_group_conflict'))
     )
+
+
+def require_formal_response_bodies(items: list[dict], rows: list[dict]) -> None:
+    """Every ``responded`` row must point at substantive chapter prose.
+
+    This is the shared gate for review approval, the check stage and export
+    preflight: a seeded placeholder body cannot be marked as a formal response
+    and then slip through by accepting findings.  Mandatory clauses must also
+    have their own response block when the chapter has per-clause blocks.
+    """
+    by_id = {row.get('requirement_item_id'): row for row in rows}
+    problems: list[str] = []
+    for item in items:
+        if item.get('review_status') == 'rejected' or item.get('category') == 'scoring':
+            continue
+        row = by_id.get(item['id'])
+        if not row or str(row.get('response_status') or '') != 'responded':
+            continue
+        problem = row.get('formal_body_problem')
+        if problem is None and not row.get('section_has_body'):
+            problem = 'placeholder_body'
+        if problem:
+            title = item.get('title') or item['id']
+            problems.append(f'{title}（{formal_body_problem_label(problem)}）')
+    if problems:
+        raise ValueError(
+            f'{len(problems)} 条标记为正式响应的要求缺少实质性正文：'
+            + '；'.join(problems[:3])
+        )
 
 
 def is_star_requirement(item: dict) -> bool:

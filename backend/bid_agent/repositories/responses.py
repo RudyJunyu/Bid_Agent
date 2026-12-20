@@ -5,6 +5,10 @@ import json
 import re
 from typing import Any
 
+from bid_agent.core.body_validity import (
+    formal_body_problem,
+    has_substantive_content,
+)
 from bid_agent.core.identity import Principal
 from bid_agent.core.package_scope import (
     SCOPE_GENERAL,
@@ -125,11 +129,22 @@ def _detect_legacy_manual_fields(previous: dict, item: dict) -> set[str]:
 
 def _section_body_has_content(body: Any) -> bool:
     """One definition of “section has body” for matrix lists and single GET."""
-    visible = re.sub(r'<!--.*?-->', '', str(body or ''), flags=re.S)
-    return any(
-        line.strip() and not line.lstrip().startswith('#')
-        for line in visible.replace('【待补充】', '').splitlines()
-    )
+    return has_substantive_content(body)
+
+
+def _apply_body_validity(item: dict, body: Any) -> dict:
+    item['section_has_body'] = _section_body_has_content(body)
+    if item.get('section_id'):
+        item['formal_body_problem'] = formal_body_problem(
+            body,
+            requirement_id=item.get('requirement_item_id'),
+            requirement_title=item.get('requirement_title'),
+        )
+    elif str(item.get('response_status') or '') == 'responded':
+        item['formal_body_problem'] = 'missing_section'
+    else:
+        item['formal_body_problem'] = None
+    return item
 
 
 def public_row(row) -> dict:
@@ -282,11 +297,15 @@ def replace_matrix(
                 if deviation_status not in DEVIATION_STATUSES:
                     deviation_status = 'pending_review'
                 deviation_description = previous.get('deviation_description') or ''
+                deviation_edited_by = previous.get('deviation_edited_by')
+                deviation_edited_at = previous.get('deviation_edited_at')
                 deviation_confirmed_by = previous.get('deviation_confirmed_by')
                 deviation_confirmed_at = previous.get('deviation_confirmed_at')
             else:
                 deviation_status = 'pending_review'
                 deviation_description = ''
+                deviation_edited_by = None
+                deviation_edited_at = None
                 deviation_confirmed_by = None
                 deviation_confirmed_at = None
 
@@ -332,9 +351,10 @@ def replace_matrix(
                     id,project_id,bid_version_id,requirement_item_id,section_id,
                     response_status,is_mandatory,response_summary,missing_materials_json,
                     notes,deviation_status,deviation_description,
+                    deviation_edited_by,deviation_edited_at,
                     deviation_confirmed_by,deviation_confirmed_at,
                     manual_fields_json,created_by,created_at,updated_by,updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(bid_version_id, requirement_item_id) DO UPDATE SET
                      section_id=excluded.section_id,
                      response_status=excluded.response_status,
@@ -344,6 +364,8 @@ def replace_matrix(
                      notes=excluded.notes,
                      deviation_status=excluded.deviation_status,
                      deviation_description=excluded.deviation_description,
+                     deviation_edited_by=excluded.deviation_edited_by,
+                     deviation_edited_at=excluded.deviation_edited_at,
                      deviation_confirmed_by=excluded.deviation_confirmed_by,
                      deviation_confirmed_at=excluded.deviation_confirmed_at,
                      manual_fields_json=excluded.manual_fields_json,
@@ -362,6 +384,8 @@ def replace_matrix(
                     notes,
                     deviation_status,
                     deviation_description,
+                    deviation_edited_by,
+                    deviation_edited_at,
                     deviation_confirmed_by,
                     deviation_confirmed_at,
                     manual_fields_json,
@@ -518,7 +542,7 @@ def _shape_matrix_rows(rows) -> list[dict]:
             item.pop('requirement_source_refs_json') or '[]'
         )
         body = item.pop('section_body_markdown', None)
-        item['section_has_body'] = _section_body_has_content(body)
+        _apply_body_validity(item, body)
         result.append(_decorate_clause_trace(_decorate_section_link(item)))
     return result
 
@@ -778,7 +802,7 @@ def get_response(response_id: str, user: Principal) -> dict:
             item.pop('requirement_source_refs_json') or '[]'
         )
         body = item.pop('section_body_markdown', None)
-        item['section_has_body'] = _section_body_has_content(body)
+        _apply_body_validity(item, body)
         return _decorate_clause_trace(_decorate_section_link(item))
 
 
@@ -881,12 +905,39 @@ def update_response(
             next_section = None
         elif section_id is not None:
             section = conn.execute(
-                'SELECT id FROM bid_sections WHERE id=? AND bid_version_id=?',
+                'SELECT id, body_markdown FROM bid_sections WHERE id=? AND bid_version_id=?',
                 (section_id, row['bid_version_id']),
             ).fetchone()
             if not section:
                 raise ValueError('章节不属于当前标书版本')
             next_section = section_id
+        section_touched = clear_section or section_id is not None
+
+        next_section_body = None
+        if next_section:
+            body_row = conn.execute(
+                'SELECT body_markdown FROM bid_sections WHERE id=?', (next_section,),
+            ).fetchone()
+            next_section_body = body_row['body_markdown'] if body_row else None
+        if (
+            status == 'responded'
+            and not confirm_deviation
+            and (status_changed or section_touched)
+            and row.get('requirement_category') != 'scoring'
+        ):
+            if not next_section:
+                raise ValueError('正式响应需要关联包含实质性正文的响应章节，请先完善章节正文')
+            problem = formal_body_problem(
+                next_section_body,
+                requirement_id=row['requirement_item_id'],
+                requirement_title=row.get('requirement_title'),
+            )
+            if problem:
+                from bid_agent.core.body_validity import formal_body_problem_label
+                raise ValueError(
+                    '正式响应校验未通过：' + formal_body_problem_label(problem)
+                    + '；请先完善本章正文（不能使用占位正文），再标记为已响应'
+                )
 
         if missing_materials is not None:
             materials = json.dumps(missing_materials, ensure_ascii=False)
@@ -925,19 +976,25 @@ def update_response(
         )
         if deviation_changed:
             # 编辑偏离结论或说明只算重新提交，不等于审批通过；确认必须由另一人单独提交。
+            next_deviation_edited_by = user.id
+            next_deviation_edited_at = timestamp
             next_deviation_confirmed_by = None
             next_deviation_confirmed_at = None
         else:
+            next_deviation_edited_by = row.get('deviation_edited_by')
+            next_deviation_edited_at = row.get('deviation_edited_at')
             next_deviation_confirmed_by = row.get('deviation_confirmed_by')
             next_deviation_confirmed_at = row.get('deviation_confirmed_at')
         if confirm_deviation:
             if previous_deviation_status == 'pending_review':
                 raise ValueError('偏离状态仍为待审，不能确认偏离审批')
-            last_editor = str(row.get('updated_by') or '').strip()
+            last_editor = str(
+                row.get('deviation_edited_by') or row.get('updated_by') or ''
+            ).strip()
             if not last_editor:
-                raise ValueError('缺少最后修改人记录，无法确认偏离审批')
+                raise ValueError('缺少偏离编辑人记录，无法确认偏离审批')
             if last_editor == user.id:
-                raise ValueError('偏离审批人不能与最后修改人相同，请由另一名有权限人员确认')
+                raise ValueError('偏离审批人不能与最后修改人相同（偏离编辑人），请由另一名有权限人员确认')
             next_deviation_confirmed_by = user.id
             next_deviation_confirmed_at = timestamp
         next_updated_by = row['updated_by'] if confirm_deviation else user.id
@@ -976,6 +1033,8 @@ def update_response(
                 'missing_materials_json': materials,
                 'deviation_status': next_deviation_status,
                 'deviation_description': next_deviation_description,
+                'deviation_edited_by': next_deviation_edited_by,
+                'deviation_edited_at': next_deviation_edited_at,
                 'deviation_confirmed_by': next_deviation_confirmed_by,
                 'deviation_confirmed_at': next_deviation_confirmed_at,
                 'manual_fields_json': json.dumps(sorted(manual_fields), ensure_ascii=False),
@@ -1003,6 +1062,8 @@ def update_response(
                  notes=?,
                  deviation_status=?,
                  deviation_description=?,
+                 deviation_edited_by=?,
+                 deviation_edited_at=?,
                  deviation_confirmed_by=?,
                  deviation_confirmed_at=?,
                  is_mandatory=?,
@@ -1018,6 +1079,8 @@ def update_response(
                 next_notes,
                 next_deviation_status,
                 next_deviation_description,
+                next_deviation_edited_by,
+                next_deviation_edited_at,
                 next_deviation_confirmed_by,
                 next_deviation_confirmed_at,
                 next_mandatory,

@@ -12,6 +12,13 @@ from bid_agent.repositories.platform import ForbiddenError, NotFoundError, now, 
 from bid_agent.services import bid_sections, evidence_section, section_jobs
 
 USER = Principal('local', '__local__', True)
+_HUMAN_BODY = '人工编写的有效响应正文，覆盖本章响应要点与核实依据，可供正式审批。'
+
+
+def _save_section_body(client, section_id, body=_HUMAN_BODY):
+    saved = client.patch(f'/v1/bid-sections/{section_id}', json={'body_markdown': body})
+    assert saved.status_code == 200, saved.text
+    return body
 
 
 def _seed(client):
@@ -301,6 +308,7 @@ def test_batch_section_generation_skips_body_and_human_finalized(client):
     assert manual.status_code == 200, manual.text
     seeded = client.post(f'/v1/bid-sections/{qualification["id"]}/seed-placeholder', json={})
     assert seeded.status_code == 200, seeded.text
+    _save_section_body(client, commercial['id'])
 
     rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
     assert rebuild.status_code == 200, rebuild.text
@@ -350,7 +358,7 @@ def test_batch_section_generation_skips_body_and_human_finalized(client):
     refreshed_technical = next(item for item in refreshed['sections'] if item['id'] == technical['id'])
     assert refreshed_technical['body_markdown'] == '人工编写的技术方案正文，不得被默认覆盖。'
     refreshed_commercial = next(item for item in refreshed['sections'] if item['id'] == commercial['id'])
-    assert refreshed_commercial['body_markdown'] == ''
+    assert refreshed_commercial['body_markdown'] == _HUMAN_BODY
     refreshed_cover = next(item for item in refreshed['sections'] if item['id'] == cover['id'])
     assert '【待补充】' in refreshed_cover['body_markdown']
 
@@ -568,7 +576,7 @@ def test_sqlite_v10_migration_is_idempotent_and_backfills_history(tmp_path, monk
     init_database(path)
     init_platform_schema(path)
     with sqlite3.connect(path) as conn:
-        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 14
+        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 15
         conn.execute("INSERT INTO users VALUES('local','__local__','disabled',1,'2026-12-16')")
         conn.execute(
             "INSERT INTO projects(id,project_name,created_at,updated_at) VALUES('prj','旧项目','2026-12-16','2026-12-16')"
@@ -616,6 +624,7 @@ def test_postgres_alembic_heads_match_schema_revision():
     assert revisions['b08_0004'] == 'b08_0003'
     assert revisions['b08_0005'] == 'b08_0004'
     assert revisions['b08_0006'] == 'b08_0005'
+    assert revisions['b08_0007'] == 'b08_0006'
 
 
 def test_get_section_state_reads_body_and_version_in_one_statement(client, monkeypatch):
@@ -722,6 +731,8 @@ def test_batch_overwrite_allows_planned_human_finalized_but_blocks_new_ones(clie
     _project_id, _version_id, bid = _seed(client)
     commercial = _section(bid, 'commercial')
     cover = _section(bid, 'cover')
+    _save_section_body(client, commercial['id'])
+    _save_section_body(client, cover['id'], '人工编写的封面响应正文，已由业务人员确认。')
     rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
     assert rebuild.status_code == 200, rebuild.text
     row_a, row_b = rebuild.json()['rows'][:2]
@@ -778,12 +789,13 @@ def test_batch_overwrite_allows_planned_human_finalized_but_blocks_new_ones(clie
         item for item in refreshed['sections'] if item['id'] == cover['id']
     )['body_markdown']
     assert commercial_body.strip()
-    assert cover_body == ''
+    assert cover_body == '人工编写的封面响应正文，已由业务人员确认。'
 
 
 def test_batch_overwrite_invalidates_same_response_when_decision_changes(client):
     _project_id, _version_id, bid = _seed(client)
     commercial = _section(bid, 'commercial')
+    _save_section_body(client, commercial['id'])
     rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
     assert rebuild.status_code == 200, rebuild.text
     row = rebuild.json()['rows'][0]
@@ -829,12 +841,13 @@ def test_batch_overwrite_invalidates_same_response_when_decision_changes(client)
     assert result['summary'] == {'planned': 1, 'total': 1, 'generated': 0, 'skipped': 1, 'failed': 0}
     assert result['skipped'][0]['reason'] == 'response_changed'
     refreshed = client.get(f'/v1/bid-sections/{commercial["id"]}').json()
-    assert refreshed['body_markdown'] == ''
+    assert refreshed['body_markdown'] == _HUMAN_BODY
 
 
 def test_batch_overwrite_rechecks_same_response_changed_during_generation(client, monkeypatch):
     _project_id, _version_id, bid = _seed(client)
     commercial = _section(bid, 'commercial')
+    _save_section_body(client, commercial['id'])
     rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
     assert rebuild.status_code == 200, rebuild.text
     row = rebuild.json()['rows'][0]
@@ -868,19 +881,20 @@ def test_batch_overwrite_rechecks_same_response_changed_during_generation(client
     result = _run_job(job['id'])
     assert result['summary'] == {'planned': 1, 'total': 1, 'generated': 0, 'skipped': 1, 'failed': 0}
     assert result['skipped'][0]['reason'] == 'response_changed'
-    assert client.get(f'/v1/bid-sections/{commercial["id"]}').json()['body_markdown'] == ''
+    assert client.get(f'/v1/bid-sections/{commercial["id"]}').json()['body_markdown'] == _HUMAN_BODY
 
 
 @pytest.mark.parametrize(
     'change',
     [
         {'response_status': 'missing_material'},
-        {'clear_section': True},
+        {'response_status': 'mapped', 'clear_section': True},
     ],
 )
 def test_batch_overwrite_blocks_when_planned_response_leaves_terminal_scope(client, change):
     _project_id, _version_id, bid = _seed(client)
     commercial = _section(bid, 'commercial')
+    _save_section_body(client, commercial['id'])
     rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
     assert rebuild.status_code == 200, rebuild.text
     row = rebuild.json()['rows'][0]
@@ -915,14 +929,14 @@ def test_batch_overwrite_blocks_when_planned_response_leaves_terminal_scope(clie
     assert result['summary'] == {'planned': 1, 'total': 1, 'generated': 0, 'skipped': 1, 'failed': 0}
     expected_reason = 'response_unlinked' if change.get('clear_section') else 'response_changed'
     assert result['skipped'][0]['reason'] == expected_reason
-    assert client.get(f'/v1/bid-sections/{commercial["id"]}').json()['body_markdown'] == ''
+    assert client.get(f'/v1/bid-sections/{commercial["id"]}').json()['body_markdown'] == _HUMAN_BODY
 
 
 @pytest.mark.parametrize(
     'change',
     [
         {'response_status': 'missing_material'},
-        {'clear_section': True},
+        {'response_status': 'mapped', 'clear_section': True},
     ],
 )
 def test_batch_overwrite_rechecks_response_leaving_terminal_during_generation(
@@ -930,6 +944,7 @@ def test_batch_overwrite_rechecks_response_leaving_terminal_during_generation(
 ):
     _project_id, _version_id, bid = _seed(client)
     commercial = _section(bid, 'commercial')
+    _save_section_body(client, commercial['id'])
     rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
     assert rebuild.status_code == 200, rebuild.text
     row = rebuild.json()['rows'][0]
@@ -962,7 +977,7 @@ def test_batch_overwrite_rechecks_response_leaving_terminal_during_generation(
     assert result['summary'] == {'planned': 1, 'total': 1, 'generated': 0, 'skipped': 1, 'failed': 0}
     expected_reason = 'response_unlinked' if change.get('clear_section') else 'response_changed'
     assert result['skipped'][0]['reason'] == expected_reason
-    assert client.get(f'/v1/bid-sections/{commercial["id"]}').json()['body_markdown'] == ''
+    assert client.get(f'/v1/bid-sections/{commercial["id"]}').json()['body_markdown'] == _HUMAN_BODY
 
 
 def test_batch_overwrite_reports_new_linked_response_as_response_added(client):
@@ -1063,12 +1078,15 @@ def test_batch_generation_rechecks_human_finalized_before_and_during_chapter(cli
     _project_id, _version_id, bid = _seed(client)
     commercial = _section(bid, 'commercial')
     cover = _section(bid, 'cover')
+    _save_section_body(client, commercial['id'])
+    _save_section_body(client, cover['id'], '人工编写的封面响应正文，已由业务人员确认。')
     rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
     assert rebuild.status_code == 200, rebuild.text
     row = rebuild.json()['rows'][0]
 
     created = _start_batch(
-        client, bid['id'], body={'section_ids': [commercial['id'], cover['id']]},
+        client, bid['id'],
+        body={'scope': 'all', 'overwrite': True, 'section_ids': [commercial['id'], cover['id']]},
     )
     assert created.status_code == 202, created.text
     job = created.json()['job']
@@ -1108,10 +1126,10 @@ def test_batch_generation_rechecks_human_finalized_before_and_during_chapter(cli
     refreshed = client.get(f'/v1/bid-versions/{bid["id"]}').json()
     assert next(
         item for item in refreshed['sections'] if item['id'] == commercial['id']
-    )['body_markdown'] == ''
+    )['body_markdown'] == _HUMAN_BODY
     assert next(
         item for item in refreshed['sections'] if item['id'] == cover['id']
-    )['body_markdown'] == ''
+    )['body_markdown'] == '人工编写的封面响应正文，已由业务人员确认。'
 
 
 def test_batch_generation_idempotent_replay_after_completion(client):

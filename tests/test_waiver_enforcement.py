@@ -331,3 +331,121 @@ def test_unanswered_star_cannot_be_closed_by_review_or_force(client):
         ):
             result = client.post(url, json={**body, 'notes': '不能仅凭备注放行'})
             assert result.status_code == 400 and '★' in result.json()['detail'], result.text
+
+
+def _ensure_actor(user_id: str, username: str):
+    with transaction() as conn:
+        exists = conn.execute('SELECT 1 FROM users WHERE id=?', (user_id,)).fetchone()
+        if not exists:
+            conn.execute(
+                'INSERT INTO users(id,username,password_hash,is_admin,created_at) VALUES(?,?,?,1,?)',
+                (user_id, username, 'disabled', '2026-12-20'),
+            )
+    return Principal(user_id, username, True)
+
+
+def test_deviation_approval_survives_matrix_rebuild_and_notes_edits(client):
+    from bid_agent.services import response_matrix
+
+    _, _, bid_id, rows = _seed_matrix(client)
+    row = next(item for item in rows if item['requirement_title'] == '培训方案')
+    editor = _ensure_actor('u_editor', 'editor')
+    reviewer = _ensure_actor('u_reviewer', 'reviewer')
+
+    edited = response_repo.update_response(
+        row['id'], editor,
+        deviation_status='negative',
+        deviation_description='经评标组批准，该条偏离不响应并作豁免处理',
+    )
+    assert edited['deviation_edited_by'] == 'u_editor'
+    assert edited['deviation_edited_at']
+    confirmed = response_repo.update_response(row['id'], reviewer, confirm_deviation=True)
+    assert confirmed['deviation_confirmed_by'] == 'u_reviewer'
+    assert confirmed['deviation_edited_by'] == 'u_editor'
+    assert confirmed['updated_by'] == 'u_editor'
+
+    waived = response_repo.update_response(
+        row['id'], reviewer,
+        response_status='waived',
+        response_summary='经评标组批准，该条款偏离并豁免响应',
+    )
+    item = {
+        'id': row['requirement_item_id'], 'category': 'commercial',
+        'title': row['requirement_title'],
+        'normalized_value': row['requirement_value'],
+        'raw_text': row['requirement_raw_text'],
+        'source_refs': row.get('requirement_source_refs') or [],
+    }
+    assert validate_waiver(item, waived)[0] is True
+
+    # B rebuilds the matrix: ordinary operator (updated_by) changes, approval
+    # identity and validity must not.
+    rebuilt_by_reviewer = response_matrix.rebuild_matrix(bid_id, reviewer)
+    after_reviewer = next(
+        entry for entry in rebuilt_by_reviewer['rows'] if entry['id'] == row['id']
+    )
+    assert after_reviewer['deviation_edited_by'] == 'u_editor'
+    assert after_reviewer['deviation_confirmed_by'] == 'u_reviewer'
+    assert after_reviewer['updated_by'] == 'u_reviewer'
+    assert validate_waiver(item, after_reviewer)[0] is True
+
+    # Another ordinary operator edits only notes: still not a deviation edit.
+    noted = response_repo.update_response(
+        after_reviewer['id'], reviewer, notes='仅补充内部跟进备注，不改变偏离说明',
+    )
+    assert noted['deviation_edited_by'] == 'u_editor'
+    assert validate_waiver(item, noted)[0] is True
+
+    # A rebuilds the matrix again: still valid.
+    rebuilt_by_editor = response_matrix.rebuild_matrix(bid_id, editor)
+    after_editor = next(
+        entry for entry in rebuilt_by_editor['rows'] if entry['id'] == row['id']
+    )
+    assert after_editor['updated_by'] == 'u_editor'
+    assert after_editor['deviation_edited_by'] == 'u_editor'
+    assert validate_waiver(item, after_editor)[0] is True
+
+    # Editing the deviation text itself reopens approval.
+    reedited = response_repo.update_response(
+        row['id'], editor,
+        response_status='mapped',
+        deviation_status='positive',
+        deviation_description='正偏离：额外赠送一年培训服务',
+    )
+    assert reedited['deviation_edited_by'] == 'u_editor'
+    assert reedited['deviation_confirmed_by'] is None
+    assert reedited['deviation_confirmed_at'] is None
+
+
+def test_self_confirmation_blocked_after_other_user_rebuild_and_notes_edit(client):
+    from bid_agent.services import response_matrix
+
+    _, _, bid_id, rows = _seed_matrix(client)
+    row = next(item for item in rows if item['requirement_title'].startswith('★'))
+    editor = _ensure_actor('u_editor', 'editor')
+    reviewer = _ensure_actor('u_reviewer', 'reviewer')
+
+    edited = response_repo.update_response(
+        row['id'], editor,
+        deviation_status='negative',
+        deviation_description='负偏离说明：本条存在实质性偏离，需另行评估',
+    )
+    assert edited['deviation_edited_by'] == 'u_editor'
+    import pytest
+    with pytest.raises(ValueError, match='不能与最后修改人相同'):
+        response_repo.update_response(row['id'], editor, confirm_deviation=True)
+
+    response_matrix.rebuild_matrix(bid_id, reviewer)
+    response_repo.update_response(row['id'], reviewer, notes='普通备注更新')
+    # Despite updated_by switching to reviewer, editor identity is still editor.
+    with pytest.raises(ValueError, match='不能与最后修改人相同'):
+        response_repo.update_response(row['id'], editor, confirm_deviation=True)
+
+    # The reviewer remains allowed to confirm; rebuilding afterwards keeps it.
+    confirmed = response_repo.update_response(row['id'], reviewer, confirm_deviation=True)
+    assert confirmed['deviation_confirmed_by'] == 'u_reviewer'
+    assert confirmed['deviation_edited_by'] == 'u_editor'
+    rebuilt = response_matrix.rebuild_matrix(bid_id, editor)
+    kept = next(entry for entry in rebuilt['rows'] if entry['id'] == row['id'])
+    assert kept['deviation_edited_by'] == 'u_editor'
+    assert kept['deviation_confirmed_by'] == 'u_reviewer'

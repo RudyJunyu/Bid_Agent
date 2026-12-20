@@ -36,7 +36,7 @@ Bid_Agent/
 │   ├── generation/              # 目录与章节草稿
 │   ├── review/                  # 旧内容辅助审查
 │   ├── infrastructure/          # database／object_store／llm／docx_export／mineru
-│   ├── core/                    # settings／security／identity／model_config
+│   ├── core/                    # settings／security／identity／body_validity／model_config
 │   └── agents/                  # Plan-and-Solve 示例（未接入主业务链路）
 ├── deploy/
 │   ├── docker/                  # backend／frontend Dockerfile（DaoCloud 基础镜像）
@@ -53,7 +53,7 @@ Bid_Agent/
 └── .env.example
 ```
 
-**当前版本 0.3.0。** 已落地 B01–B06：Repository 拆分、原件对象存储与不可覆盖版本、任务表／outbox／数据库轮询 Worker、统一 `ParsedDocument`、登录与项目角色骨架、文档工作台。另有 B07 要求清单草案，以及阶段闸门／目录／章节版本与批量生成／矩阵／企业资产与附件解析／检索／成章／审查／导出骨架（见 [bid-pipeline](docs/implementation/bid-pipeline.md)）。评分表由 `services/scoring_table.py` 确定性解析，经 `services/scoring_requirements.py` 以 `field_key` 独立身份同步进要求抽取落库、目录规划、响应矩阵、评分覆盖与证据成章（多包同名带 `（第X包）` 展示后缀）；投标分析三视图在 `services/bid_analysis.py`（`api/routes/analysis.py` 只读接口），`compliance-v4` 含跨章节一致性检查。B08 已实现 PostgreSQL 运行、Alembic 基线 `b08_0001` 及增量 `b08_0002`／`b08_0003`／`b08_0004`／`b08_0005`／`b08_0006`、离线迁移与独立恢复验证；实际生产切流尚未执行。当前 SQLite 为 `platform_migrations` v14（对应 PostgreSQL `b08_0006`）。B16 仍需生产容量与恢复指标签字。主业务调用链：
+**当前版本 0.3.0。** 已落地 B01–B06：Repository 拆分、原件对象存储与不可覆盖版本、任务表／outbox／数据库轮询 Worker、统一 `ParsedDocument`、登录与项目角色骨架、文档工作台。另有 B07 要求清单草案，以及阶段闸门／目录／章节版本与批量生成／矩阵／企业资产与附件解析／检索／成章／审查／导出骨架（见 [bid-pipeline](docs/implementation/bid-pipeline.md)）。评分表由 `services/scoring_table.py` 确定性解析，经 `services/scoring_requirements.py` 以 `field_key` 独立身份同步进要求抽取落库、目录规划、响应矩阵、评分覆盖与证据成章（多包同名带 `（第X包）` 展示后缀）；投标分析三视图在 `services/bid_analysis.py`（`api/routes/analysis.py` 只读接口），`compliance-v4` 含跨章节一致性检查。B08 已实现 PostgreSQL 运行、Alembic 基线 `b08_0001` 及增量 `b08_0002`／`b08_0003`／`b08_0004`／`b08_0005`／`b08_0006`／`b08_0007`、离线迁移与独立恢复验证；实际生产切流尚未执行。当前 SQLite 为 `platform_migrations` v15（对应 PostgreSQL `b08_0007`）。B16 仍需生产容量与恢复指标签字。主业务调用链：
 
 `api/routes` → `services` → `repositories`／`infrastructure` → `db_connection` → SQLite WAL 或 PostgreSQL，与本地对象目录配合；`parse`／`requirement_refine`／`export`／`section_generation`／`asset_parse` 任务另经 `worker` 按数据库状态认领，分别进入 `parse_jobs`／`refine_jobs`／`export_jobs`／`section_jobs`／`asset_parse_jobs`。两代业务共享数据库选择，禁止新增绕开统一入口的 SQLite 直连（明确的离线盘点／迁移工具除外）。
 
@@ -84,6 +84,7 @@ PostgreSQL overlay 增加 postgres 与一次性 migrate；应用账号和 schema
 | 第四轮质量验收：GPT 复核七项确定性规则修复、新口径复算与全链路重跑（2026-12-20） | [第四轮质量验收](docs/evaluation/2026-12-20-round4-quality-acceptance.md) |
 | 第五轮离线验收（2026-12-20，审批阻断、按包建章与证据复算） | [第五轮离线验收](docs/evaluation/2026-12-20-round5-offline-acceptance.md) |
 | 第六轮复核修复（2026-12-20，评测口径、豁免两段确认、标题边界与隔离回放） | [第六轮复核修复](docs/evaluation/2026-12-20-round6-review-fixes.md) |
+| 第七轮复核修复（2026-12-20，统一正文有效性、偏离审批身份、量化否认识别、证据版本强绑定与矩阵统计） | [第七轮复核修复](docs/evaluation/2026-12-20-round7-review-fixes.md) |
 | 解析评测样例招标文件 | [docs/samples](docs/samples/README.md) |
 | 结构化入库目标表设计（后续） | [库表设计](docs/database/schema-design.md) |
 

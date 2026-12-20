@@ -171,28 +171,8 @@ def _has_effective_content(body: str) -> bool:
     if find_internal_markup_tokens(cleaned_markup):
         # Unclosed or malformed internal markup must not pass as body text.
         return False
-    raw = cleaned_markup.strip()
-    if not raw:
-        return False
-    lines: list[str] = []
-    for raw_line in raw.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith('```'):
-            continue
-        if line.startswith('#'):
-            # Heading-only lines do not count as drafted body content.
-            continue
-        if re.fullmatch(r'[-*_~\s|:]+', line):
-            continue
-        lines.append(line)
-    if not lines:
-        return False
-    cleaned = '\n'.join(lines).replace('【待补充】', '')
-    cleaned = re.sub(r'(?m)^\s*(?:[-*+•]|\d+[.)])\s+', '', cleaned)
-    cleaned = re.sub(r'[*_`~>#|]', '', cleaned)
-    cleaned = re.sub(r'\s+', '', cleaned)
-    cleaned = cleaned.strip('。，、；：-—()（）[]【】')
-    return bool(cleaned)
+    from bid_agent.core.body_validity import has_substantive_content
+    return has_substantive_content(cleaned_markup)
 
 
 def draft_section_with_llm(title: str, evidence: dict, llm) -> str:

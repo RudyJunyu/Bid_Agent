@@ -1645,7 +1645,21 @@ function renderMatrix() {
   }
   const summary = state.matrixSummary;
   if (summary) {
-    $("matrixInfo").textContent = `${state.selectedBidId} · 共 ${summary.total} 条 · 强制待闭环 ${summary.mandatory_open}/${summary.mandatory_total} · 覆盖 ${((summary.coverage_rate || 0) * 100).toFixed(0)}%`;
+    const percent = (value) => `${((Number(value) || 0) * 100).toFixed(1)}%`;
+    const openHighRisk = state.findings.filter(
+      (item) => item.decision_status === "open" && ["high", "critical"].includes(item.severity),
+    ).length;
+    const highRisk = state.reviewReadiness?.open_high_risk ?? openHighRisk;
+    $("matrixInfo").textContent = [
+      state.selectedBidId,
+      `共 ${summary.total} 条`,
+      `章节映射率 ${percent(summary.section_mapping_rate)}`,
+      `草稿覆盖率 ${percent(summary.draft_coverage_rate)}`,
+      `正式响应率 ${percent(summary.formal_response_rate)}`,
+      `证据充分率 ${percent(summary.evidence_sufficient_rate)}`,
+      `强制条款待闭环 ${summary.mandatory_open ?? 0}/${summary.mandatory_total ?? 0}`,
+      `高风险未处理 ${highRisk}`,
+    ].join(" · ");
   } else {
     $("matrixInfo").textContent = "尚未构建矩阵。通过目录闸门后点击「重建矩阵」。";
   }

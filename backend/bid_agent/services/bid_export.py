@@ -4,7 +4,12 @@ from __future__ import annotations
 import io
 
 from bid_agent.core.identity import Principal
-from bid_agent.core.waivers import require_star_responses, WAIVER_REASON_LABELS, collect_invalid_waivers
+from bid_agent.core.waivers import (
+    WAIVER_REASON_LABELS,
+    collect_invalid_waivers,
+    require_formal_response_bodies,
+    require_star_responses,
+)
 from bid_agent.infrastructure.docx_export import build_bid_docx, inspect_docx_structure
 from bid_agent.infrastructure.export_templates import TEMPLATE_VERSION, get_template, list_templates
 from bid_agent.infrastructure.object_store import object_store
@@ -65,6 +70,9 @@ def validate_export(
             f'响应矩阵存在 {len(invalid_waivers)} 条无效豁免，已阻断正式导出：{detail}'
         )
     require_star_responses(snapshot.get('requirements') or [], snapshot.get('responses') or [])
+    require_formal_response_bodies(
+        snapshot.get('requirements') or [], snapshot.get('responses') or [],
+    )
     if force_skip_gate:
         if not (user.is_admin or notes.strip()):
             raise ValueError('强制跳过检查闸门需要管理员身份或填写备注')

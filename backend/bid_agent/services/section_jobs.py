@@ -8,7 +8,7 @@ from bid_agent.repositories.platform import ConflictError
 from bid_agent.services import evidence_section
 from bid_agent.services.job_runtime import heartbeat, principal
 from bid_agent.services.parse_jobs import safe_error
-from bid_agent.services.response_matrix import _substantive_body
+from bid_agent.core.body_validity import has_substantive_content as _substantive_body
 
 KIND = 'section_generation'
 ACTIVE = {'queued', 'running', 'retry_wait', 'cancelling'}

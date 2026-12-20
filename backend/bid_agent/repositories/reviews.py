@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from bid_agent.core.identity import Principal
-from bid_agent.core.waivers import require_star_responses
+from bid_agent.core.waivers import require_formal_response_bodies, require_star_responses
 from bid_agent.repositories import audit
 from bid_agent.repositories.platform import NotFoundError, new_id, now, transaction
 from bid_agent.repositories.workspace import check_access
@@ -183,7 +183,9 @@ def _check_stars(conn, bid_id, user, *, document_id=None, requirement_id=None):
     items = requirements.list_for_version(version, user, extractor_version=extractor, conn=conn)
     if requirement_id:
         items = [item for item in items if item['id'] == requirement_id]
-    require_star_responses(items, responses.list_for_bid(bid_id, user, conn=conn) if bid_id else [])
+    rows = responses.list_for_bid(bid_id, user, conn=conn) if bid_id else []
+    require_star_responses(items, rows)
+    require_formal_response_bodies(items, rows)
 
 
 def check_project_stars(project_id: str, user: Principal) -> None:

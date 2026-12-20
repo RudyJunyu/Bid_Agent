@@ -2457,6 +2457,93 @@ def test_round5_stale_reference_overrides_matching_summary():
     assert not result['evidence_sufficient'] and not result['linked_asset_ids']
 
 
+def test_round7_quantities_bind_subject_and_reject_negation_restatement():
+    module = _load_script('eval_quality_metrics')
+    cases = [
+        ('响应≤2小时，修复≤6小时', '1小时响应，12小时修复', False),
+        ('响应≤2小时，修复≤6小时', '我方承诺响应1小时，修复4小时。', True),
+        ('2小时内修复', '招标要求2小时，实际承诺12小时', False),
+        ('2小时内修复', '我方承诺2小时内完成修复。', True),
+        ('质保不少于3年', '无法提供3年质保，实际承诺1年', False),
+        ('质保不少于3年', '我方承诺提供3年质保。', True),
+    ]
+    for requirement, reply, expected in cases:
+        assert module._clause_substance(requirement, reply) is expected, (requirement, reply)
+
+
+def test_round7_summary_and_body_references_check_their_own_timestamps():
+    module = _load_script('eval_quality_metrics')
+    clause = _clause_item('r', '★须提供厂家授权书', package='第1包', marker='★')
+    asset = _active_asset(
+        id='a', title='原厂授权书（甲厂）', latest_version={
+            'id': 'v2', 'version': 2, 'created_at': '2026-12-19T00:00:00+00:00',
+        },
+    )
+    response = {
+        'response_status': 'responded', 'section_id': 's1',
+        'missing_materials_json': '[]', 'response_summary': '可用资产：原厂授权书（甲厂）',
+    }
+    body = (
+        '<!-- evidence-bind requirement_id=r -->\n'
+        '我方已按招标要求提供厂家授权书并加盖公章。\n'
+    )
+    # Old summary (row 12-18) cannot borrow the chapter's later timestamp (12-20).
+    old_summary = module.evaluate_clause_evidence(
+        clause,
+        {**response, 'updated_at': '2026-12-18T00:00:00+00:00'},
+        {'id': 's1', 'body_markdown': body, 'updated_at': '2026-12-20T00:00:00+00:00'},
+        evidence_context={'as_of': '2026-12-20', 'assets': [asset]},
+    )
+    assert old_summary['evidence_reason'] == 'stale_asset_version'
+    assert not old_summary['evidence_sufficient']
+
+    # Old chapter body (section 12-18) cannot borrow the row's later timestamp.
+    body_with_title = body + '证明材料为原厂授权书（甲厂）。\n'
+    old_body = module.evaluate_clause_evidence(
+        clause,
+        {**response, 'response_summary': '', 'updated_at': '2026-12-20T00:00:00+00:00'},
+        {'id': 's1', 'body_markdown': body_with_title, 'updated_at': '2026-12-18T00:00:00+00:00'},
+        evidence_context={'as_of': '2026-12-20', 'assets': [asset]},
+    )
+    assert old_body['evidence_reason'] == 'stale_asset_version'
+    assert not old_body['evidence_sufficient']
+
+    # Both references current -> valid link.
+    current = module.evaluate_clause_evidence(
+        clause,
+        {**response, 'updated_at': '2026-12-20T00:00:00+00:00'},
+        {'id': 's1', 'body_markdown': body_with_title, 'updated_at': '2026-12-20T00:00:00+00:00'},
+        evidence_context={'as_of': '2026-12-20', 'assets': [asset]},
+    )
+    assert current['evidence_linked'] is True
+    assert current['evidence_sufficient'] is True
+
+
+def test_round7_versionless_marker_goes_to_manual_review():
+    module = _load_script('eval_quality_metrics')
+    asset = _active_asset(
+        id='a', title='原厂授权书（甲厂）', latest_version={
+            'id': 'v2', 'version': 2, 'created_at': '2026-12-19T00:00:00+00:00',
+        },
+    )
+    body = (
+        '### 1. ★须提供厂家授权书\n'
+        '<!-- evidence-bind requirement_id=r -->\n'
+        '<!-- evidence-asset requirement_id=r asset_id=a -->\n'
+        '我方已按招标要求提供厂家授权书并加盖公章。\n'
+    )
+    result = module.evaluate_clause_evidence(
+        {'id': 'r', 'title': '★须提供厂家授权书', 'package': '第1包'},
+        {'response_status': 'responded', 'section_id': 's1', 'missing_materials_json': '[]'},
+        {'id': 's1', 'body_markdown': body, 'updated_at': '2026-12-20T00:00:00+00:00'},
+        evidence_context={'as_of': '2026-12-20', 'assets': [asset]},
+    )
+    assert result['evidence_reason'] == 'marker_missing_asset_version'
+    assert result['manual_review'] is True
+    assert result['evidence_sufficient'] is False
+    assert result['linked_asset_ids'] == []
+
+
 def test_scoring_substance_ignores_score_points_and_detects_template_replies():
     module = _load_script('eval_quality_metrics')
     clause_text = '25分：提供质保承诺，质保期不少于3年。'

@@ -1282,7 +1282,9 @@ def test_sqlite_v14_migration_adds_content_hash_and_deviation_fields(tmp_path, m
         conn.execute('ALTER TABLE requirement_responses DROP COLUMN deviation_description')
         conn.execute('ALTER TABLE requirement_responses DROP COLUMN deviation_confirmed_by')
         conn.execute('ALTER TABLE requirement_responses DROP COLUMN deviation_confirmed_at')
-        conn.execute('DELETE FROM platform_migrations WHERE version IN (13, 14)')
+        conn.execute('ALTER TABLE requirement_responses DROP COLUMN deviation_edited_by')
+        conn.execute('ALTER TABLE requirement_responses DROP COLUMN deviation_edited_at')
+        conn.execute('DELETE FROM platform_migrations WHERE version IN (13, 14, 15)')
     init_platform_schema(path)
     init_platform_schema(path)
     with sqlite3.connect(path) as conn:
@@ -1298,9 +1300,10 @@ def test_sqlite_v14_migration_adds_content_hash_and_deviation_fields(tmp_path, m
         assert 'manual_fields_json' in response_columns
         assert 'review_note' in item_columns
         assert {'deviation_status', 'deviation_description', 'deviation_confirmed_by',
-                'deviation_confirmed_at'} <= response_columns
+                'deviation_confirmed_at', 'deviation_edited_by',
+                'deviation_edited_at'} <= response_columns
         assert 'content_hash' in run_columns
-        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 14
+        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 15
 
 
 def test_patch_legacy_response_after_v13_upgrade_without_matrix_rebuild(client):

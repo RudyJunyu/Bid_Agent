@@ -3,8 +3,23 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 
 from bid_agent.core.identity import Principal
+from bid_agent.core.package_scope import (
+    SCOPE_GENERAL,
+    SCOPE_UNKNOWN,
+    requirement_scope,
+    section_conflicts_scope,
+    section_scope_info,
+    section_scope_pending,
+)
+from bid_agent.core.waivers import (
+    collect_invalid_waivers,
+    item_view_from_row,
+    validate_waiver,
+    waiver_error_message,
+)
 from bid_agent.repositories import reviews
 from bid_agent.repositories.platform import ConflictError, NotFoundError, new_id, now, transaction
 from bid_agent.repositories.workspace import check_access
@@ -26,9 +41,9 @@ _AUTO_MISSING_PREFIXES = (
     '关联资产已过期不可用：',
     '企业资质／证明材料：',
     '业绩／合同证明：',
+    '待补证明材料：',
 )
 _AUTO_SUMMARY_PREFIXES = ('可用资产：',)
-_PACKAGE_RE = re.compile(r'第\s*([0-9一二三四五六七八九十百]+)\s*包')
 
 
 def _is_auto_missing_material(value: str) -> bool:
@@ -41,32 +56,33 @@ def _is_auto_summary(value: str) -> bool:
     return not text or any(text.startswith(prefix) for prefix in _AUTO_SUMMARY_PREFIXES)
 
 
-def _package_group(text: str | None) -> str:
-    match = _PACKAGE_RE.search(str(text or ''))
-    return f'第{match.group(1)}包' if match else ''
+def _scope_label(info: dict) -> str:
+    packages = ','.join(info.get('packages') or [])
+    if packages:
+        return packages
+    if info.get('scope') == SCOPE_GENERAL:
+        return '通用'
+    if info.get('scope') == SCOPE_UNKNOWN:
+        return '范围待确认'
+    return ''
 
 
-def _requirement_group(field_key: str | None, title: str | None) -> str:
-    raw = str(field_key or '')
-    if raw.startswith('score:'):
-        parts = raw.split(':', 2)
-        if len(parts) > 1:
-            group = re.sub(r'\s+', '', parts[1])
-            if group and group != 'default':
-                return group
-    return _package_group(title)
+def _section_scope_label(info: dict) -> str:
+    packages = ','.join(info.get('packages') or [])
+    if packages:
+        return packages
+    if info.get('scope') == SCOPE_GENERAL:
+        return '通用章节'
+    return '未识别作用域'
 
 
 def _section_group_conflict(record: dict) -> tuple[str, str, bool]:
-    requirement_group = _requirement_group(
-        record.get('requirement_field_key'), record.get('requirement_title'),
-    )
-    section_group = _package_group(record.get('section_title'))
-    return (
-        requirement_group,
-        section_group,
-        bool(requirement_group and section_group and requirement_group != section_group),
-    )
+    info = requirement_scope(record, prefix='requirement_')
+    requirement_group = _scope_label(info)
+    section_info = section_scope_info(record.get('section_title'))
+    section_group = _section_scope_label(section_info)
+    conflict = section_conflicts_scope(info, section_info)
+    return (requirement_group, section_group, conflict)
 
 
 def _parse_manual_fields(raw) -> set[str] | None:
@@ -107,6 +123,15 @@ def _detect_legacy_manual_fields(previous: dict, item: dict) -> set[str]:
     return fields
 
 
+def _section_body_has_content(body: Any) -> bool:
+    """One definition of “section has body” for matrix lists and single GET."""
+    visible = re.sub(r'<!--.*?-->', '', str(body or ''), flags=re.S)
+    return any(
+        line.strip() and not line.lstrip().startswith('#')
+        for line in visible.replace('【待补充】', '').splitlines()
+    )
+
+
 def public_row(row) -> dict:
     item = dict(row)
     item['is_mandatory'] = bool(item.get('is_mandatory'))
@@ -130,7 +155,11 @@ def _decorate_section_link(item: dict) -> dict:
         source = 'legacy'
     else:
         source = None
+    scope_info = requirement_scope(item, prefix='requirement_')
+    section_info = section_scope_info(item.get('section_title'))
     requirement_group, section_group, conflict = _section_group_conflict(item)
+    pending_scope = bool(scope_info.get('pending'))
+    scope_pending = bool(item.get('section_title')) and section_scope_pending(scope_info, section_info)
     if conflict:
         warning = (
             f'章节「{item.get("section_title") or ""}」属于{section_group}，'
@@ -140,10 +169,23 @@ def _decorate_section_link(item: dict) -> dict:
             warning += '，已保留人工指定章节，请核对'
         else:
             warning += '，请核对章节映射'
+    elif pending_scope:
+        warning = '条款包号范围未确定，已保留待人工确认，请核对章节映射'
+    elif scope_pending:
+        warning = (
+            f'章节「{item.get("section_title") or ""}」未识别出包号作用域，'
+            '不能自动视为公共章节，请人工确认适用范围'
+        )
     else:
         warning = ''
     item['section_link_source'] = source
     item['section_group_conflict'] = conflict
+    item['section_link_pending_scope'] = pending_scope
+    item['section_link_scope_pending'] = scope_pending
+    item['requirement_scope'] = scope_info.get('scope')
+    item['requirement_scope_packages'] = list(scope_info.get('packages') or [])
+    item['section_scope'] = section_info.get('scope')
+    item['section_scope_packages'] = list(section_info.get('packages') or [])
     item['section_link_warning'] = warning
     return item
 
@@ -195,11 +237,16 @@ def replace_matrix(
                 parsed_manual = _parse_manual_fields(previous.get('manual_fields_json'))
                 if parsed_manual is None:
                     manual_fields = _detect_legacy_manual_fields(previous, item)
-                    if item.get('section_link_source') == 'legacy':
-                        # Keep the pre-tracking link protected on later rebuilds.
-                        manual_fields.add('section_id')
                 else:
-                    manual_fields = parsed_manual
+                    manual_fields = set(parsed_manual)
+            if previous is not None and item.get('section_link_source') == 'legacy':
+                # The matrix service kept an untouched historical link because
+                # no scope-compatible automatic target exists (for example a
+                # package clause in an untagged legacy chapter).  Protect that
+                # preserved link explicitly on later rebuilds; older rows stored
+                # ``manual_fields_json='[]'`` and previously stayed ``auto``
+                # forever, which made evidence generation reject them.
+                manual_fields.add('section_id')
 
             if previous is not None and 'response_status' in manual_fields:
                 response_status = previous['response_status']
@@ -439,6 +486,30 @@ def _has_manual_response(row: dict) -> bool:
     return False
 
 
+def _decorate_clause_trace(item: dict) -> dict:
+    """Expose clause provenance (marker/package/line/offset) on matrix rows."""
+    refs = item.get('requirement_source_refs') or []
+    ref = next(
+        (
+            entry for entry in refs
+            if isinstance(entry, dict)
+            and (
+                entry.get('marker')
+                or entry.get('line') is not None
+                or entry.get('offset') is not None
+                or entry.get('package')
+            )
+        ),
+        refs[0] if refs and isinstance(refs[0], dict) else {},
+    )
+    item['requirement_marker'] = ref.get('marker')
+    item['requirement_package'] = ref.get('package')
+    item['requirement_package_candidates'] = list(ref.get('package_candidates') or [])
+    item['requirement_source_line'] = ref.get('line')
+    item['requirement_source_offset'] = ref.get('offset')
+    return item
+
+
 def _shape_matrix_rows(rows) -> list[dict]:
     result = []
     for row in rows:
@@ -447,8 +518,8 @@ def _shape_matrix_rows(rows) -> list[dict]:
             item.pop('requirement_source_refs_json') or '[]'
         )
         body = item.pop('section_body_markdown', None)
-        item['section_has_body'] = bool(str(body or '').strip())
-        result.append(_decorate_section_link(item))
+        item['section_has_body'] = _section_body_has_content(body)
+        result.append(_decorate_clause_trace(_decorate_section_link(item)))
     return result
 
 
@@ -490,6 +561,34 @@ def list_for_bid(bid_version_id: str, user: Principal, *, conn=None) -> list[dic
         return _list_for_bid_conn(conn, bid_version_id, user)
     with transaction() as conn:
         return _list_for_bid_conn(conn, bid_version_id, user)
+
+
+def invalid_waiver_rows_for_project(project_id: str) -> list[dict]:
+    """Waived rows of the project's latest bid version that fail waiver rules."""
+    with transaction() as conn:
+        bid = conn.execute(
+            'SELECT id FROM bid_versions WHERE project_id=? '
+            'ORDER BY created_at DESC, id DESC LIMIT 1',
+            (project_id,),
+        ).fetchone()
+        if not bid:
+            return []
+        rows = conn.execute(
+            f'''{MATRIX_ROW_SELECT}
+                WHERE rr.bid_version_id=? AND rr.response_status='waived'
+                ORDER BY rr.is_mandatory DESC, ri.category, ri.created_at''',
+            (bid['id'],),
+        ).fetchall()
+        shaped = _shape_matrix_rows(rows)
+    return [
+        {
+            'id': entry['id'],
+            'title': entry['title'],
+            'reasons': entry['reasons'],
+            'bid_version_id': bid['id'],
+        }
+        for entry in collect_invalid_waivers(shaped)
+    ]
 
 
 def normalize_section_title(value: str | None) -> str:
@@ -679,8 +778,8 @@ def get_response(response_id: str, user: Principal) -> dict:
             item.pop('requirement_source_refs_json') or '[]'
         )
         body = item.pop('section_body_markdown', None)
-        item['section_has_body'] = bool(str(body or '').strip())
-        return _decorate_section_link(item)
+        item['section_has_body'] = _section_body_has_content(body)
+        return _decorate_clause_trace(_decorate_section_link(item))
 
 
 def update_response(
@@ -699,12 +798,27 @@ def update_response(
     derived_status: str | None = None,
     derived_missing_materials: list[str] | None = None,
     expected_updated_at: str | None = None,
+    confirm_deviation: bool = False,
 ) -> dict:
     timestamp = now()
+    edit_requested = (
+        any(value is not None for value in (
+            response_status, section_id, response_summary, missing_materials, notes,
+            deviation_status, deviation_description, is_mandatory,
+            derived_status, derived_missing_materials,
+        ))
+        or bool(clear_section)
+    )
+    if confirm_deviation and edit_requested:
+        raise ValueError('偏离审批确认必须单独提交，不能同时修改其他字段')
     with transaction(immediate=True) as conn:
         row = conn.execute(
             '''SELECT rr.*, ri.field_key AS requirement_field_key,
-                      ri.title AS requirement_title, bs.title AS section_title
+                      ri.title AS requirement_title, bs.title AS section_title,
+                      ri.category AS requirement_category,
+                      ri.raw_text AS requirement_raw_text,
+                      ri.normalized_value AS requirement_value,
+                      ri.source_refs_json AS requirement_source_refs_json
                FROM requirement_responses rr
                JOIN requirement_items ri ON ri.id=rr.requirement_item_id
                LEFT JOIN bid_sections bs ON bs.id=rr.section_id
@@ -810,15 +924,23 @@ def update_response(
             or next_deviation_description != previous_deviation_description
         )
         if deviation_changed:
-            if next_deviation_status == 'pending_review':
-                next_deviation_confirmed_by = None
-                next_deviation_confirmed_at = None
-            else:
-                next_deviation_confirmed_by = user.id
-                next_deviation_confirmed_at = timestamp
+            # 编辑偏离结论或说明只算重新提交，不等于审批通过；确认必须由另一人单独提交。
+            next_deviation_confirmed_by = None
+            next_deviation_confirmed_at = None
         else:
             next_deviation_confirmed_by = row.get('deviation_confirmed_by')
             next_deviation_confirmed_at = row.get('deviation_confirmed_at')
+        if confirm_deviation:
+            if previous_deviation_status == 'pending_review':
+                raise ValueError('偏离状态仍为待审，不能确认偏离审批')
+            last_editor = str(row.get('updated_by') or '').strip()
+            if not last_editor:
+                raise ValueError('缺少最后修改人记录，无法确认偏离审批')
+            if last_editor == user.id:
+                raise ValueError('偏离审批人不能与最后修改人相同，请由另一名有权限人员确认')
+            next_deviation_confirmed_by = user.id
+            next_deviation_confirmed_at = timestamp
+        next_updated_by = row['updated_by'] if confirm_deviation else user.id
         changed_fields = _changed_response_fields(
             row,
             {
@@ -832,6 +954,46 @@ def update_response(
                 'deviation_description': next_deviation_description,
             },
         )
+        if confirm_deviation or (
+            (row.get('deviation_confirmed_by') or row.get('deviation_confirmed_at'))
+            and not (next_deviation_confirmed_by and next_deviation_confirmed_at)
+        ):
+            changed_fields.append('deviation_confirmed_by')
+        waiver_touched = bool(
+            status_changed
+            or response_summary is not None
+            or notes is not None
+            or deviation_status is not None
+            or deviation_description is not None
+            or confirm_deviation
+        )
+        if status == 'waived' and waiver_touched:
+            prospective = {
+                **row,
+                'response_status': status,
+                'response_summary': next_summary,
+                'notes': next_notes,
+                'missing_materials_json': materials,
+                'deviation_status': next_deviation_status,
+                'deviation_description': next_deviation_description,
+                'deviation_confirmed_by': next_deviation_confirmed_by,
+                'deviation_confirmed_at': next_deviation_confirmed_at,
+                'manual_fields_json': json.dumps(sorted(manual_fields), ensure_ascii=False),
+                'updated_by': next_updated_by,
+                'updated_at': timestamp,
+            }
+            item_row = dict(row)
+            raw_refs = row.get('requirement_source_refs_json')
+            if raw_refs:
+                try:
+                    item_row['requirement_source_refs'] = json.loads(raw_refs)
+                except (TypeError, ValueError):
+                    item_row['requirement_source_refs'] = []
+            waiver_valid, waiver_reasons = validate_waiver(
+                item_view_from_row(item_row), prospective,
+            )
+            if not waiver_valid:
+                raise ValueError(waiver_error_message(waiver_reasons))
         conn.execute(
             '''UPDATE requirement_responses SET
                  response_status=?,
@@ -860,7 +1022,7 @@ def update_response(
                 next_deviation_confirmed_at,
                 next_mandatory,
                 json.dumps(sorted(manual_fields), ensure_ascii=False),
-                user.id,
+                next_updated_by,
                 timestamp,
                 response_id,
             ),

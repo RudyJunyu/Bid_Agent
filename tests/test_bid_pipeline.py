@@ -7,6 +7,7 @@ from docx import Document
 from bid_agent.core.identity import Principal
 from bid_agent.infrastructure.object_store import object_store
 from bid_agent.repositories import requirements as requirement_repo
+from bid_agent.repositories import responses as response_repo
 
 
 def _seed_project_with_version(client):
@@ -91,6 +92,21 @@ def _execute_export(response):
     return jobs.get_result(job['id'], Principal('local', '__local__', True))
 
 
+def _confirm_star(client, bid_id):
+    sections = client.get(f'/v1/bid-versions/{bid_id}').json()['sections']
+    section = next(s for s in sections if s['section_key'] == 'technical')
+    if not section.get('body_markdown'):
+        saved = client.patch(f'/v1/bid-sections/{section["id"]}', json={'body_markdown': '故障响应时间不超过2小时。'})
+        assert saved.status_code == 200
+    rows = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild').json()['rows']
+    star = next(r for r in rows if r['requirement_title'].startswith('★'))
+    confirmed = client.patch(
+        f'/v1/requirement-responses/{star["id"]}',
+        json={'section_id': section['id'], 'response_status': 'responded', 'missing_materials': []},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+
+
 def test_export_requires_approval_for_the_bid_version(client):
     project_id, version_id = _seed_project_with_version(client)
     client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
@@ -98,6 +114,7 @@ def test_export_requires_approval_for_the_bid_version(client):
         f'/v1/projects/{project_id}/outline/from-requirements',
         json={'document_version_id': version_id},
     ).json()['bid_version']['id']
+    _confirm_star(client, bid_id)
     forced = client.post(
         f'/v1/projects/{project_id}/stages/check',
         json={'status': 'passed', 'force_skip_high_risk': True, 'notes': '没有审查任务时强制通过闸门'},
@@ -234,7 +251,7 @@ def test_full_pipeline_outline_review_export(client):
     saved = client.patch(
         f'/v1/bid-sections/{target["id"]}',
         json={
-            'body_markdown': '技术方案完整性响应：提供运维值班与应急预案。【验收锚点-章节正文】',
+            'body_markdown': '技术方案完整性响应：提供运维值班与应急预案。故障响应时间不超过2小时。【验收锚点-章节正文】',
             'mark_generate_gate': True,
         },
     )
@@ -263,7 +280,8 @@ def test_full_pipeline_outline_review_export(client):
     )
     patched = client.patch(
         f'/v1/requirement-responses/{matrix_row["id"]}',
-        json={'response_status': 'responded', 'response_summary': '已在技术章节响应'},
+        json={'response_status': 'responded', 'response_summary': '已在技术章节响应',
+              'section_id': target['id'], 'missing_materials': []},
     )
     assert patched.status_code == 200, patched.text
     assert patched.json()['row']['response_status'] == 'responded'
@@ -380,7 +398,7 @@ def test_high_risk_decision_requires_notes_and_blocks_check(client):
         f'/v1/projects/{project_id}/stages/check',
         json={'status': 'passed', 'force_skip_high_risk': True, 'notes': '业务签字强制通过'},
     )
-    assert forced.status_code == 200, forced.text
+    assert forced.status_code == 400 and '★' in forced.json()['detail']
 
 
 def test_response_matrix_preserves_manual_status(client):
@@ -392,14 +410,15 @@ def test_response_matrix_preserves_manual_status(client):
     ).json()['bid_version']['id']
     first = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild').json()
     row_id = first['rows'][0]['id']
-    client.patch(
+    patched = client.patch(
         f'/v1/requirement-responses/{row_id}',
-        json={'response_status': 'waived', 'notes': '业务确认豁免', 'response_summary': '豁免说明'},
+        json={'response_status': 'responded', 'notes': '业务确认响应', 'response_summary': '响应说明'},
     )
+    assert patched.status_code == 200, patched.text
     second = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild').json()
     kept = next(item for item in second['rows'] if item['id'] == row_id)
-    assert kept['response_status'] == 'waived'
-    assert '豁免' in (kept['response_summary'] or kept['notes'] or '')
+    assert kept['response_status'] == 'responded'
+    assert '响应' in (kept['response_summary'] or kept['notes'] or '')
 
 
 def test_section_seed_placeholder_and_reject_overwrite(client):
@@ -448,7 +467,7 @@ def test_section_edit_revokes_approval_and_blocks_export(client):
         item for item in outline.json()['bid_version']['sections']
         if item['section_key'] == 'technical'
     )
-    original = '技术方案完整性响应：提供运维值班与应急预案。【批准绑定-原文】'
+    original = '技术方案完整性响应：提供运维值班与应急预案。故障响应时间不超过2小时。【批准绑定-原文】'
     saved = client.patch(
         f'/v1/bid-sections/{section["id"]}',
         json={'body_markdown': original},
@@ -457,6 +476,7 @@ def test_section_edit_revokes_approval_and_blocks_export(client):
     assert saved.json()['approvals_revoked'] == 0
 
     client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    _confirm_star(client, bid_id)
     review = client.post(
         f'/v1/projects/{project_id}/review-runs',
         json={'bid_version_id': bid_id, 'document_version_id': version_id, 'use_llm': False},
@@ -583,7 +603,7 @@ def test_response_matrix_change_revokes_approval_and_blocks_export(client):
     )
     assert client.patch(
         f'/v1/bid-sections/{section["id"]}',
-        json={'body_markdown': '技术方案完整性响应：提供运维值班与应急预案。【矩阵审批绑定】'},
+        json={'body_markdown': '技术方案完整性响应：提供运维值班与应急预案。故障响应时间不超过2小时。【矩阵审批绑定】'},
     ).status_code == 200
     matrix = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
     assert matrix.status_code == 200, matrix.text
@@ -592,7 +612,8 @@ def test_response_matrix_change_revokes_approval_and_blocks_export(client):
     )
     patched = client.patch(
         f'/v1/requirement-responses/{row["id"]}',
-        json={'response_status': 'responded', 'response_summary': '已在技术章节响应'},
+        json={'response_status': 'responded', 'response_summary': '已在技术章节响应',
+              'section_id': section['id'], 'missing_materials': []},
     )
     assert patched.status_code == 200, patched.text
 
@@ -637,7 +658,13 @@ def test_response_matrix_change_revokes_approval_and_blocks_export(client):
         json={'bid_version_id': bid_id},
     )
     assert blocked.status_code == 400
-    assert '批准' in blocked.json()['detail'] or '闸门' in blocked.json()['detail']
+    assert '★' in blocked.json()['detail']
+    rejected = client.post(
+        f'/v1/review-runs/{run_id}/approve',
+        json={'approval_status': 'approved', 'notes': '仍缺正式响应'},
+    )
+    assert rejected.status_code == 400 and '★' in rejected.json()['detail']
+    _confirm_star(client, bid_id)
 
     # 重新批准并通过检查闸门后，矩阵重建带来的新增行同样使审批失效。
     client.post(
@@ -756,11 +783,12 @@ def _prepare_approved_bid(client):
     )
     saved = client.patch(
         f'/v1/bid-sections/{section["id"]}',
-        json={'body_markdown': '## 技术方案\n**响应正文**，提供运维值班。'},
+        json={'body_markdown': '## 技术方案\n**响应正文**，提供运维值班。故障响应时间不超过2小时。'},
     )
     assert saved.status_code == 200, saved.text
     matrix = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
     assert matrix.status_code == 200, matrix.text
+    _confirm_star(client, bid_id)
     review = client.post(
         f'/v1/projects/{project_id}/review-runs',
         json={'bid_version_id': bid_id, 'document_version_id': version_id, 'use_llm': False},
@@ -893,8 +921,18 @@ def test_deviation_status_is_independent_and_matrix_change_revokes_approval(clie
     assert changed_row['response_status'] == 'responded'
     assert changed_row['deviation_status'] == 'negative'
     assert changed_row['deviation_description'] == '交付周期晚5个工作日，负偏离'
-    assert changed_row['deviation_confirmed_by']
     assert changed_row['notes'] == '内部备注：成本未核算'
+    # 编辑偏离结论不会自动变成已审批，必须由另一名有权限人员单独确认。
+    assert changed_row['deviation_confirmed_by'] is None
+    confirmed_row = response_repo.update_response(
+        row['id'],
+        Principal('u_reviewer', 'reviewer', True),
+        confirm_deviation=True,
+        expected_updated_at=changed_row['updated_at'],
+    )
+    assert confirmed_row['deviation_confirmed_by'] == 'u_reviewer'
+    assert confirmed_row['updated_by'] == changed_row['updated_by']
+    changed_row = confirmed_row
     assert client.get(f'/v1/review-runs/{run_id}').json()['approval_status'] == 'pending'
     assert client.post(
         f'/v1/projects/{project_id}/export-jobs',

@@ -20,6 +20,7 @@ class ResponsePatchBody(BaseModel):
     deviation_status: str | None = Field(default=None, max_length=32)
     deviation_description: str | None = Field(default=None, max_length=2000)
     is_mandatory: bool | None = None
+    confirm_deviation: bool = False
     expected_updated_at: str | None = Field(default=None, max_length=64)
 
 
@@ -68,6 +69,7 @@ def patch_response(
             deviation_status=body.deviation_status,
             deviation_description=body.deviation_description,
             is_mandatory=body.is_mandatory,
+            confirm_deviation=body.confirm_deviation,
             expected_updated_at=body.expected_updated_at,
         )
     except ConflictError:

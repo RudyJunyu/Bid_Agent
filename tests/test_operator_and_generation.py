@@ -18,6 +18,22 @@ def test_scrub_replaces_facts_missing_from_evidence():
     assert '80万元' not in prose
 
 
+def test_scrub_does_not_replace_ordinary_role_wording_with_placeholder():
+    corpus = '证书编号：已备案-1'
+    for text, kept in [
+        ('联系人电话：13800138000', '联系人电话'),
+        ('联系人方式', '联系人方式'),
+        ('联系人信息', '联系人信息'),
+        ('项目经理协调处理', '项目经理协调处理'),
+        ('项目负责人应处置', '项目负责人应处置'),
+    ]:
+        cleaned = scrub_unsupported_facts(text, corpus)
+        assert kept in cleaned, (text, cleaned)
+    named = scrub_unsupported_facts('项目经理：李四', corpus)
+    assert '李四' not in named
+    assert '项目经理：【待补充】' == named
+
+
 def test_operator_defaults_and_choices(tmp_path, monkeypatch):
     monkeypatch.setattr(operator_settings, '_OVERRIDE', tmp_path / 'operator_settings.json')
     loaded = operator_settings.load()

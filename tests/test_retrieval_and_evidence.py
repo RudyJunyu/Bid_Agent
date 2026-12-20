@@ -253,6 +253,114 @@ def test_draft_section_with_llm_rejects_empty_or_markup_only_output(model_output
         )
 
 
+def test_compose_clause_blocks_missing_proof_material_and_marks_draft():
+    from bid_agent.services import evidence_section
+
+    body = evidence_section._compose_markdown(
+        title='技术响应与实施方案',
+        evidence={
+            'items': [{
+                'id': 'req_clause_1',
+                'title': '★设备具有离线借还书功能投标文件中提供软件著作权登记证书扫描件',
+                'value': '★设备具有离线借还书功能，投标文件中提供软件著作权登记证书扫描件。',
+                'category': 'technical',
+                'response_status': 'drafted',
+                'quotes': [{'quote': '★设备具有离线借还书功能，投标文件中提供软件著作权登记证书扫描件。', 'page': 3}],
+                'scope': {'scope': 'single', 'packages': ['第2包'], 'package_label': '第2包'},
+            }],
+            'assets': [{'id': 'a_tpl', 'title': '运维服务方案模板素材', 'category': 'template'}],
+        },
+    )
+    assert '第2包' in body
+    assert '待补材料**：软件著作权登记证书' in body
+    assert '草稿（待人工核对确认）' in body
+    assert '已响应（人工确认）' not in body
+    assert '【待补充】' not in body
+
+
+def test_compose_clause_links_material_asset_without_claiming_confirmed():
+    from bid_agent.services import evidence_section
+
+    body = evidence_section._compose_markdown(
+        title='资格证明文件',
+        evidence={
+            'items': [{
+                'title': '★具备质量管理体系认证证书',
+                'value': '投标人须提供有效的质量管理体系认证证书。',
+                'category': 'qualification',
+                'response_status': 'drafted',
+                'quotes': [{'quote': '投标人须提供有效的质量管理体系认证证书。', 'page': 1}],
+                'scope': {'scope': 'unknown', 'packages': [], 'pending': True},
+            }],
+            'assets': [{
+                'id': 'a_iso',
+                'title': 'ISO9001 质量管理体系认证证书',
+                'category': 'qualification',
+                'certificate_no': 'CN-ASSET-2026-0088',
+                'expires_on': '2028-12-31',
+                'latest_version': {'version': 1},
+                'evidence_quotes': [{
+                    'quote': '质量管理体系认证证书\n证书编号：CN-ASSET-2026-0088\n认证范围：政务云运维服务质量管理体系',
+                    'page': 1,
+                }],
+            }],
+        },
+    )
+    assert '包号未识别（待人工确认）' in body
+    assert '可关联材料（质量管理体系认证证书（ISO9001），需人工核对是否满足条款全部条件）' in body
+    assert '证书编号：CN-ASSET-2026-0088' in body
+    assert '附件 v1' in body
+    assert '草稿（待人工核对确认）' in body
+
+
+def test_required_material_rules_avoid_false_proof_demands():
+    from bid_agent.core.proof_materials import required_materials_for_text
+
+    assert required_materials_for_text('合同金额的10%的履约保证金') == []
+    assert required_materials_for_text('被吊销许可证或者执照的，其投标无效') == []
+    labels = [item['label'] for item in required_materials_for_text('投标文件中提供功能截图证明')]
+    assert labels == ['功能截图证明']
+
+
+def test_semantic_asset_matching_crosses_legacy_category_filter():
+    from bid_agent.services import enterprise_assets
+
+    usable = [
+        {
+            'id': 'a_iso', 'title': 'ISO9001 质量管理体系认证证书',
+            'category': 'qualification', 'usable': True, 'tags': ['ISO9001'],
+        },
+        {
+            'id': 'a_audit', 'title': '2024年度财务审计报告',
+            'category': 'financial', 'usable': True, 'tags': ['审计报告'],
+        },
+        {
+            'id': 'a_contract', 'title': '政务云平台运维服务项目合同（2024年）',
+            'category': 'performance', 'usable': True, 'tags': ['运维服务'],
+        },
+        {
+            'id': 'a_expired', 'title': '安全生产许可证（已过期）',
+            'category': 'qualification', 'usable': False, 'tags': ['安全生产'],
+        },
+    ]
+    iso = enterprise_assets.match_assets_for_requirement(
+        {'category': 'qualification', 'title': '具备质量管理体系认证', 'normalized_value': ''}, usable,
+    )
+    assert [item['id'] for item in iso] == ['a_iso']
+    audit = enterprise_assets.match_assets_for_requirement(
+        {'category': 'qualification', 'title': '提供财务审计报告', 'normalized_value': ''}, usable,
+    )
+    assert [item['id'] for item in audit] == ['a_audit']
+    performance = enterprise_assets.match_assets_for_requirement(
+        {'category': 'scoring', 'title': '业绩（第1包）', 'raw_text': '每提供一个得1分，提供合同扫描件'}, usable,
+    )
+    assert 'a_contract' in [item['id'] for item in performance]
+    expired = enterprise_assets.match_assets_for_requirement(
+        {'category': 'qualification', 'title': '安全生产许可证', 'normalized_value': ''}, usable,
+    )
+    assert expired == []
+
+
 def test_draft_section_with_llm_accepts_substantive_output():
     from bid_agent.services import evidence_section
 
@@ -264,3 +372,116 @@ def test_draft_section_with_llm_accepts_substantive_output():
         '技术方案', {'items': [], 'assets': []}, GoodLLM(),
     )
     assert '7×24 小时运维值班服务' in body
+
+
+def test_compose_clause_response_targets_quantified_and_standard_requirements():
+    from bid_agent.services import evidence_section
+
+    body = evidence_section._compose_markdown(
+        title='技术响应与实施方案',
+        evidence={
+            'items': [{
+                'title': '★设备平均无故障时间不低于14000小时且符合GB/T5080.7-1986标准投标文件中提供第三方检测机构出具的带有CNAS标识的检测报告',
+                'value': '★设备平均无故障时间不低于14000小时且符合GB/T5080.7-1986标准，投标文件中提供第三方检测机构出具的带有CNAS标识的检测报告。',
+                'category': 'technical',
+                'response_status': 'drafted',
+                'quotes': [{'quote': '★设备平均无故障时间不低于14000小时。', 'page': 6}],
+                'scope': {'scope': 'single', 'packages': ['第1包'], 'package_label': '第1包'},
+                'is_clause': True,
+            }],
+            'assets': [],
+        },
+    )
+    assert '14000小时' in body
+    assert '技术指标与检测响应' in body
+    assert 'GB/T5080.7-1986' in body
+    assert 'CNAS 或 CMA' in body
+    assert '响应安排' not in body
+    assert '检测项目应覆盖' not in body
+    assert '待补材料**：第三方检测报告（带CNAS或CMA标识）' in body
+    assert '草稿（待人工核对确认）' in body
+
+
+def test_scoring_scope_legacy_group_and_unscoped_section_allowed_but_clause_blocked():
+    from bid_agent.core.package_scope import requirement_scope, section_scope_info
+    from bid_agent.services.evidence_section import row_scope_allowed
+
+    legacy_score = requirement_scope({
+        'field_key': 'score:评分表1:f610114f34',
+        'title': '运维方案',
+        'category': 'scoring',
+    })
+    assert legacy_score['scope'] == 'unrestricted'
+    scoring_row = {
+        'requirement_field_key': 'score:第2包:abc',
+        'requirement_category': 'scoring',
+        'section_link_source': 'auto',
+    }
+    unscoped = section_scope_info('服务方案（5分）')
+    assert row_scope_allowed(scoring_row, unscoped) is True
+    clause_row = {
+        'requirement_field_key': 'clause:第1包:★:abc',
+        'requirement_category': 'technical',
+        'section_link_source': 'auto',
+    }
+    assert row_scope_allowed(clause_row, unscoped) is False
+    pkg2_scoring = section_scope_info('服务方案（第2包）')
+    pkg1_scoring_row = {
+        'requirement_field_key': 'score:第1包:abc',
+        'requirement_category': 'scoring',
+        'section_link_source': 'auto',
+    }
+    assert row_scope_allowed(pkg1_scoring_row, pkg2_scoring) is False
+
+
+def test_rebuild_protects_preserved_legacy_link_on_old_explicit_empty_manual_fields(client):
+    from bid_agent.repositories import responses as response_repo
+    from bid_agent.repositories.platform import transaction
+    from bid_agent.services import response_matrix
+
+    project_id, _version_id, bid = _seed(client)
+    user = Principal('local', '__local__', True)
+    technical = next(item for item in bid['sections'] if item['section_key'] == 'technical')
+    rows = response_repo.list_for_bid(bid['id'], user)
+    target = next(
+        row for row in rows
+        if row.get('requirement_item_id')
+        and row.get('requirement_category') != 'scoring'
+    )
+    # Simulate an older row whose link was preserved before provenance tracking
+    # existed and therefore stored an explicit empty manual_fields_json array.
+    with transaction(immediate=True) as conn:
+        conn.execute(
+            'UPDATE requirement_responses SET section_id=?, manual_fields_json=? '
+            'WHERE bid_version_id=? AND requirement_item_id=?',
+            (technical['id'], '[]', bid['id'], target['requirement_item_id']),
+        )
+    preserved = dict(target)
+    preserved.update({
+        'section_id': technical['id'],
+        'section_link_source': 'legacy',
+        'requirement_field_key': 'clause:第1包:★:legacy-demo',
+        'requirement_category': 'technical',
+    })
+    response_repo.replace_matrix(
+        project_id=project_id,
+        bid_version_id=bid['id'],
+        user=user,
+        rows=[preserved],
+    )
+    after = next(
+        row for row in response_repo.list_for_bid(bid['id'], user)
+        if row.get('requirement_item_id') == target['requirement_item_id']
+    )
+    assert after['section_id'] == technical['id']
+    assert 'section_id' in (after.get('manual_fields') or [])
+
+    # A second rebuild keeps the preserved link through the manual path instead
+    # of dropping it back to auto and shutting the clause out of generation.
+    rebuilt = response_matrix.rebuild_matrix(bid['id'], user)
+    again = next(
+        row for row in rebuilt['rows']
+        if row.get('requirement_item_id') == target['requirement_item_id']
+    )
+    assert again['section_id'] == technical['id']
+    assert again['section_link_source'] in {'manual', 'legacy'}

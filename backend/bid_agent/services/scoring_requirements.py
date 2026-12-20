@@ -17,7 +17,10 @@ from bid_agent.repositories import jobs, requirements as requirement_repo
 from bid_agent.services.score_coverage import format_score as _shared_format_score
 from bid_agent.services.scoring_table import scoring_items_from_blocks
 
-_GROUP_SUFFIX_RE = re.compile(r'（\s*第\s*[0-9一二三四五六七八九十]+\s*包\s*）$')
+_GROUP_SUFFIX_RE = re.compile(
+    r'[（(]\s*(?:第\s*[0-9零〇一二两三四五六七八九十百]+\s*(?:包|标段|标包|包件)'
+    r'|(?:包(?:件)?|标包|标段)\s*[0-9零〇一二两三四五六七八九十百]+)\s*[）)]$'
+)
 
 
 def load_parsed_blocks(document_version_id: str | None, user) -> list[dict]:

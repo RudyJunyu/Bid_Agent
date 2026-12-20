@@ -5,9 +5,17 @@ import math
 import re
 from typing import Any
 
-
-_PACKAGE_TEXT_RE = re.compile(r'第\s*([0-9一二三四五六七八九十百]+)\s*包')
-_PACKAGE_TITLE_RE = re.compile(r'[（(]\s*第\s*([0-9一二三四五六七八九十百]+)\s*包\s*[）)]')
+from bid_agent.core.package_scope import (
+    SCOPE_GENERAL,
+    SCOPE_MULTI,
+    SCOPE_SINGLE,
+    SCOPE_UNKNOWN,
+    parse_clause_field_key,
+    package_tokens,
+    requirement_scope,
+    section_allows_scope,
+    section_scope_info,
+)
 
 
 def parse_score_value(text: str | None) -> float | None:
@@ -50,21 +58,33 @@ def normalize_group(value: str | None) -> str:
 
 def group_from_field_key(field_key: str | None) -> str:
     raw = str(field_key or '')
+    if raw.startswith('clause:'):
+        info = parse_clause_field_key(raw)
+        if info.get('scope') == SCOPE_SINGLE and info.get('packages'):
+            return info['packages'][0]
+        # Multi-package / general / unknown clauses have no single group label;
+        # callers must use ``requirement_scope`` for structural comparisons.
+        return ''
     if not raw.startswith('score:'):
         return ''
     parts = raw.split(':', 2)
     if len(parts) < 2:
         return ''
     group = normalize_group(parts[1])
-    return '' if group in ('', 'default') else group
+    return '' if group in ('', 'default', 'general') else group
 
 
 def group_from_title(title: str | None) -> str:
-    raw = str(title or '')
-    match = _PACKAGE_TEXT_RE.search(raw) or _PACKAGE_TITLE_RE.search(raw)
-    if not match:
+    info = section_scope_info(title)
+    if info['scope'] == SCOPE_SINGLE and info['packages']:
+        return info['packages'][0]
+    if info['scope'] == SCOPE_MULTI and info['packages']:
+        return ','.join(info['packages'])
+    if info['scope'] == SCOPE_GENERAL:
+        return '通用'
+    if info['scope'] == SCOPE_UNKNOWN:
         return ''
-    return f'第{match.group(1)}包'
+    return ''
 
 
 def is_active_for_generation(record: dict) -> bool:
@@ -116,11 +136,30 @@ def scoring_matrix_from_requirements(items: list[dict]) -> list[dict]:
     return rows
 
 
+def clause_chapter(item: dict) -> tuple[str, str, str] | None:
+    """Stable target for a scoped clause, under its existing volume."""
+    if not str(item.get('field_key') or '').startswith('clause:') or not is_active_for_generation(item):
+        return None
+    info = requirement_scope(item)
+    if info['scope'] not in {SCOPE_SINGLE, SCOPE_MULTI, SCOPE_GENERAL}:
+        return None
+    packages = sorted(set(info['packages']))
+    group = '、'.join(packages) or '通用'
+    parent = {
+        'qualification': 'qualification', 'commercial': 'commercial', 'technical': 'technical',
+        'rejection': 'other',
+    }.get(item.get('category'), 'other')
+    suffix = {'qualification': '资格', 'commercial': '商务', 'technical': '技术', 'other': '合规'}[parent]
+    label = f'{group}{suffix}条款逐条响应' if packages else f'通用条款（{suffix}）逐条响应'
+    return parent, f'{parent}_clauses_{group}', label
+
+
 def build_aligned_outline(
     *,
     project_name: str,
     scoring_rows: list[dict],
     extra_sections: list[str] | None = None,
+    clause_items: list[dict] | None = None,
 ) -> dict[str, Any]:
     chapters = [
         {'id': 'cover', 'title': '封面与投标函', 'level': 1, 'children': []},
@@ -160,6 +199,9 @@ def build_aligned_outline(
             'group': group_from_field_key(row.get('field_key')) or group_from_title(row.get('item')),
             'score': score,
         }
+    targets = {target for item in clause_items or [] if (target := clause_chapter(item))}
+    for parent, key, title in sorted(targets):
+        by_id[parent]['children'].append({'id': key, 'title': title, 'level': 2, 'children': []})
     for title in extra_sections or []:
         if title and all(title not in chapter['title'] for chapter in chapters):
             chapters.append({
@@ -218,17 +260,19 @@ def compute_score_coverage(scoring_rows: list[dict], sections: list[dict]) -> di
     covered = 0
     for row in scoring_rows:
         item = str(row.get('item') or '')
-        row_group = normalize_group(
-            group_from_field_key(row.get('field_key')) or group_from_title(item)
-        )
+        row_scope = requirement_scope({
+            'field_key': row.get('field_key'),
+            'title': item,
+            'category': 'scoring',
+        })
         best_key = None
         best_score = 0.0
         tokens = _tokens(item)
         for section in sections:
             title = str(section.get('title') or '')
-            section_group = group_from_title(title)
-            # Never fuzzy-match scoring items across different bid packages.
-            if row_group and section_group and row_group != section_group:
+            # Never fuzzy-match scoring items across packages and never treat
+            # an unknown-scope section as public for a package-scoped item.
+            if not section_allows_scope(row_scope, section_scope_info(title)):
                 continue
             score = _overlap(tokens, _tokens(title))
             if item and item in title:
@@ -274,8 +318,8 @@ def _tokens(text: str) -> set[str]:
     raw = str(text or '')
     parts = re.findall(r'[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}', raw)
     tokens = {part.lower() for part in parts}
-    for match in _PACKAGE_TEXT_RE.finditer(raw):
-        tokens.add(f'package:{match.group(1)}')
+    for token in package_tokens(raw):
+        tokens.add(f'package:{token}')
     return tokens
 
 

@@ -5,6 +5,9 @@ import re
 from typing import Iterable
 
 from bid_agent.compliance.types import CheckContext, CheckFinding
+from bid_agent.core.waivers import (
+    is_star_requirement, item_view_from_row, star_response_pending, validate_waiver, waiver_error_message,
+)
 
 
 _PRICING_CONTEXT_EXCLUSIONS = (
@@ -222,13 +225,34 @@ def response_matrix_check(ctx: CheckContext) -> list[CheckFinding]:
     if not rows:
         return findings
     for row in rows:
-        if not row.get('is_mandatory'):
-            continue
         status = row.get('response_status') or 'uncovered'
-        if status in {'responded', 'waived', 'drafted'}:
-            continue
         title = row.get('requirement_title') or '未命名要求'
-        if status == 'missing_material':
+        if status == 'waived':
+            waiver_valid, waiver_reasons = validate_waiver(
+                item_view_from_row(row), row,
+            )
+            if not waiver_valid:
+                non_waivable = 'non_waivable_mandatory_clause' in waiver_reasons
+                findings.append(CheckFinding(
+                    check_name='waiver_validation',
+                    severity='critical' if non_waivable else 'high',
+                    title=f'豁免校验未通过：{title}',
+                    detail=waiver_error_message(waiver_reasons),
+                    requirement_item_id=row.get('requirement_item_id'),
+                    section_key=row.get('section_key'),
+                ))
+            continue
+        star = is_star_requirement(item_view_from_row(row))
+        if not row.get('is_mandatory') and not star:
+            continue
+        if status in {'responded', 'drafted'} and not (
+            star and star_response_pending(row)
+        ):
+            continue
+        if star and status in {'responded', 'drafted'}:
+            severity = 'critical'
+            detail = '★条款须人工正式响应并补齐正文和材料'
+        elif status == 'missing_material':
             severity = 'high'
             detail = '；'.join(row.get('missing_materials') or []) or '标记为缺失材料'
         elif status == 'uncovered':

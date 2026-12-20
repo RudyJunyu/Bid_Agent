@@ -334,6 +334,11 @@ def _merge_rule_and_llm(
             merged.append(item)
 
     existing_clause_keys = {
+        (item.category, item.field_key or re.sub(r'\s+', '', item.title)[:80])
+        for item in merged
+        if item.category != 'overview'
+    }
+    existing_clause_titles = {
         (item.category, re.sub(r'\s+', '', item.title)[:80])
         for item in merged
         if item.category != 'overview'
@@ -341,10 +346,12 @@ def _merge_rule_and_llm(
     for item in llm_items:
         if item.category == 'overview':
             continue
-        key = (item.category, re.sub(r'\s+', '', item.title)[:80])
-        if key in existing_clause_keys:
+        key = (item.category, item.field_key or re.sub(r'\s+', '', item.title)[:80])
+        title_key = (item.category, re.sub(r'\s+', '', item.title)[:80])
+        if key in existing_clause_keys or title_key in existing_clause_titles:
             continue
         existing_clause_keys.add(key)
+        existing_clause_titles.add(title_key)
         merged.append(item)
     return _dedupe(merged)
 

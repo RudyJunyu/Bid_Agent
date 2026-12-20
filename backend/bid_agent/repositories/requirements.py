@@ -19,6 +19,44 @@ def _draft_key(category: str, field_key: str | None, title: str) -> str:
 _HUMAN_REVIEW = {'confirmed', 'rejected', 'conflict'}
 
 
+def _existing_rank(row) -> tuple:
+    status = row['review_status'] or 'draft'
+    priority = 3 if status in {'confirmed', 'rejected'} else 2 if status == 'draft' else 1
+    return (priority, row['updated_at'] or '', row['created_at'] or '', row['id'])
+
+
+def _select_latest_extractor(rows) -> str | None:
+    """Choose the active extraction version, ignoring stale conflict shells.
+
+    A previous buggy re-extract could mark hundreds of old rows as conflict and
+    stamp ``updated_at`` later than the fresh run.  Conflict rows are preserved
+    for audit but must not steal "latest extractor" selection from the version
+    that owns active (draft/confirmed/rejected) rows.  If a version only has
+    conflict rows, fall back to all rows so legacy data stays readable.
+    """
+    if not rows:
+        return None
+    active = [row for row in rows if (row['review_status'] or 'draft') != 'conflict']
+    pool = active or list(rows)
+    stats: dict[str, tuple] = {}
+    for row in pool:
+        version = row['extractor_version']
+        updated, created = row['updated_at'] or '', row['created_at'] or ''
+        count, max_updated, max_created = stats.get(version, (0, '', ''))
+        stats[version] = (
+            count + 1,
+            updated if updated > max_updated else max_updated,
+            created if created > max_created else max_created,
+        )
+    version, (count, max_updated, max_created) = max(
+        stats.items(),
+        key=lambda entry: (
+            entry[1][1], entry[1][2], entry[1][0], entry[0],
+        ),
+    )
+    return version
+
+
 def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | None,
                    items: list[dict], user, extractor_version: str) -> list[dict]:
     with transaction(immediate=True) as conn:
@@ -35,22 +73,38 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
                 'SELECT * FROM requirement_items WHERE document_version_id=?',
                 (document_version_id,),
             ).fetchall()
-        existing = {
-            _draft_key(row['category'], row['field_key'], row['title']): row
-            for row in existing_rows
-        }
+        existing: dict[str, object] = {}
+        for row in existing_rows:
+            key = _draft_key(row['category'], row['field_key'], row['title'])
+            current = existing.get(key)
+            if current is None or _existing_rank(row) > _existing_rank(current):
+                existing[key] = row
         existing_by_id = {row['id']: row for row in existing_rows}
         timestamp = now()
         saved: list[str] = []
+        saved_set: set[str] = set()
+        used_previous_ids: set[str] = set()
+
+        def remember(row_id: str) -> None:
+            if row_id not in saved_set:
+                saved.append(row_id)
+                saved_set.add(row_id)
+
         for item in items:
             key = _draft_key(item['category'], item.get('field_key'), item['title'])
             previous = existing.get(key)
+            if previous is not None and previous['id'] in used_previous_ids:
+                previous = None
             if previous is None and item.get('id'):
                 # Identity upgrades (e.g. scoring dimension/clause added to the
                 # field_key) keep the persisted row id so its evidence and
                 # response links survive the key change.
                 candidate = existing_by_id.get(item['id'])
-                if candidate and (candidate['review_status'] or 'draft') not in _HUMAN_REVIEW:
+                if (
+                    candidate
+                    and candidate['id'] not in used_previous_ids
+                    and (candidate['review_status'] or 'draft') not in _HUMAN_REVIEW
+                ):
                     previous = candidate
             if previous and (previous['review_status'] or 'draft') in _HUMAN_REVIEW:
                 # Keep the human decision and the id that matrix rows point at.
@@ -60,7 +114,8 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
                        WHERE id=?''',
                     (extractor_version, job_id, timestamp, previous['id']),
                 )
-                saved.append(previous['id'])
+                used_previous_ids.add(previous['id'])
+                remember(previous['id'])
                 continue
             if previous:
                 conn.execute(
@@ -78,9 +133,12 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
                         extractor_version, timestamp, previous['id'],
                     ),
                 )
-                saved.append(previous['id'])
+                used_previous_ids.add(previous['id'])
+                remember(previous['id'])
                 continue
             item_id = item.get('id') or new_id('req')
+            while item_id in existing_by_id:
+                item_id = new_id('req')
             conn.execute(
                 '''INSERT INTO requirement_items(
                     id,project_id,document_version_id,job_id,category,field_key,title,raw_text,
@@ -98,11 +156,29 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
                     item.get('updated_at') or timestamp,
                 ),
             )
-            saved.append(item_id)
-            existing[key] = {'id': item_id, 'review_status': item.get('review_status') or 'draft'}
+            existing_by_id[item_id] = {'id': item_id, 'review_status': item.get('review_status') or 'draft'}
+            remember(item_id)
+
+        # Human review decisions must survive re-extraction even when the new
+        # extractor no longer emits that exact key. Move them into the active
+        # extractor version so they do not disappear from "current" lists.
+        for row in existing_rows:
+            row_id = row['id']
+            if row_id in saved_set:
+                continue
+            if (row['review_status'] or 'draft') not in {'confirmed', 'rejected'}:
+                continue
+            conn.execute(
+                '''UPDATE requirement_items
+                   SET extractor_version=?, job_id=?, updated_at=?
+                   WHERE id=?''',
+                (extractor_version, job_id, timestamp, row_id),
+            )
+            remember(row_id)
+
         # Never cascade-delete a draft that is still referenced by response history:
-        # preserve it as conflict so the user can reconcile it manually.
-        saved_set = set(saved)
+        # preserve it as conflict (in the active extractor version so the user can
+        # reconcile it) instead of letting the response point at a hidden row.
         draft_rows = conn.execute(
             '''SELECT id FROM requirement_items
                WHERE document_version_id=? AND review_status='draft' ''',
@@ -120,12 +196,11 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
                 continue
             conn.execute(
                 '''UPDATE requirement_items
-                   SET review_status='conflict', updated_at=?
+                   SET review_status='conflict', extractor_version=?, updated_at=?
                    WHERE id=?''',
-                (timestamp, row_id),
+                (extractor_version, timestamp, row_id),
             )
-            saved.append(row_id)
-            saved_set.add(row_id)
+            remember(row_id)
         if saved:
             marks = ','.join('?' for _ in saved)
             conn.execute(
@@ -179,13 +254,12 @@ def _require_version_access(conn, document_version_id: str, user) -> None:
 
 def _latest_extractor_version_conn(conn, document_version_id: str, user) -> str | None:
     _require_version_access(conn, document_version_id, user)
-    row = conn.execute(
-        '''SELECT extractor_version FROM requirement_items
-           WHERE document_version_id=?
-           ORDER BY updated_at DESC, created_at DESC LIMIT 1''',
+    rows = conn.execute(
+        '''SELECT extractor_version, review_status, updated_at, created_at
+           FROM requirement_items WHERE document_version_id=?''',
         (document_version_id,),
-    ).fetchone()
-    return row['extractor_version'] if row else None
+    ).fetchall()
+    return _select_latest_extractor(rows)
 
 
 def latest_extractor_version(document_version_id: str, user, *, conn=None) -> str | None:
@@ -241,21 +315,25 @@ def list_latest_for_project(project_id: str, user) -> dict[str, list[dict]]:
     """Return the latest extractor's items for every version without N+1 queries."""
     with transaction() as conn:
         check_access(conn, project_id, user)
-        rows = conn.execute(
+        legacy_rows = conn.execute(
             '''SELECT * FROM requirement_items WHERE project_id=?
                ORDER BY document_version_id,updated_at DESC,created_at DESC''',
             (project_id,),
         ).fetchall()
-    latest: dict[str, str] = {}
-    for row in rows:
-        latest.setdefault(row['document_version_id'], row['extractor_version'])
-    grouped: dict[str, list[dict]] = {version_id: [] for version_id in latest}
-    for row in rows:
-        version_id = row['document_version_id']
-        if row['extractor_version'] == latest[version_id]:
-            grouped[version_id].append(public_item(row))
-    for items in grouped.values():
-        items.sort(key=lambda item: (item.get('category') or '', item.get('created_at') or ''))
+    rows_by_version: dict[str, list] = {}
+    for row in legacy_rows:
+        rows_by_version.setdefault(row['document_version_id'], []).append(row)
+    grouped: dict[str, list[dict]] = {}
+    for version_id, version_rows in rows_by_version.items():
+        selected = _select_latest_extractor(version_rows)
+        grouped[version_id] = [
+            public_item(row)
+            for row in version_rows
+            if row['extractor_version'] == selected
+        ]
+        grouped[version_id].sort(
+            key=lambda item: (item.get('category') or '', item.get('created_at') or '')
+        )
     return grouped
 
 

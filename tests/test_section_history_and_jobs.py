@@ -102,6 +102,14 @@ def _close_open_high_findings(client, findings):
 def _approve_review_and_pass_check(client, project_id, bid_version_id, version_id):
     rebuild = client.post(f'/v1/bid-versions/{bid_version_id}/response-matrix/rebuild')
     assert rebuild.status_code == 200, rebuild.text
+    sections = client.get(f'/v1/bid-versions/{bid_version_id}').json()['sections']
+    technical = next(s for s in sections if s['section_key'] == 'technical')
+    star = next(r for r in rebuild.json()['rows'] if r['requirement_title'] == '故障响应时间')
+    confirmed = client.patch(
+        f'/v1/requirement-responses/{star["id"]}',
+        json={'section_id': technical['id'], 'response_status': 'responded', 'missing_materials': []},
+    )
+    assert confirmed.status_code == 200, confirmed.text
     review = client.post(
         f'/v1/projects/{project_id}/review-runs',
         json={'bid_version_id': bid_version_id, 'document_version_id': version_id, 'use_llm': False},
@@ -811,11 +819,11 @@ def test_batch_overwrite_invalidates_same_response_when_decision_changes(client)
     }]
 
     # Same row id, but the human decision changes while the job is queued.
-    waived = client.patch(
+    changed = client.patch(
         f'/v1/requirement-responses/{row["id"]}',
-        json={'response_status': 'waived'},
+        json={'response_status': 'drafted'},
     )
-    assert waived.status_code == 200, waived.text
+    assert changed.status_code == 200, changed.text
 
     result = _run_job(job['id'])
     assert result['summary'] == {'planned': 1, 'total': 1, 'generated': 0, 'skipped': 1, 'failed': 0}
@@ -851,9 +859,9 @@ def test_batch_overwrite_rechecks_same_response_changed_during_generation(client
 
     def collect_then_change_decision(project_id, user, *, bid, section):
         updated = responses.update_response(
-            row['id'], user, response_status='waived',
+            row['id'], user, response_status='drafted',
         )
-        assert updated['response_status'] == 'waived'
+        assert updated['response_status'] == 'drafted'
         return original_collect(project_id, user, bid=bid, section=section)
 
     monkeypatch.setattr(evidence_section, 'collect_evidence', collect_then_change_decision)

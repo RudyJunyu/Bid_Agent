@@ -1,12 +1,15 @@
 """B07 draft extractor: rule-first structured requirements with evidence refs."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from typing import Any
 
 from bid_agent.analysis.clause_rules import extract_clause_candidates
+from bid_agent.analysis.mandatory_clauses import source_mandatory_clauses
 from bid_agent.analysis.rule_extractor import PROFILE_FIELDS, extract_rule_project_profile
+from bid_agent.core.package_scope import classify_clause_fields, clause_group_token
 from bid_agent.parsing.document_parser import BidDocumentSection
 from bid_agent.repositories import requirements as requirement_repo
 from bid_agent.repositories.platform import new_id, now
@@ -139,8 +142,153 @@ def extract_requirements_from_parsed(
             timestamp=timestamp,
         ))
 
+    # Clause-level ★／▲ extraction: each mandatory clause becomes its own
+    # requirement row with stable field_key and locatable source metadata so it
+    # can enter the response matrix, section mapping and compliance review.
+    items.extend(_mandatory_clause_items(
+        parsed=parsed,
+        sections=sections,
+        blocks=blocks,
+        project_id=project_id,
+        document_version_id=document_version_id,
+        job_id=job_id,
+        timestamp=timestamp,
+    ))
+
     # Deduplicate near-identical titles within a category.
     return _dedupe(items)
+
+
+_COMMERCIAL_CLAUSE_HINTS = (
+    '付款', '支付', '质保', '售后', '合同', '交付', '交货', '验收', '保证金',
+    '履约', '服务期', '培训', '报价', '价格', '发票', '结算',
+)
+
+
+def _source_markdown(
+    parsed: dict[str, Any],
+    sections: list[BidDocumentSection],
+    blocks: list[ParsedBlock],
+) -> str:
+    markdown = str(parsed.get('markdown') or '')
+    if markdown:
+        return markdown
+    if sections:
+        return '\n'.join(
+            str(section.markdown or section.content or '')
+            for section in sections
+        )
+    return '\n'.join(str(block.text or '') for block in blocks)
+
+
+def _mandatory_clause_category(text: str) -> str:
+    return (
+        'commercial'
+        if any(hint in text for hint in _COMMERCIAL_CLAUSE_HINTS)
+        else 'technical'
+    )
+
+
+def _mandatory_clause_field_key(candidate: dict[str, Any]) -> str:
+    marker = str(candidate.get('marker') or '★')
+    scope_info = classify_clause_fields(
+        package=candidate.get('package'),
+        package_candidates=candidate.get('package_candidates'),
+        package_source=candidate.get('package_source'),
+    )
+    group = clause_group_token(scope_info)
+    text = str(candidate.get('plain_text') or candidate.get('text') or '')
+    digest = hashlib.sha1(
+        f'{marker}|{group}|{text}'.encode('utf-8')
+    ).hexdigest()[:12]
+    return f'clause:{group}:{marker}:{digest}'
+
+
+def _mandatory_clause_ref(
+    candidate: dict[str, Any],
+    blocks: list[ParsedBlock],
+    sections: list[BidDocumentSection],
+) -> SourceRef:
+    marker = str(candidate.get('marker') or '')
+    raw = str(candidate.get('raw') or candidate.get('text') or '').strip()
+    quote = f'{marker}{raw}'[:2000]
+    located = _locate_evidence(quote[:120], blocks, sections)
+    base = located[0] if located else None
+    page = candidate.get('page')
+    try:
+        page = int(page) if page is not None and int(page) > 0 else None
+    except (TypeError, ValueError):
+        page = None
+    return SourceRef(
+        block_id=base.block_id if base else None,
+        section_index=base.section_index if base else None,
+        section_path=list(base.section_path) if base else [],
+        page=page or (base.page if base else None),
+        quote=quote,
+        line=candidate.get('line'),
+        offset=candidate.get('offset'),
+        marker=marker or None,
+        package=candidate.get('package'),
+        package_candidates=[
+            str(item) for item in (candidate.get('package_candidates') or [])
+        ],
+        package_source=candidate.get('package_source'),
+        kind=candidate.get('kind'),
+    )
+
+
+def _mandatory_clause_items(
+    *,
+    parsed: dict[str, Any],
+    sections: list[BidDocumentSection],
+    blocks: list[ParsedBlock],
+    project_id: str,
+    document_version_id: str,
+    job_id: str | None,
+    timestamp: str,
+) -> list[RequirementItem]:
+    markdown = _source_markdown(parsed, sections, blocks)
+    if not markdown:
+        return []
+    items: list[RequirementItem] = []
+    occurrences: dict[str, int] = {}
+    for candidate in source_mandatory_clauses(markdown):
+        marker = str(candidate.get('marker') or '')
+        text = str(
+            candidate.get('plain_text') or candidate.get('text') or ''
+        ).strip()
+        raw = str(candidate.get('raw') or text).strip()
+        if not marker or len(text) < 4:
+            continue
+        package = candidate.get('package')
+        package_candidates = [
+            str(item) for item in (candidate.get('package_candidates') or [])
+        ]
+        base_key = _mandatory_clause_field_key(candidate)
+        occurrence = occurrences.get(base_key, 0) + 1
+        occurrences[base_key] = occurrence
+        field_key = base_key if occurrence == 1 else f'{base_key}#{occurrence}'
+        # Only a single explicit package prefixes the display title; ambiguous
+        # multi-package expressions stay unprefixed so group matching cannot
+        # silently assign them to the first listed package.
+        prefix = f'{package} ' if package and not package_candidates else ''
+        title = f'{prefix}{marker}{text}'[:200]
+        if marker not in title:
+            title = f'{marker}{text}'[:200]
+        items.append(_item(
+            project_id=project_id,
+            document_version_id=document_version_id,
+            job_id=job_id,
+            category=_mandatory_clause_category(f'{raw} {text}'),
+            field_key=field_key,
+            title=title,
+            raw_text=f'{marker}{raw}'[:2000],
+            normalized_value=f'{marker}{text}'[:2000],
+            confidence=0.88,
+            source_refs=[_mandatory_clause_ref(candidate, blocks, sections)],
+            timestamp=timestamp,
+        ))
+    return items
 
 
 def _clause_ref(candidate: dict[str, Any]) -> SourceRef:
@@ -299,7 +447,8 @@ def _dedupe(items: list[RequirementItem]) -> list[RequirementItem]:
     seen: set[tuple[str, str]] = set()
     result: list[RequirementItem] = []
     for item in items:
-        key = (item.category, re.sub(r'\s+', '', item.title)[:80])
+        token = item.field_key or re.sub(r'\s+', '', item.title)[:80]
+        key = (item.category, token)
         if key in seen:
             continue
         seen.add(key)

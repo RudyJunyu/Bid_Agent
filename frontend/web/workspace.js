@@ -1672,6 +1672,13 @@ function renderMatrix() {
     meta.append(element("span", row.is_mandatory ? "强制" : "普通", "badge"));
     meta.append(element("span", matrixStatusLabels[row.response_status] || row.response_status, `state state-${row.response_status === "responded" || row.response_status === "drafted" ? "confirmed" : row.response_status === "waived" ? "skipped" : "draft"}`));
     meta.append(element("span", row.section_title ? `章节：${row.section_title}` : "未映射章节", "muted"));
+    if (row.deviation_status && row.deviation_status !== "pending_review") {
+      meta.append(element(
+        "span",
+        row.deviation_confirmed_by ? "偏离审批：已确认" : "偏离审批：待另一人确认",
+        row.deviation_confirmed_by ? "state state-confirmed" : "state state-draft",
+      ));
+    }
     card.append(meta);
     if (row.section_link_warning) {
       card.append(element("div", `⚠ ${row.section_link_warning}`, "muted"));
@@ -1858,6 +1865,25 @@ function renderMatrix() {
       }, matrixSaves.has(saveKey) || hasFieldConflict);
       saveButton.dataset.responseId = row.id;
       actions.append(saveButton);
+      if (row.deviation_status && row.deviation_status !== "pending_review" && !row.deviation_confirmed_by) {
+        const confirmDeviationButton = action("确认偏离审批", async () => {
+          if (projectId !== state.projectId || bidId !== state.selectedBidId || rowBidId !== state.selectedBidId) {
+            notify("当前标书版本已切换，已阻止确认旧版响应行", true);
+            return;
+          }
+          if (matrixDrafts.hasConflicts(projectId, bidId, row.id) || matrixDrafts.getEntry(projectId, bidId, row.id)) {
+            notify("请先保存或放弃该行的未保存修改，再单独确认偏离审批", true);
+            return;
+          }
+          const body = { confirm_deviation: true };
+          if (row.updated_at) body.expected_updated_at = row.updated_at;
+          await api.request(`/v1/requirement-responses/${row.id}`, { method: "PATCH", body });
+          notify("偏离审批已由当前用户确认");
+          await loadMatrix(false, projectId, bidId);
+        }, matrixSaves.has(saveKey) || hasFieldConflict);
+        confirmDeviationButton.dataset.confirmDeviation = row.id;
+        actions.append(confirmDeviationButton);
+      }
       if (hasFieldConflict) {
         const conflictBox = element("div", "存在同字段冲突，请逐项选择要保留的内容：", "matrix-conflicts");
         for (const [field, conflict] of Object.entries(conflicts)) {

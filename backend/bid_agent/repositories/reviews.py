@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 from bid_agent.core.identity import Principal
+from bid_agent.core.waivers import require_star_responses
 from bid_agent.repositories import audit
 from bid_agent.repositories.platform import NotFoundError, new_id, now, transaction
 from bid_agent.repositories.workspace import check_access
@@ -168,6 +169,34 @@ def count_open_high_risk(project_id: str, user: Principal) -> int:
         return int(row['cnt'] or 0)
 
 
+def _check_stars(conn, bid_id, user, *, document_id=None, requirement_id=None):
+    from bid_agent.repositories import requirements, responses
+
+    version = document_id
+    if bid_id:
+        bid = conn.execute('SELECT document_version_id FROM bid_versions WHERE id=?', (bid_id,)).fetchone()
+        if bid and bid['document_version_id']:
+            version = bid['document_version_id']
+    if not version:
+        return
+    extractor = requirements.latest_extractor_version(version, user, conn=conn)
+    items = requirements.list_for_version(version, user, extractor_version=extractor, conn=conn)
+    if requirement_id:
+        items = [item for item in items if item['id'] == requirement_id]
+    require_star_responses(items, responses.list_for_bid(bid_id, user, conn=conn) if bid_id else [])
+
+
+def check_project_stars(project_id: str, user: Principal) -> None:
+    with transaction() as conn:
+        check_access(conn, project_id, user)
+        bid = conn.execute(
+            'SELECT id FROM bid_versions WHERE project_id=? ORDER BY created_at DESC, id DESC LIMIT 1',
+            (project_id,),
+        ).fetchone()
+        if bid:
+            _check_stars(conn, bid['id'], user)
+
+
 def decide_finding(
     finding_id: str,
     user: Principal,
@@ -184,6 +213,12 @@ def decide_finding(
         if not row:
             raise NotFoundError('审查发现不存在')
         check_access(conn, row['project_id'], user, write=True)
+        if decision_status != 'open' and row['requirement_item_id']:
+            run = conn.execute(
+                'SELECT bid_version_id, document_version_id FROM compliance_runs WHERE id=?', (row['run_id'],),
+            ).fetchone()
+            _check_stars(conn, run['bid_version_id'], user, document_id=run['document_version_id'],
+                         requirement_id=row['requirement_item_id'])
         severity = row['severity']
         if decision_status == 'waived' and not notes:
             raise ValueError('豁免必须填写理由')
@@ -288,6 +323,8 @@ def approve_run(
                WHERE run_id=? AND decision_status='open' AND severity IN ('high','critical')''',
             (run_id,),
         ).fetchone()
+        if approval_status == 'approved':
+            _check_stars(conn, row['bid_version_id'], user, document_id=row['document_version_id'])
         open_count = int(open_high['cnt'] or 0)
         if approval_status == 'approved' and open_count and not force:
             raise ValueError(f'仍有 {open_count} 条高风险／严重发现未处理，不能批准')

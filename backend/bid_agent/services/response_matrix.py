@@ -4,9 +4,22 @@ from __future__ import annotations
 import re
 
 from bid_agent.core.identity import Principal
+from bid_agent.core.package_scope import (
+    SCOPE_GENERAL,
+    package_tokens,
+    requirement_scope,
+    section_allows_scope,
+    section_conflicts_scope,
+    section_scope_info,
+)
+from bid_agent.core.proof_materials import (
+    material_coverage,
+    required_materials_for_text,
+)
 from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses, stages
 from bid_agent.services import enterprise_assets
 from bid_agent.services.score_coverage import (
+    clause_chapter,
     compute_score_coverage,
     group_from_field_key,
     group_from_title,
@@ -149,6 +162,13 @@ def _resolve_effective_section(
         if previous.get('section_id'):
             return suggested, 'auto'
         return None, 'manual'
+    if previous_section and not suggested and not _section_conflicts(item, previous_section):
+        # No scope-compatible auto target exists (e.g. historical clause linked
+        # to an untagged chapter).  Dropping the link here would silently lose
+        # the requirement from the matrix and every future generation; keep the
+        # existing chapter as a legacy link so the scope warning stays visible
+        # and humans can confirm or move it.
+        return previous_section, 'legacy'
     if source == 'legacy' and previous_section:
         if _section_conflicts(item, previous_section):
             return suggested, 'auto'
@@ -170,17 +190,28 @@ def _compute_response_fields(
         status = 'mapped'
     else:
         status = 'uncovered'
-    missing = _infer_missing(item, status=status, has_body=has_body)
     matches = enterprise_assets.match_assets_for_requirement(item, usable_assets)
-    if not matches and item.get('category') in {'qualification', 'commercial'}:
+    missing = _infer_missing(
+        item, status=status, has_body=has_body, has_matches=bool(matches),
+    )
+    category = item.get('category')
+    expired_hits: list[dict] = []
+    if not matches and category in {'qualification', 'commercial'}:
         expired_hits = enterprise_assets.match_assets_for_requirement(
             item, [{**asset, 'usable': True} for asset in expired_assets],
         )
         for hit in expired_hits[:2]:
             missing.append(f'关联资产已过期不可用：{hit.get("title")}')
             status = 'missing_material' if status in {'uncovered', 'mapped'} else status
-        if not expired_hits and not matches:
-            missing.append('未匹配到可用企业资产')
+    text = ' '.join(str(item.get(key) or '') for key in ('title', 'normalized_value', 'raw_text'))
+    proof_materials = []
+    for spec in required_materials_for_text(text):
+        supported = bool(material_coverage(matches, spec, requirement_scope(item)))
+        proof_materials.append({'label': spec['label'], 'matched': supported})
+        if not supported:
+            missing.append(f'待补证明材料：{spec["label"]}')
+    if not matches and not proof_materials and not expired_hits and category in {'qualification', 'commercial'}:
+        missing.append('未匹配到可用企业资产')
     return {
         'response_status': status,
         'response_summary': (
@@ -188,6 +219,7 @@ def _compute_response_fields(
             if matches else ''
         ),
         'missing_materials': list(dict.fromkeys(missing)),
+        'proof_materials': proof_materials,
     }
 
 
@@ -205,6 +237,7 @@ def update_row(
     deviation_description: str | None = None,
     is_mandatory: bool | None = None,
     expected_updated_at: str | None = None,
+    confirm_deviation: bool = False,
 ) -> dict:
     row = responses.get_response(response_id, user)
     derived_status = None
@@ -228,10 +261,12 @@ def update_row(
         if clear_section or target_section is not None:
             requirement = {
                 'id': row.get('requirement_item_id'),
+                'field_key': row.get('requirement_field_key'),
                 'category': row.get('requirement_category'),
                 'title': row.get('requirement_title'),
                 'raw_text': row.get('requirement_raw_text'),
                 'normalized_value': row.get('requirement_value'),
+                'source_refs': row.get('requirement_source_refs') or [],
             }
             linked_assets = assets.list_for_project(row['project_id'], user, usable_only=False)
             usable_assets = [item for item in linked_assets if item.get('usable')]
@@ -262,6 +297,7 @@ def update_row(
         derived_status=derived_status,
         derived_missing_materials=derived_missing,
         expected_updated_at=expected_updated_at,
+        confirm_deviation=confirm_deviation,
     )
     summary = matrix_payload(row['bid_version_id'], user)['summary']
     return {'row': row, 'summary': summary}
@@ -288,6 +324,20 @@ def matrix_payload(
         for row in items
         if row.get('section_group_conflict')
     ]
+    warnings.extend(
+        {
+            'code': 'section_scope_pending',
+            'response_id': row.get('id'),
+            'requirement_item_id': row.get('requirement_item_id'),
+            'requirement_title': row.get('requirement_title'),
+            'section_title': row.get('section_title'),
+            'section_link_source': row.get('section_link_source'),
+            'message': row.get('section_link_warning'),
+        }
+        for row in items
+        if row.get('section_link_pending_scope')
+        and not row.get('section_group_conflict')
+    )
     return {
         'bid_version_id': bid_version_id,
         'rows': items,
@@ -397,10 +447,13 @@ def _suggest_section(
     if req_id in score_map and score_map[req_id] in section_by_key:
         return section_by_key[score_map[req_id]]
 
+    target = clause_chapter(item)
+    if target and target[1] in section_by_key:
+        section = section_by_key[target[1]]
+        if section_allows_scope(requirement_scope(item), section_scope_info(section['title'])):
+            return section
     default_key = CATEGORY_DEFAULT_SECTION.get(item.get('category') or '')
-    item_group = ''
-    if item.get('category') == 'scoring':
-        item_group = group_from_field_key(item.get('field_key')) or group_from_title(item.get('title'))
+    scope_info = requirement_scope(item)
     text = ' '.join(
         str(part or '')
         for part in (item.get('title'), item.get('normalized_value'), item.get('raw_text'))
@@ -410,9 +463,7 @@ def _suggest_section(
     best_score = 0.0
     for section in sections:
         title = str(section.get('title') or '')
-        section_group = group_from_title(title)
-        # Prohibit fuzzy matching across different bid packages.
-        if item_group and section_group and item_group != section_group:
+        if not section_allows_scope(scope_info, section_scope_info(title)):
             continue
         score = _overlap(tokens, _tokens(title))
         if default_key and section.get('section_key') == default_key:
@@ -425,21 +476,38 @@ def _suggest_section(
     if best_score >= 0.3:
         return best
     if default_key and default_key in section_by_key:
-        return section_by_key[default_key]
+        default_section = section_by_key[default_key]
+        if section_allows_scope(
+            scope_info, section_scope_info(default_section.get('title') or ''),
+        ):
+            return default_section
+    if scope_info.get('scope') == SCOPE_GENERAL:
+        # General clauses belong in an explicitly general chapter; never fall
+        # back to an untagged section whose scope is unknown.
+        for section in sections:
+            info = section_scope_info(section.get('title') or '')
+            if info.get('scope') == SCOPE_GENERAL:
+                return section
     return None
 
 
 def _requirement_group(item: dict) -> str:
-    group = group_from_field_key(item.get('field_key')) or group_from_title(item.get('title'))
-    return re.sub(r'\s+', '', str(group or ''))
+    info = requirement_scope(item)
+    if info.get('packages'):
+        return ','.join(info['packages'])
+    if info.get('scope') == 'general':
+        return '通用'
+    if info.get('scope') == 'unknown':
+        return '范围待确认'
+    return re.sub(r'\s+', '', str(group_from_field_key(item.get('field_key')) or ''))
 
 
 def _section_conflicts(item: dict, section: dict | None) -> bool:
     if not section:
         return False
-    item_group = _requirement_group(item)
-    section_group = re.sub(r'\s+', '', str(group_from_title(section.get('title')) or ''))
-    return bool(item_group and section_group and item_group != section_group)
+    return section_conflicts_scope(
+        requirement_scope(item), section_scope_info(section.get('title')),
+    )
 
 
 def _is_mandatory(item: dict) -> bool:
@@ -451,7 +519,25 @@ def _is_mandatory(item: dict) -> bool:
     return any(token in text for token in markers)
 
 
-def _infer_missing(item: dict, *, status: str, has_body: bool) -> list[str]:
+_PERFORMANCE_PROOF_TOKENS = (
+    '业绩', '类似项目', '同类项目', '中标通知书', '成交通知书', '验收证明', '验收报告',
+    '合同复印件', '合同扫描件', '合同副本', '合同原件', '采购合同', '供货合同',
+    '合同及发票', '合同和发票', '项目合同', '服务合同', '合同关键页',
+)
+
+
+def _requires_performance_contract_proof(text: str) -> bool:
+    """Only explicit performance/contract-proof demands trigger this missing item.
+
+    Generic uses of the word “合同” (合同金额、合同签订、履约保证金、合同双方
+    权利义务等) are contract terms, not requests for a past-performance proof.
+    """
+    return any(token in str(text or '') for token in _PERFORMANCE_PROOF_TOKENS)
+
+
+def _infer_missing(
+    item: dict, *, status: str, has_body: bool, has_matches: bool = False,
+) -> list[str]:
     missing: list[str] = []
     if status == 'uncovered':
         missing.append('待映射响应章节')
@@ -459,11 +545,11 @@ def _infer_missing(item: dict, *, status: str, has_body: bool) -> list[str]:
         missing.append('章节正文待补充')
     category = item.get('category')
     title = item.get('title') or item.get('field_key') or '要求'
-    if category == 'qualification':
+    if not has_matches and category == 'qualification':
         missing.append(f'企业资质／证明材料：{title}')
-    elif category == 'commercial':
+    elif not has_matches and category == 'commercial':
         text = f'{item.get("title") or ""} {item.get("raw_text") or ""}'
-        if any(token in text for token in ('业绩', '合同', '案例')):
+        if _requires_performance_contract_proof(text):
             missing.append(f'业绩／合同证明：{title}')
     return list(dict.fromkeys(missing))
 
@@ -472,8 +558,8 @@ def _tokens(text: str) -> set[str]:
     raw = text or ''
     parts = re.findall(r'[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}', raw)
     tokens = {part.lower() for part in parts}
-    for match in re.finditer(r'第\s*([0-9一二三四五六七八九十百]+)\s*包', raw):
-        tokens.add(f'package:{match.group(1)}')
+    for token in package_tokens(raw):
+        tokens.add(f'package:{token}')
     return tokens
 
 

@@ -1174,6 +1174,39 @@ def test_manual_section_move_recomputes_status_and_missing_materials(client):
     assert '章节正文待补充' not in final_row['missing_materials']
 
 
+def test_section_has_body_consistent_between_matrix_and_single_response(client):
+    _project_id, _version_id, bid = _seed_outline_bid(client)
+    section = next(item for item in bid['sections'] if item['section_key'] == 'qualification')
+    rebuilt = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200, rebuilt.text
+    row = rebuilt.json()['rows'][0]
+
+    placeholder = '# 资格审查响应\n<!-- generated section -->\n【待补充】\n'
+    assert client.patch(f'/v1/bid-sections/{section["id"]}', json={
+        'body_markdown': placeholder,
+    }).status_code == 200
+    linked = client.patch(f'/v1/requirement-responses/{row["id"]}', json={
+        'section_id': section['id'], 'notes': '核对空正文一致性',
+    })
+    assert linked.status_code == 200, linked.text
+    assert linked.json()['row']['section_has_body'] is False
+    matrix = client.get(f'/v1/bid-versions/{bid["id"]}/response-matrix').json()
+    matrix_row = next(item for item in matrix['rows'] if item['id'] == row['id'])
+    assert matrix_row['section_has_body'] is False
+
+    assert client.patch(f'/v1/bid-sections/{section["id"]}', json={
+        'body_markdown': '营业执照复印件已附，证照在有效期内。',
+    }).status_code == 200
+    matrix = client.get(f'/v1/bid-versions/{bid["id"]}/response-matrix').json()
+    matrix_row = next(item for item in matrix['rows'] if item['id'] == row['id'])
+    assert matrix_row['section_has_body'] is True
+    linked = client.patch(f'/v1/requirement-responses/{row["id"]}', json={
+        'notes': '核对实正文一致性',
+    })
+    assert linked.status_code == 200, linked.text
+    assert linked.json()['row']['section_has_body'] is True
+
+
 def test_consecutive_reextract_preserves_uncovered_canonical_scoring_drafts(client):
     project_id, version_id = _seed_project(client)
     full_parsed = {'blocks': _multi_package_blocks(include_total=False), 'sections': []}

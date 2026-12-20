@@ -258,17 +258,45 @@ def _build_corpus(project_id: str, user: Principal) -> dict:
     }
 
 
+_RETRIEVAL_STOP_BIGRAMS = {
+    '提供', '要求', '投标', '文件', '进行', '相关', '具有', '具备', '应当',
+    '必须', '不得', '符合', '以及', '或者', '以上', '以下', '满足', '有效',
+    '招标', '采购', '项目', '本次', '按照', '根据', '同时', '其中', '并且',
+    '投标人', '投标文件', '招标文件', '招标人', '采购人',
+}
+
+
 def _tokens(text: str) -> list[str]:
-    parts = re.findall(r'[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}', text or '')
-    # Prefer longer unique tokens first.
-    unique = []
-    seen = set()
-    for part in sorted(parts, key=len, reverse=True):
+    """Tokenize mixed Chinese/ASCII text into words + Chinese 2/3-grams.
+
+    The previous implementation treated a whole Chinese sentence as one token,
+    so a long requirement ("提供功能截图证明") could never match a shorter
+    asset passage.  Bigrams/trigrams keep lexical matching usable without an
+    external tokenizer; common boilerplate bigrams are filtered out.
+    """
+    raw_parts = re.findall(r'[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}', text or '')
+    candidates: list[str] = []
+    for part in raw_parts:
+        if re.match(r'[\u4e00-\u9fff]', part):
+            if len(part) <= 4:
+                candidates.append(part)
+            else:
+                candidates.append(part)
+                candidates.extend(part[i:i + 2] for i in range(len(part) - 1))
+                candidates.extend(part[i:i + 3] for i in range(0, len(part) - 2, 2))
+        else:
+            candidates.append(part)
+    unique: list[str] = []
+    seen: set[str] = set()
+    for part in candidates:
         key = part.lower()
-        if key not in seen:
-            seen.add(key)
-            unique.append(key)
-    return unique[:24]
+        if not key or key in seen or key in _RETRIEVAL_STOP_BIGRAMS:
+            continue
+        seen.add(key)
+        unique.append(key)
+    # Keep long specific terms first, then bigrams, bounded for scoring cost.
+    unique.sort(key=len, reverse=True)
+    return unique[:48]
 
 
 def _score(tokens: list[str], text: str, title: str) -> float:

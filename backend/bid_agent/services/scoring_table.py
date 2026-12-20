@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import re
 
+from bid_agent.core.package_scope import normalize_package_token, package_tokens
+
 _SCORE_EXPR = re.compile(r'(扣|加|得|计)?\s*(\d+(?:\.\d+)?)\s*分')
 _TIER_SPLIT = re.compile(r'[。；;\n]')
 
@@ -48,9 +50,6 @@ _STANDALONE_SCORE_RE = re.compile(r'^\s*(?:满分\s*)?(\d+(?:\.\d+)?)\s*分\s*$'
 _STANDALONE_PAREN_SCORE_RE = re.compile(r'^\s*[（(]\s*(\d+(?:\.\d+)?)\s*分\s*[）)]\s*$')
 _NUMBERING_RE = re.compile(r'^\s*(?:\d+(?:\.\d+)*|[（(]\d+[）)]|[①-⑳])\s*[、.．]?\s*$')
 _FLAT_SCORE_RE = re.compile(r'^(?:区间打分|勾选打分)\s*[（(]([^）)]{1,40})[）)]$')
-_PACKAGE_RE = re.compile(r'第\s*([0-9一二三四五六七八九十]+)\s*包')
-_PACKAGE_LINE_RE = re.compile(r'^(?:包\s*(?:件)?\s*([0-9一二三四五六七八九十]+)|第\s*([0-9一二三四五六七八九十]+)\s*包)$')
-_CN_NUM = {'一': '1', '二': '2', '三': '3', '四': '4', '五': '5', '六': '6', '七': '7', '八': '8', '九': '9', '十': '10'}
 
 _SKIP_TITLE_WORDS = (
     '分值构成', '总分', '合计', '评分标准', '评标标准', '评标因素', '评审因素', '评分因素',
@@ -308,7 +307,7 @@ def _find_title_cell_positional(cells: list[str]) -> str:
 
 
 def _package_label(raw: str) -> str:
-    return f"第{_CN_NUM.get(raw, raw)}包"
+    return normalize_package_token(raw) or f'第{raw}包'
 
 
 _DUPLICATE_IDENTITY_NOTE = '同组同名评分项存在重复或歧义，已分别保留，请人工核对评分身份'
@@ -369,13 +368,9 @@ def _items_from_flat_block(block: dict) -> tuple[list[dict], str]:
         start += 1
     package = ''
     for line in lines[:header_pos]:
-        match = _PACKAGE_LINE_RE.match(line.strip())
-        if match:
-            package = _package_label(match.group(1) or match.group(2))
-        elif len(line) <= 16:
-            found = _PACKAGE_RE.findall(line)
-            if found:
-                package = _package_label(found[-1])
+        tokens = package_tokens(line)
+        if len(line.strip()) <= 16 and tokens:
+            package = tokens[-1]
 
     entries: list[dict] = []
     pending_shorts: list[str] = []
@@ -521,9 +516,9 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
             path = block.get('section_path') or []
             root = path[0] if path else ''
             if not root or any(key in root for key in ('评标', '评分', '评审', '定标')):
-                found = _PACKAGE_RE.findall(text)
+                found = package_tokens(text)
                 if found:
-                    pending_package = _package_label(found[0])
+                    pending_package = found[0]
             if '评审因素' in text and ('区间打分' in text or '勾选打分' in text):
                 flat_entries, package = _items_from_flat_block(block)
                 if flat_entries:

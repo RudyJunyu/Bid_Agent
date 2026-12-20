@@ -62,7 +62,9 @@ def outline_from_requirements(
         if item.get('review_status') in {'confirmed', 'draft', 'conflict'}
     ]
     scoring_rows = scoring_matrix_from_requirements(confirmed_or_draft)
-    built = build_aligned_outline(project_name=project_name, scoring_rows=scoring_rows)
+    built = build_aligned_outline(
+        project_name=project_name, scoring_rows=scoring_rows, clause_items=confirmed_or_draft,
+    )
     payload = {
         'project_id': project_id,
         'document_version_id': version_id,

@@ -8,13 +8,17 @@ from __future__ import annotations
 import re
 
 from bid_agent.core.identity import Principal
+from bid_agent.core.package_scope import (
+    requirement_scope,
+    section_allows_scope,
+    section_conflicts_scope,
+    section_scope_info,
+)
 from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses
 from bid_agent.services import enterprise_assets, scoring_requirements
 from bid_agent.services.response_matrix import _substantive_body
 from bid_agent.services.score_coverage import (
     format_score,
-    group_from_field_key,
-    group_from_title,
     parse_score_value,
 )
 from bid_agent.services.scoring_table import (
@@ -109,16 +113,23 @@ def _load_context(bid_version_id: str, user: Principal) -> dict:
 
 
 def _requirement_group(item: dict) -> str:
-    group = group_from_field_key(item.get('field_key')) or group_from_title(item.get('title'))
-    return ''.join(str(group or '').split())
+    info = requirement_scope(item)
+    packages = list(info.get('packages') or [])
+    if packages:
+        return ','.join(packages)
+    if info.get('scope') == 'general':
+        return '通用'
+    if info.get('scope') == 'unknown':
+        return '范围待确认'
+    return ''.join(str(info.get('package_label') or '').split())
 
 
 def _section_group_conflict(item: dict, section: dict | None) -> bool:
     if not section:
         return False
-    item_group = _requirement_group(item)
-    section_group = ''.join(str(group_from_title(section.get('title')) or '').split())
-    return bool(item_group and section_group and item_group != section_group)
+    return section_conflicts_scope(
+        requirement_scope(item), section_scope_info(section.get('title')),
+    )
 
 
 def _resolve_section(item: dict, row: dict | None, ctx: dict) -> dict | None:
@@ -143,11 +154,10 @@ def _resolve_section(item: dict, row: dict | None, ctx: dict) -> dict | None:
         return section
     title = (item.get('title') or '').strip()
     if title:
-        item_group = group_from_title(title)
+        item_scope = requirement_scope(item)
         for candidate in ctx['sections']:
             candidate_title = candidate.get('title') or ''
-            candidate_group = group_from_title(candidate_title)
-            if item_group and candidate_group and item_group != candidate_group:
+            if not section_allows_scope(item_scope, section_scope_info(candidate_title)):
                 continue
             if title in candidate_title:
                 return candidate
@@ -314,10 +324,17 @@ def _group_conflict(candidate_title: str, group: str) -> bool:
     """True when candidate title is qualified with a different package group."""
     if not group:
         return False
-    found = re.search(r'（\s*(第\s*[0-9一二三四五六七八九十]+\s*包)\s*）', candidate_title or '')
-    if not found:
+    info = requirement_scope({
+        'field_key': f'score:{group}:legacy',
+        'title': candidate_title,
+        'category': 'scoring',
+    })
+    candidate_scope = section_scope_info(candidate_title)
+    if candidate_scope.get('scope') not in {'single', 'multi'}:
         return False
-    return _norm_title(found.group(1)) != _norm_title(group)
+    return not section_allows_scope(info, candidate_scope) and bool(
+        set(info.get('packages') or [])
+    )
 
 
 def _match_table_requirement(

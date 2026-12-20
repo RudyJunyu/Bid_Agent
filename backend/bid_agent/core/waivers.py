@@ -1,0 +1,179 @@
+"""Shared waiver validation rules.
+
+A ``waived`` response only counts when the clause is waivable, the waiver has a
+written business basis, a human operation record, an operator/time pair and an
+approved deviation record.  The same rules must gate:
+
+- response-matrix writes (reject invalid waivers at write time);
+- compliance checks (flag invalid waivers instead of skipping them);
+- stage gates / formal export (block invalid waiver rows);
+- offline quality metrics (count only valid waivers).
+
+Reason codes are stable and reused verbatim by the offline evaluator.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+WAIVER_REASON_LABELS: dict[str, str] = {
+    'not_waived': '状态不是已豁免',
+    'non_waivable_mandatory_clause': '★实质性/资格/否决类条款不可豁免',
+    'missing_waiver_reason': '缺少书面豁免理由',
+    'missing_operation_record': '缺少人工修改记录（response_status 未记入 manual_fields）',
+    'missing_operator': '缺少操作人',
+    'missing_operation_time': '缺少操作时间',
+    'missing_approval_status': '偏离审批状态未通过（需为明确的已确认状态）',
+    'missing_approval_record': '缺少审批人/审批时间记录',
+    'approval_separate_from_editor': '偏离审批人不能与最后修改人相同',
+    'missing_approval_basis': '缺少审批依据说明',
+}
+
+
+def row_manual_fields(row: dict[str, Any]) -> set[str]:
+    value = row.get('manual_fields')
+    if isinstance(value, (list, tuple, set)):
+        return {str(item) for item in value if str(item).strip()}
+    raw = row.get('manual_fields_json')
+    if isinstance(raw, list):
+        return {str(item) for item in raw if str(item).strip()}
+    if not isinstance(raw, str) or not raw.strip():
+        return set()
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return set()
+    if not isinstance(parsed, list):
+        return set()
+    return {str(item) for item in parsed if str(item).strip()}
+
+
+def item_marker(item: dict[str, Any]) -> str:
+    refs = item.get('source_refs')
+    if isinstance(refs, list):
+        for ref in refs:
+            if isinstance(ref, dict) and ref.get('marker'):
+                return str(ref['marker'])
+    title = str(item.get('title') or '')
+    for marker in ('★', '▲'):
+        if marker in title:
+            return marker
+    return ''
+
+
+def item_view_from_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Build the requirement-item view used by waiver rules from a matrix row."""
+    return {
+        'id': row.get('requirement_item_id') or row.get('id'),
+        'category': row.get('requirement_category') or row.get('category'),
+        'title': row.get('requirement_title') or row.get('title'),
+        'normalized_value': row.get('requirement_value') or row.get('normalized_value'),
+        'raw_text': row.get('requirement_raw_text') or row.get('raw_text'),
+        'source_refs': row.get('requirement_source_refs') or row.get('source_refs') or [],
+    }
+
+
+def is_non_waivable_clause(item: dict[str, Any]) -> bool:
+    """★实质性要求、资格/否决类条款不得以“豁免”跳过响应。"""
+    category = str(item.get('category') or '')
+    if category in {'qualification', 'rejection'}:
+        return True
+    title = str(item.get('title') or '')
+    text = ' '.join(
+        str(item.get(key) or '') for key in ('title', 'normalized_value', 'raw_text')
+    )
+    if is_star_requirement(item) or '★' in title:
+        return True
+    return any(token in text for token in ('实质性', '废标', '否决', '无效投标', '不得偏离'))
+
+
+def validate_waiver(item: dict[str, Any], row: dict[str, Any]) -> tuple[bool, list[str]]:
+    """Return ``(valid, reason_codes)`` for a waived response row."""
+    reasons: list[str] = []
+    if str(row.get('response_status') or '') != 'waived':
+        return (False, ['not_waived'])
+    if is_non_waivable_clause(item):
+        reasons.append('non_waivable_mandatory_clause')
+    reason_text = ' '.join(
+        str(row.get(key) or '')
+        for key in ('response_summary', 'notes', 'deviation_description')
+    )
+    if len(''.join(reason_text.split())) < 6:
+        reasons.append('missing_waiver_reason')
+    manual = row_manual_fields(row)
+    if 'response_status' not in manual:
+        reasons.append('missing_operation_record')
+    if not str(row.get('updated_by') or '').strip():
+        reasons.append('missing_operator')
+    if not str(row.get('updated_at') or '').strip():
+        reasons.append('missing_operation_time')
+    if str(row.get('deviation_status') or 'pending_review') not in {
+        'no_deviation', 'positive', 'negative',
+    }:
+        reasons.append('missing_approval_status')
+    confirmed_by = str(row.get('deviation_confirmed_by') or '').strip()
+    if not (confirmed_by and str(row.get('deviation_confirmed_at') or '').strip()):
+        reasons.append('missing_approval_record')
+    elif confirmed_by == str(row.get('updated_by') or '').strip():
+        reasons.append('approval_separate_from_editor')
+    if len(''.join(str(row.get('deviation_description') or '').split())) < 4:
+        reasons.append('missing_approval_basis')
+    return (not reasons, reasons)
+
+
+def waiver_error_message(reasons: list[str]) -> str:
+    labels = [WAIVER_REASON_LABELS.get(reason, reason) for reason in reasons]
+    return '豁免校验未通过：' + '；'.join(labels)
+
+
+def collect_invalid_waivers(rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """All waived matrix rows that fail the shared waiver rules.
+
+    Returns ``[{'row': row, 'id': ..., 'title': ..., 'reasons': [...]}]`` so
+    stage gates and export can block with an itemised message.
+    """
+    invalid: list[dict[str, Any]] = []
+    for row in rows or []:
+        if str(row.get('response_status') or '') != 'waived':
+            continue
+        valid, reasons = validate_waiver(item_view_from_row(row), row)
+        if valid:
+            continue
+        invalid.append({
+            'row': row,
+            'id': row.get('requirement_item_id') or row.get('id'),
+            'title': row.get('requirement_title') or row.get('title') or '未命名要求',
+            'reasons': reasons,
+        })
+    return invalid
+
+def require_star_responses(items: list[dict], rows: list[dict]) -> None:
+    """Review decisions cannot substitute for formal responses to active ★ items."""
+    by_id = {row.get('requirement_item_id'): row for row in rows}
+    pending = []
+    for item in items:
+        if item.get('review_status') == 'rejected' or item.get('category') == 'scoring':
+            continue
+        if not is_star_requirement(item):
+            continue
+        row = by_id.get(item['id'], {})
+        if star_response_pending(row):
+            pending.append(item.get('title') or item['id'])
+    if pending:
+        raise ValueError(f'{len(pending)} 条★要求未正式响应、缺少正文或材料：' + '；'.join(pending[:3]))
+
+
+def star_response_pending(row: dict) -> bool:
+    return (
+        row.get('response_status') != 'responded' or not row.get('section_has_body')
+        or bool(row.get('missing_materials') or row.get('section_group_conflict'))
+    )
+
+
+def is_star_requirement(item: dict) -> bool:
+    return item.get('category') != 'scoring' and (
+        item_marker(item) == '★'
+        or str(item.get('title') or '').lstrip().startswith('★')
+        or str(item.get('normalized_value') or '').lstrip().startswith('★')
+        or str(item.get('raw_text') or '').lstrip().startswith('★')
+    )

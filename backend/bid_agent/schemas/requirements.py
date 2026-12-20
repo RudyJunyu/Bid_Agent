@@ -21,6 +21,15 @@ class SourceRef(BaseModel):
     section_path: list[str] = Field(default_factory=list)
     page: int | None = Field(default=None, ge=1)
     quote: str = Field(default='', max_length=2000)
+    # Optional clause-level provenance for ★／▲ mandatory clauses. Persisted
+    # inside source_refs_json so no database migration is required.
+    line: int | None = Field(default=None, ge=1)
+    offset: int | None = Field(default=None, ge=0)
+    marker: str | None = Field(default=None, max_length=4)
+    package: str | None = Field(default=None, max_length=40)
+    package_candidates: list[str] = Field(default_factory=list)
+    package_source: str | None = Field(default=None, max_length=32)
+    kind: str | None = Field(default=None, max_length=16)
 
 
 class RequirementItem(BaseModel):

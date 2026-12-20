@@ -1,5 +1,27 @@
 # 0.3.0 验证记录
 
+## 2026-12-20 02:35 第六轮复核修复与隔离回放
+
+- **修复范围**：修正评分实质评测把分值当数值条件的口径错误并新增模板复述识别；无 marker 旧正文／摘要按章节更新时间和资产版本创建时间判旧版本；商业条款“合同／业绩”证明材料缺项改为显式触发词并与资产匹配结果一致；豁免偏离改为编辑与审批分离（`confirm_deviation` 单独提交、审批人区别于最后修改人、编辑清空确认）；Word 标题保护补充英寸／万平方米／万套及“5.1 前交付”等边界；统一单条响应与矩阵的 `section_has_body`；离线脚本复制时清理旧审批记录并实测 `decide_finding`／`approve_run`／`stage_gates.mark_stage` 三类 ★ 阻断。
+- **修正后复算与回放**：[第六轮复核修复报告](evaluation/2026-12-20-round6-review-fixes.md)。第三、四、五、六轮条款实质响应分别为 31/43、0/43、34/43、34/43（每轮另列 7／0／7／7 条模板复述不计实质）；评分独立响应 17/30 而模板复述 17/30、实质仍 0/30；正式响应与证据充分均 0。第六轮三份样例三次矩阵行数 135／121／91 稳定，03 假“业绩／合同证明”缺项清零，58 条发现全 open（47 条高风险或严重），三项 ★ 强制阻断均命中且审查记录保持 pending、0 条决定事件，三份正式导出全部阻断。
+- **自动化结果**：SQLite 全量 `python -m pytest -q` **413 passed、4 skipped、1 warning**（跳过为未配置独立 PostgreSQL 测试库的 4 项集成测试；1 条 Starlette/httpx 弃用警告）；`ruff check backend tests scripts`、6 个前端 JS `node --check`、`git diff --check` 通过。
+- **未覆盖／限制**：未调用真实模型、未外发样例、未接真实企业资料、未跑 PostgreSQL 集成回归、未做浏览器逐项点击及 Word 人工排版／目录刷新验收；不改数据库结构、不切生产。`AGENTS.md` 已同步新增本轮报告入口。
+
+## 2026-12-20 第五轮离线验收
+
+- 全量 SQLite pytest 406 passed、4 skipped（未配置独立 PostgreSQL 测试库），一条 Starlette/httpx 弃用警告。ruff check backend tests scripts 通过，前端 6 个 JS 逐一 node --check 通过。
+- [第五轮报告](evaluation/2026-12-20-round5-offline-acceptance.md) 记录三份样例重建及两份历史基线复算。矩阵稳定、独立响应 42/43、规则实质响应 40/43（后按复核口径更正为 34/43，见上节）、正式响应及证据充分均 0/43。三份审查均待批准，未自动关闭任何发现，正式导出校验均阻断。12 份本地结构草稿不作为交付验收。
+- 第四轮“非强制通过”曾依赖脚本处理 86 条告警，不能视为人工验收。本轮未调用模型、未外发样例、未接真实企业库、未做浏览器或 Word 人工检查。
+
+
+## 2026-12-19 16:27：P1/P2 复核修复与规则成章三样例离线闭环
+
+- **P1/P2 修复**：统一 `package_scope.py` 作用域并接入需求、矩阵、评分覆盖、人工绑定、证据检索与成章（支持中文数字／`包5`／`第5标段`／多包列表／范围／通用／`unknown`）；指标改为源文条款一一对应，拆分正文有效／条款实际响应／证据关联／证据有效／证据充分／人工核实，重复／错包／孤立／冲突／历史版本分别统计；严格证据采用 token 边界与有效资产版本／有效期／适用范围过滤，豁免需业务依据并细分证据未命中类型。回归见 `tests/test_eval_quality_metrics.py`、`tests/test_mandatory_clause_chain.py`、`tests/test_retrieval_and_evidence.py`、`tests/test_score_coverage.py`。
+- **规则成章与证据引用**：新增 `core/proof_materials.py` 统一证明材料规则与资产匹配；`evidence_section.py` 按 ★/▲ 条款和评分项生成逐条响应要点、待补材料、已匹配资产附件引文（每资产最多 3 条）并清理 HTML 注释标记；修复旧显式空 `manual_fields_json='[]'` 的 legacy 章节链接保护；评分作用域可自动映射但显式跨包仍拦截；无证据时保护既有正文。Word 导出 Heading 1–3 使用自动编号并清理 Markdown 手工标题编号。
+- **隔离副本复验**：从 `round2-clausecheck2` 复制到 `.tmp-e2e/quality-20261218/round3-final`，三样例连续三次重建矩阵、按条款／评分章节规则重生成并导出（`force_skip_gate=True`，离线非生产）。结果：占位符 **168→60**；强制条款入库／矩阵 43/43；宽松响应 **7/43→43/43**（全部草稿）；正式响应 **0/43**；正文有效 **1→43**；证据关联／有效／充分仍 0；评分草稿 30/30、正文及材料完整 **2/30→26/30**；重复段落比例 **0.0844→0.0508**；暗标泄漏 0；严格证据未命中 **134/397→266/642**（分类错误 180、文本匹配失败 32、真实缺证 31、证据未关联 15、待人工核实 8，口径敏感，仅作人工排查清单）。三份 DOCX 结构检查封面／TOC 域／缺失附录／页码／表格／Markdown 与身份泄漏通过。详见 [2026-12-19 第三轮质量验收](evaluation/2026-12-19-round3-quality-acceptance.md)。
+- **自动化结果**：SQLite 全量 `python -m pytest -q` **372 passed、4 skipped、1 warning**（跳过项为需显式测试库的 PostgreSQL 集成测试；1 条 Starlette/httpx 弃用警告）；`ruff check backend tests scripts` 通过；`node --check` 全部前端脚本通过；`node tests/workspace_matrix_dom.test.mjs` 输出 `{"ok":true,"patches":17}`。
+- **未覆盖／限制**：未调用真实模型、未外发样例、未做真实浏览器逐项点击与 Word 人工验收、未运行一次性隔离 PostgreSQL 集成回归；SQLite v15／`b08_0007`／生产切流继续暂缓。正式响应与人工确认由业务完成，未自动确认草稿、未批量豁免、未截断百分比。
+
 ## 2026-12-18 00:05：导出快照并发一致性修复与缺失材料分册过滤修复
 
 - **P0 导出快照一致性**：新增 `repositories/export_snapshots.py`，在单个事务内读取标书、要求清单与响应矩阵源数据；`transaction(repeatable_read=True)` 在 PostgreSQL 使用 `REPEATABLE READ`，SQLite 显式 `BEGIN` 固定 WAL 读快照。`approval_content.build_export_snapshot` 对该快照计算内容摘要；Worker `export_docx` 在导出前只构建一次快照，`validate_export` 与 Word 渲染（矩阵行、缺失材料、评分索引、偏离表、清单统计）共用同一快照，校验后不再调用 `response_matrix.get_matrix` 重读数据库。回归 `test_export_renders_from_validated_snapshot_despite_concurrent_score_change` 在 `validate_export` 返回后立即将评分要求由 20 分改为 77 分（同时确认数据库已为 77 分），Worker 生成的 DOCX 仅含 20 分、不含 77 分。
@@ -675,3 +697,114 @@ python scripts/eval_requirement_recall.py \
 - **候选与常规指标**：第二轮源文候选由 55 调整为 44（01/02/03＝1/26/17），44/44 回查原文 ★／▲；`text_hit` 26/44（59.09%，分样例 1/1、13/26、12/17）；强制条款逐条响应仍为「未检出／无法评估」、逐条抽取 0；评分规则草稿覆盖 30/30、正式响应 0/30、豁免 0/30、正文及材料完整 2/30（第一轮 8/30）；常规指标与暗标泄漏 0 不变。
 - **自动化检查**：SQLite 全量 `pytest -q` **298 passed、4 skipped**（较上轮 291 增加 7 项：4 个 P1 回归、1 个图表暗标回归、2 个 golden 指标／数据校验回归）；`ruff check backend tests scripts`、逐文件 `node --check frontend/web/*.js frontend/desktop/*.js`、`git diff --check` 通过。
 - **未实现／未覆盖**：条款级落库及来源文档／包号／页码／条款编号业务关联仍未实现（golden 已预留 `clause_no`／`package`／`page`／`source_offset` 字段作为下一阶段 v15／`b08_0007` 设计基线），逐条 ★／▲ 响应覆盖率仍为 0/44；未重新调用真实模型、未运行 PostgreSQL 全量回归与 Word 人工验收；真实投标仍不建议放行。
+
+## 真实业务质量验收（八）：复核七轮 3 个 P1／2 个 P2／1 个 P3 修复（2026-12-19 00:56）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md) 第 14 节；本轮只做代码修复、回归测试、文档更正与两轮已有产物复算，未重新调用真实模型。
+
+- **P1-1 跨包同文条款去重**：`source_mandatory_clauses()` 只在同一来源区域（偏移差 ≤2000、页码兼容、已知包号一致）内将表格候选与正文候选合并；表格候选之间仅不同表格块且 `row_context` 相同的重复解析副本合并，同表不同行永不合并；新增 `table_start`／`row_index`／`column_index`／`row_context`／`package`（表头包号列）。构造 `| 包号 | 标记 | 技术要求 |` 第 1／2 包同文行返回 2 条，`offset` 不同、`package` 为第1包／第2包；真实 02 候选仍为 26。
+- **P1-2 小数参数误切**：新增 `_dotted_number_is_clause_number()`，三段及以上点号编号仍识别，两段编号排除计量单位（`秒`／`个百分点`／`倍`／`米`／`寸`／`个月`／`个工作日` 等）与 0 开头小数；跨行、跨页与句末同行反例均保留 `1.5秒`／`99.9个百分点`，真实 `2.31可自定义…` 与 `1.1.31图书…` 边界仍生效。
+- **P1-3 反向标记列漏抽**：`_scan_table_clauses()` 优先按表头识别技术要求列，再从相邻清空列回退并跳过 `无`／`/`／`—`／纯数字／名称列／元数据表头列；构造 `| 序号 | 技术要求 | 标记 | 备注 |`＋`| 1 | 必须提供原厂授权书 | ★ | 无 |` 返回 1 条「必须提供原厂授权书」。
+- **P2-1 Golden 归一化与阈值**：`_strip_html_tags()` 只清理显式 HTML 标签／注释，`<10ms`／`>100Mbps` 比较参数保留；候选新增 `plain_text` 在压缩前剥离标签；截断阈值改为 `len(candidate)*5 >= len(golden)*3` 且 ≥6 字，6/11＝54.55% 不命中。
+- **P2-2 星号编号换行**：`_NEXT_CLAUSE_LINE_RE` 与新增 `_INLINE_STAR_ITEM_RE` 同步识别 `*4、`／`＊4、`，换行与同行四种变体均只返回「必须提供授权书」。
+- **P3 与来源偏移指标**：§13.3 排除标记数字 40 更正为 27（0＋15＋12），测试固化 0／15／12；`golden_clause_stats()`／`aggregate()` 新增 `source_offset_checked_count`／`source_offset_matched_count`／`source_offset_match_rate`，`matched_items` 增加偏移匹配标记，CLI 输出 `offset=匹配/检查`。
+- **两轮复算**：第一轮与第二轮一致，源文候选 44（01/02/03＝1/26/17），43 条 golden 全部命中且完全一致，唯一假阳性仍为 02 第 1439 行 ▲，来源偏移 43/43（100%）；`text_hit` 26/44（59.09%）；评分规则草稿覆盖 30/30、正式响应 0/30、豁免 0/30、正文及材料完整第一轮 8/30／第二轮 2/30；常规指标与暗标泄漏 0 不变。
+- **自动化检查**：SQLite 全量 `pytest -q` **304 passed、4 skipped**（较上轮 298 增加 6 项回归）；`ruff check backend tests scripts`、`git diff --check` 通过。
+- **未实现／未覆盖**：暂缓 SQLite v15／`b08_0007` 条款落库，逐条 ★／▲ 响应覆盖率仍为 0/44；未重新调用真实模型、未运行 PostgreSQL 全量回归与 Word 人工验收；小数参数依赖单位词表，同页紧邻且行上下文完全相同的独立分表无法仅凭文本区分；真实投标仍不建议放行。
+
+## 真实业务质量验收（九）：复核八轮 3 个 P1／1 个 P2 修复（2026-12-19 01:19）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md) 第 15 节；本轮只做代码修复、回归测试与两轮已有产物复算，未重新调用真实模型、未运行 PostgreSQL 与 Word 人工验收。
+
+- **P1-1 正文吞掉多包表格**：`source_mandatory_clauses()` 正文—表格去重改为一条正文最多吸收一条表格候选（`consumed_prose`），被吸收表格的已知 `package` 回填给正文；构造正文＋第 1／2 包同文表格行返回 2 条、包号第1包／第2包，单包重复解析仍合并为 1 条，真实 02 候选仍为 26。
+- **P1-2 计量单位误伤真实编号**：易作词首的单字符单位（`安`／`年`／`月`／`日`／`元`／`度` 等）只在后接标点／空白／测量后缀（`以上`／`以内`／`内` 等）时算计量单位；`2.31安全要求…`、`。2.31安装调试…`、`2.31年度…`、`2.32元数据…` 均切回「必须提供授权书」；`1.5秒。`、`99.9个百分点以上。`、`1.5年。`、`2.5秒。` 仍完整保留。
+- **P1-3 复合表头错抽／漏抽**：新增 `_requirement_header_score()` 区分名称列（`参数名称`）、元数据列、泛要求词与显式要求短语，`技术参数说明` 含要求关键词优先于 `说明`；构造 `| 参数名称 | 标记 | 技术要求 |` 抽「必须低于10ms」，`| 标记 | 技术参数说明 |` 抽「必须提供原厂授权书」，`| 参数 | 标记 | 技术要求 |` 同距离优先 `技术要求`。
+- **P2 Golden 同文偏移歧义**：`golden_clause_stats()` 配对排序在文本质量相同后优先 `offset_aligned`；同文 Golden 偏移 10／50、仅偏移 50 候选时匹配 G2、G1 未匹配，来源偏移 1/1（100%），双候选时 2/2。
+- **两轮复算**：第一轮与第二轮一致，源文候选 44（01/02/03＝1/26/17），43 条 Golden 全部命中且完全一致，唯一假阳性仍为 02 第 1439 行 ▲，来源偏移 43/43（100%）；`text_hit` 26/44（59.09%）；评分规则草稿覆盖 30/30、正式响应 0/30、豁免 0/30、正文及材料完整第一轮 8/30／第二轮 2/30；常规指标与暗标泄漏 0 不变。
+- **自动化检查**：SQLite 全量 `pytest -q` **308 passed、4 skipped**（较上轮 304 增加 4 项回归，专项 32 passed）；`ruff check backend tests scripts`、`git diff --check` 通过。
+- **未实现／未覆盖**：暂缓 SQLite v15／`b08_0007` 条款落库与 02 第 1439 行假阳性治理，逐条 ★／▲ 响应覆盖率仍为 0/44；未重新调用真实模型、未运行 PostgreSQL 全量回归与 Word 人工验收；单字符单位后接非测量后缀词（如「1.5度电」）与混合语义新表头仍可能受启发式边界限制；真实投标仍不建议放行。
+
+## 真实业务质量验收（十）：复核九轮 3 个 P1／2 个 P2 修复（2026-12-19 02:07）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md) 第 16 节；本轮只做代码修复、回归测试、文档同步与两轮已有产物复算，未重新调用真实模型、未运行 PostgreSQL 与 Word 人工验收。
+
+- **P1-1 跨包行顺序丢失技术要求**：`source_mandatory_clauses()` 改为「表格解析副本去重 → 正文—表格全局质量排序一对一匹配 → 合并并按偏移排序」；匹配按完全一致 > 包含、已知包号一致、文本重合比例、偏移距离排序，且保留更完整文本（表格更长时保留表格候选并吸收短正文）。正文 `★…有效授权证明。`＋第1包长文本（含「及第三方检测报告」）／第2包短文本现保留 2 条，各包实质要求完整；交换表格行顺序结果一致；仅长表格行时保留完整表格文本。
+- **P1-2 ★／▲ 标记错误合并**：正文—表格匹配与表格重复解析去重均要求 `marker` 完全一致；正文 ★＋第1包 ▲／第2包 ★ 表格现为第1包 ▲、第2包 ★；仅 ▲ 表格与 ★ 正文不合并。
+- **P1-3 带单位技术表头漏抽**：新增 `_strip_header_annotations()`／`_header_label()`，先移除表头括号注解再判定语义；`| 标记 | 技术要求（单位：ms） |`＋`| ★ | 响应时间必须低于10ms |` 现返回「响应时间必须低于10ms」，`技术参数(单位:mm)` 同样生效，`单位（万元）` 仍按元数据处理。
+- **P2-1 正文＋重复表格副本重复计数**：先 `_dedupe_table_occurrences()` 合并重复解析副本（同 marker、同 `row_context`、同来源区域、文本重叠，保留更长文本），再与正文一对一匹配；两个重复表格／正文＋一个表格／正文＋两个重复表格均返回 1 条。
+- **P2-2 多字符计量单位吞编号**：多字符单位须满足后续边界／测量后缀，弱后缀 `内＋文本` 结合前句是否期待数值与编号连续性判断；`2.31像素要求不低于百万。`、`2.31工作日内须提供服务。` 换行／同行变体均只返回「必须提供授权书」，真实 `1.5秒。`、`99.9个百分点以上。`、`1.5年。`、`2.5秒。` 与「屏幕分辨率不低于 2.31像素。」保持完整。
+- **两轮复算**：第一轮与第二轮一致，源文候选 44（01/02/03＝1/26/17），43 条 Golden 全部命中且完全一致，来源偏移 43/43（100%），唯一假阳性仍为 02 第 1439 行 ▲；`text_hit` 26/44（59.09%）；评分规则草稿覆盖 30/30、正式响应 0/30、豁免 0/30、正文及材料完整第一轮 8/30／第二轮 2/30；常规指标与暗标泄漏 0 不变。
+- **自动化检查**：SQLite 全量 `pytest -q` **313 passed、4 skipped**（较上轮 308 增加 5 项回归，专项 37 passed）；`ruff check backend tests scripts`、`git diff --check` 通过。
+- **未实现／未覆盖**：暂缓 SQLite v15／`b08_0007` 条款落库与 02 第 1439 行假阳性治理，逐条 ★／▲ 响应覆盖率仍为 0/44；未重新调用真实模型、未运行 PostgreSQL 全量回归与 Word 人工验收；跨表远距离同文行不合并，特殊单位／语序仍可能受启发式边界限制；真实投标仍不建议放行。
+
+## 真实业务质量验收（十一）：复核十轮 2 个 P1／2 个 P2 修复与第 1439 行假阳性治理（2026-12-19 02:27）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md) 第 17 节；复算明细 `quality-metrics-review10.json`（两轮目录各一份，未入库）；本轮只做代码修复、回归测试、文档同步与两轮已有产物复算，未重新调用真实模型。
+
+- **P1-1 长正文跨包错误归属**：新增 `_prose_package_context()` 识别正文标记同行前缀或紧邻上一行的明确包号并写回 `package`；`_merge_prose_and_table_candidates()` 对无包号正文同质量命中多个不同包表格行判为歧义，表格已覆盖全文时只丢弃重复正文且不回填包号，正文更长时保留无包号正文且不改写表格，禁止仅凭偏移距离赋包号。构造 `第1包：★…授权证明及第三方检测报告。`＋第1／2包同文短表格行，交换行顺序均稳定输出第1包长条款、第2包短条款；无包号长正文＋两包短表格行两种顺序均为无包号长正文＋第1包／第2包各一条短条款。
+- **P1-2 重复表格覆盖同表独立条款**：`_dedupe_table_occurrences()` 改为完全一致优先、包含关系次之的全局排序并查集一对一匹配，同表行永不互相合并；同一表格含短／长包含关系两行并整体重复 2／3 份，单表与重复、短在前与长在前均稳定保留短条款、长条款各 1 条，不再出现长条款重复或短条款被覆盖。
+- **P2-1 真实参数截断**：`_VALUE_EXPECTING_TAIL_RE` 增加期限表达（`应在／须在／需在／应当／必须／需要／应于／须于／需于` 等）并收窄弱语义尾巴；`_starts_measurement_unit()` 的多字符单位统一以「非弱后缀边界，否则前文明确期待数值且编号不连续」判定；`★设备应在\n1.5个工作日内完成安装。`、`★投标人须在\n1.5工作日内完成安装。`、`★屏幕要求不低于\n1.5英寸显示屏。` 均完整保留参数，`2.31像素要求不低于百万。`、`2.31工作日内须提供服务。` 仍切为「必须提供授权书」。
+- **P2-2 空格绕过编号保护**：`_WEAK_MEASUREMENT_FOLLOW_RE` 的 `内` 后前瞻兼容普通空格、全角空格与制表符；新增 `_INLINE_DOTTED_ITEM_RE` 使同行空格分隔的点号编号经 `_is_inline_item_start()` 确认后切分。`★必须提供授权书 2.31工作日内 须提供服务。` 的普通空格／制表符／全角空格变体均只返回「必须提供授权书」。
+- **02 第 1439 行 ▲ 假阳性治理**：新增 `_table_name_column_marker_labels()`／`_prose_marker_is_flow_product_label()`，跳过正文流行首同标记＋短片段匹配同页邻近（≤3000 字符）表头货物名称列产品标签前缀的列交错副本；02 第 1439 行 ▲（`▲文献管理系统升级`）不再输出候选，01／03 不变，真实正文条款正例仍保留。
+- **两轮复算**：第一轮与第二轮一致，源文候选 43（01/02/03＝1/25/17），43 条 Golden 全部命中且完全一致、假阳性 0、假阴性 0，准确率／召回率／完整率均 1.0，来源偏移 43/43（100%）；`text_hit` 26/43（60.47%）；强制条款逐条响应仍「未检出／无法评估」、逐条抽取 0；评分规则草稿覆盖 30/30、正式响应 0/30、豁免 0/30、正文及材料完整第一轮 8/30／第二轮 2/30；其余常规指标与暗标泄漏 0 与上一轮完全一致。
+- **自动化检查**：SQLite 全量 `pytest -q` **319 passed、4 skipped**（较上轮 313 增加 6 项回归，专项 `tests/test_eval_quality_metrics.py` 43 passed）；`ruff check backend tests scripts`、`git diff --check` 通过（未改前端脚本）。
+- **未实现／未覆盖**：暂缓 SQLite v15／`b08_0007` 条款落库，逐条 ★／▲ 响应覆盖率仍为 0/43；未重新调用真实模型、未运行 PostgreSQL 全量回归与 Word 人工验收；正文包号识别限于同行尾部或紧邻上一行，多包歧义且正文更长时保留无包号候选；跨表远距离同文行不合并，特殊单位／语序与无对应表格块的极端列交错仍可能受启发式边界限制；真实投标仍不建议放行。
+
+## 真实业务质量验收（十二）：复核十一轮 3 个 P1／2 个 P2 修复（2026-12-19 13:16）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md) 第 18 节；复算明细 `quality-metrics-review11.json`（两轮目录各一份，未入库）；本轮只做代码修复、回归测试、文档同步与两轮已有产物复算，未重新调用真实模型。
+
+- **P1-1 真实样例包号归属与 Golden 指标**：`golden_clause_stats()`／`aggregate()` 新增包号检查／识别／归属正确数及识别率、归属准确率，标记检查／一致数与一致率，文本＋标记＋包号联合完全匹配数与匹配率，`matched_items` 增加对应明细，CLI 输出 `pkg=… rec=… marker=… joint=…`；`_normalize_package_token()` 只规范化捕获到的包号表达并新增章节标题／单包项目名／表格单元格／同行前缀包号上下文与 `package_candidates`。两轮真实样例包号归属由 0/42 变为 42/42（02 第1包 10 条、第2包 15 条，03 第2包 17 条），标记一致 43/43，联合完全匹配 43/43。
+- **P1-2 产品名称过滤误删真实条款**：`_prose_marker_is_flow_product_label()` 要求严格产品名前缀片段＋后续编号列表交错证据，并保护以「必须／应／需／支持／提供／配备」等开头的独立正文；`▲服务器 必须支持双电源热插拔。` 配同页 `| ▲服务器 | 普通技术要求 |` 现保留「服务器必须支持双电源热插拔」，02 第 1439 行列交错副本仍被过滤。
+- **P1-3 同行小数规格与参数区间被截断**：`_VALUE_EXPECTING_TAIL_RE` 增加配置／设备规格类表达，`_preceding_continues_number()` 通过 `_preceding_number_is_list_item()`／`_dotted_number_follows_value_unit()` 限定为显式列表编号；`★应配备 1.5英寸显示屏。`、`★设备应配备 1.5英寸显示屏。`、`★设备应在1.4小时至 1.5小时内完成安装。` 及空格变体现分别完整保留「应配备1.5英寸显示屏」「设备应配备1.5英寸显示屏」「设备应在1.4小时至1.5小时内完成安装」。
+- **P2-1 包号规范化误取标题设备数量**：`第一包：3台服务器` 标题现归属第1包而非第3包；`第1包、第2包：★…` 保留 `package=None` 与 `package_candidates=['第1包','第2包']`；`项目名称：…（包2）` 识别为第2包，预算行「其中包1…包2…」不触发单包归属；同页延迟整页表格副本与正文包号冲突时保留较早继承包号。
+- **P2-2 单位与「内」之间空白绕过**：`_WEAK_MEASUREMENT_FOLLOW_RE` 允许 `内` 前存在空白；`★必须提供授权书 2.31工作日 内须提供服务。` 现只输出「必须提供授权书」。
+- **两轮复算**：第一轮与第二轮一致，源文候选 43（01/02/03＝1/25/17），43 条 Golden 全部命中且完全一致、无假阳性与假阴性，准确率／召回率／完整率均 1.0，来源偏移 43/43（100%），包号识别 42/42（100%）、包号归属 42/42（100%）、标记一致 43/43（100%）、联合完全匹配 43/43（100%）；`text_hit` 26/43（60.47%）；强制条款逐条响应仍「未检出／无法评估」、逐条抽取 0；评分规则草稿覆盖 30/30、正式响应 0/30、豁免 0/30、正文及材料完整第一轮 8/30／第二轮 2/30；其余常规指标与暗标泄漏 0 不变。
+- **自动化检查**：SQLite 全量 `pytest -q` **325 passed、4 skipped**（较上轮 319 增加 6 项回归，专项 `tests/test_eval_quality_metrics.py` 49 passed）；`ruff check backend tests scripts`、`git diff --check` 通过（仅换行符提示）。
+- **未实现／未覆盖**：仍暂缓 SQLite v15／`b08_0007` 条款落库，逐条 ★／▲ 响应覆盖率仍为 0/43；未重新调用真实模型、未运行 PostgreSQL 全量回归与 Word 人工验收；章节包号继承依赖明确 `第X包…：`／单包项目名表达，其他包号写法仍可能漏识别，多包并列保留 `package=None` 与 `package_candidates` 供人工确认；产品名称过滤、配置类前文期待表达与同页延迟副本合并仍为启发式；真实投标仍不建议放行。
+
+## 真实业务质量验收（十三）：复核十一轮验收核对、独立标注样本与端到端计划（2026-12-19 13:27）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md) 第 19 节；本轮不修改条款抽取逻辑，只增加独立标注审计夹具与脚本并核对口径、skip 清单和验收计划。**结论：仍不能判定端到端或条款落库验收通过，继续暂缓 SQLite v15／`b08_0007`。**
+
+- **`text_hit 26/43` 与 Golden 43/43**：前者检查 active `requirement_items`（排除 `rejected`／`conflict`）拼接文本是否包含每条源文条款前 16 字，不校验标记与包号；后者只比较离线 `source_mandatory_clauses()` 候选与 Golden 的文本／标记／包号／来源偏移。17 条失配＝02 安徽 12 条（10 条上游需求抽取未包含，行 1179／1550／1700／1766／1936／2002／2109／2116／2130／2228；2 条仅存于 `scoring/conflict`，行 1954／2032）＋03 海关 5 条（3 条上游改写／重组，行 143／228／465；2 条上游未抽取，行 139／552）；这 17 条不会进入响应矩阵或逐条 ★／▲ 覆盖，`text_hit` 不等于逐条命中／响应。
+- **4 个 skipped 测试**：全部在 `tests/test_postgres_migration.py`（模块级 `skipif(not db_connection.is_postgres())`，未设 `BID_TEST_DATABASE_URL` 走默认 SQLite）：`test_dry_run_apply_checksums_sequence_and_nonempty_refusal`（70）、`test_corrupt_object_or_unstopped_writers_cannot_migrate`（89）、`test_column_drift_rolls_back_partial_import`（100）、`test_runtime_role_can_write_business_but_not_schema`（110）；PostgreSQL 方言、迁移校验与回滚、运行时角色权限隔离均未实测，不能标为 PostgreSQL 已通过。复现：`.venv\Scripts\python.exe -m pytest -rs -q --tb=no` 输出 `325 passed, 4 skipped`；设置独立空库的 `BID_TEST_DATABASE_URL`（角色需 CREATEDB／CREATEROLE，严禁指向生产）后运行 `pytest tests/test_postgres_migration.py -q` 与全量 `pytest -q`。
+- **独立标注样本**：新增冻结夹具 `tests/fixtures/heldout_clause_extraction_20261219.json` 与只读审计脚本 `scripts/audit_heldout_clause_cases.py`（15 个 case、18 条期望条款，覆盖单包文档、跨标题／跨页表格、包标题切换、通用章节继承终止、同行／表格多包并列、标题设备数量、表格包号列覆盖、设备规格与参数区间、编号／空白边界、产品名交错过滤正反例）；运行结果 **14/15 case 通过，文本 18/18、标记 18/18、包号 17/18、联合完全匹配 17/18、误报 0、漏报 0**。新增 **P1 缺口 H04**：`第2包 软件平台：` 后接 `第四部分 通用商务条款（不区分包号）`，条款仍继承 `第2包`（`package_source='inherited'`），期望 `None`；真实文件通用商务／合同／附件章节可能被错误归属上一包，建议落库前修复并补回归。
+- **未运行项与授权**：真实模型端到端、隔离 PostgreSQL 回归、Word 人工验收均未运行；真实模型调用或外发样例须先取得用户明确授权。退出条件见报告第 19.4 节：真实模型端到端须 Golden 43/43＋heldout 15/15（含 H04）、`text_hit` 43/43、逐条强制条款可识别且有响应／证据、暗标泄漏 0；隔离 PostgreSQL 须 4/4 且全量 0 失败 0 跳过；Word 人工检查表 P1／P2 为 0；任一未过不得宣称落库或端到端验收通过。
+- **本轮检查**：`ruff check backend tests scripts`、`git diff --check` 通过（仅 LF/CRLF 提示）；本轮重跑 SQLite 全量 `python -m pytest -q` **325 passed、4 skipped**（64.37s，1 warning），`pytest -rs -q --tb=no` 确认 4 个 skipped 为上述 PostgreSQL 测试；未调用真实模型、未外发样例、未修改抽取代码。
+
+## 真实业务质量验收（十四）：复核十二轮包号作用域、条款入链与独立样本回归（2026-12-19 14:02）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md) 第 20 节；本轮修复包号作用域与继承、独立样本自动回归、强制条款进入需求库／响应矩阵、角色词误替换与无证据事实语料口径，并同步三阶段验收顺序。**结论：包号作用域、回归与 43/43 条款入矩阵已可复现，但逐条响应仅 7/43（16%）、占位符 168、评分正式响应 0/30，真实模型／PostgreSQL／Word 验收未运行，仍不能判定端到端或落库验收通过；继续暂缓 SQLite v15／`b08_0007`。**
+
+- **包号作用范围与继承（P1）**：`scripts/eval_quality_metrics.py` 统一四层上下文：`_document_package_context()` 只认显式项目名单包初始作用域；`_package_heading_context()` 支持标题前导包号列表／范围与尾部括号包号且仅在标题行后生效；`_package_index()` 通过 `_general_scope_heading()` 识别通用章节并重置继承；`_package_cell_context()` 识别表格「所有包／全部标包／通用／不分包／不区分包号」并保护 `general` 不被继承回填；`_parse_package_number()` 支持中文数字；范围与并列表达输出 `package=None` 与 `package_candidates`。复核六场景全部符合预期：通用商务章节 `None`；`## 技术参数（包2）` 前文无包号后文第2包；第1包后切换第2包；表格「所有包」显式通用；「第十一包 软件平台：」得第11包；`第1包至第3包：★…` 得三候选、`package_source='prefix'`。
+- **独立样本自动回归**：原 `heldout_clause_extraction_20261219.json` 转为 `tests/fixtures/clause_extraction_regression.json`（15 case、18 期望条款）并由 `tests/test_clause_extraction_regression.py` 参数化接入 pytest；新增子进程测试确认脚本任一 case 失败默认退出码 1、仅 `--allow-mismatch` 返回 0。`scripts/audit_heldout_clause_cases.py` 默认 fixture 指向回归夹具，旧 `--fail-on-mismatch` 参数已移除。第一批复跑 **15/15、18/18 联合匹配、误报／漏报 0**。第二批独立样本 `tests/fixtures/heldout_clause_extraction_batch2.json`（B01–B10、10 case、24 期望）复跑 **10/10、24/24、误报／漏报 0**，保持独立未并入 pytest。
+- **强制条款接入业务链路（P1）**：新增共享扫描模块 `backend/bid_agent/analysis/mandatory_clauses.py`，离线评估与生产抽取共用；`schemas/requirements.py` 的 `SourceRef` 新增可选 `line／offset／marker／package／package_candidates／package_source／kind`，复用既有 `source_refs_json`，无新 DB 列／迁移；`services/requirement_extract.py` 逐条生成 `field_key=clause:…` 强制条款需求项，重复出现追加 `#2`，写入来源引用与追踪字段；`requirement_llm_refine.py`、`score_coverage.py`、`repositories/responses.py`、`response_matrix.py` 支持 `clause:` 分组、矩阵包号隔离及行级追踪字段 `requirement_marker／requirement_package／requirement_package_candidates／requirement_source_line／requirement_source_offset`。新增 `tests/test_mandatory_clause_chain.py` 两项测试（抽取字段与身份键；API 抽取→requirements stage→outline→rebuild matrix 5 条 clause 行全为 mandatory 且追踪字段齐全）。
+- **真实样例与隔离副本复验**：只读调用生产 `extract_requirements_from_parsed` 处理 round2 三份 parsed markdown，01／02／03 分别得 1／25／17 条、共 **43 条**强制条款需求，与 Golden 精确比对文本 43/43、标记 43/43、包号 43/43。隔离干净基线副本 `.tmp-e2e/quality-20261218/round2-clausecheck2/`（复制 round2 后删除 `requirement_items` 与 `requirement_responses` 再抽取并重建矩阵；原库未修改）得到矩阵 clause 行 1／25／17 全部 mandatory，`mandatory_clause_extraction` **43/43（覆盖率 1.0）**，`mandatory_clause_response` 为 **7/43（16.28%）**（01 0/1、02 2/25、03 5/17），36 条缺失因旧章节正文未重新生成、未响应对应条款。指标见副本 `quality-metrics-after-reextract.json`。
+- **混合历史库已知限制**：复制 round2 后保留原混合版本需求草稿（`b07-rule-v2` 与 `b07-hybrid-v1` 并存）直接重抽取，`rebuild_matrix` 调用 `sync_scoring_requirements()` 后 clause 行消失、矩阵 clause 为 0，并把旧非 scoring 草稿变为 `conflict`；干净需求基线副本无此问题，混合版本历史库重抽问题尚未修复，原 round2 数据库未修改。
+- **成章质量与指标口径**：第二轮占位符 168 分布 01／02／03＝44／57／67；评分规则 30 条全部 `drafted`、正式响应 0/30、正文及材料完整 2/30（01 1/8、02 1/13、03 0/9），因旧真实模型产物未重跑，本轮未改变。修复 `evidence_section.py` `_PERSON_ROLE` 无分隔符时把普通角色表述误替换为 `【待补充】`，新增停用词保护与回归；`draft_section_with_llm` 提示禁止编造材料中没有的量化承诺。`scripts/eval_quality_metrics.py` 的 `evaluate_sample()` 扩展读取 `enterprise_assets` 更多字段、`enterprise_asset_parses.result_json` 与 requirements `source_refs` 引文，两轮 `unevidenced_facts` 复算由旧 39／50 变为 **0／0**（属语料覆盖修正，token substring 匹配较粗，不等同人工核实全部事实）。两轮复算文件为 `quality-metrics-after-clausechain.json/.txt` 与 `round2/quality-metrics-after-clausechain.json/.txt`。
+- **三阶段验收顺序**：报告第 20.5 节明确「阶段一 隔离环境开发验证（不新增 DB 列，复用 `source_refs_json`）→ 阶段二 数据库迁移评审与隔离集成验收（一次性 PostgreSQL、获授权后真实模型端到端、Word 人工）→ 阶段三 生产启用」；逐条响应可先在隔离环境验证，不等待 v15／`b08_0007`。当前阶段一进行中、阶段二／三未开始；真实模型调用／样例外发须先取得用户明确授权，未运行项不得标通过。
+- **自动化检查**：SQLite 全量 `python -m pytest -q` **348 passed、4 skipped**（58.57s，1 warning；较上轮 325 增加 23 项）；4 个 skipped 仍为 `tests/test_postgres_migration.py`（70／89／100／110 行，未设置 `BID_TEST_DATABASE_URL`）；`ruff check backend tests scripts`、`git diff --check`（仅 LF/CRLF 提示）、逐文件 `node --check frontend/web/*.js frontend/desktop/*.js` 通过；两批独立样本复跑结果见上。
+- **未运行／未覆盖**：真实模型端到端（未调用、未获授权）、隔离 PostgreSQL 回归（4 skipped）、Word 人工验收、生产切流均未运行；SQLite v15／`b08_0007` 继续暂缓；真实投标仍不建议放行。P1 待办：36/43 逐条响应缺失、混合版本历史库重抽 clause 行丢失、占位符 168／评分正式响应 0/30／正文及材料完整 2/30、真实模型／PostgreSQL／Word 验收未运行。
+
+## 真实业务质量验收（十五）：复核十三轮包号作用域、指标拆分、严格证据与混合历史库重抽（2026-12-19 14:38）
+
+详见 [2026-12-18 质量验收报告](evaluation/2026-12-18-quality-acceptance.md) 第 21 节；隔离复验明细 `round2-clausecheck2/quality-metrics-scope-evidence.json/.txt`、`round2-clausecheck2/clause-gap-attribution.json`、`round2-mixed-recheck/mixed-recheck-report.json`；本轮未调用真实模型、未外发样例、未修改原始 round2 数据库。
+
+- **P1 多包条款身份与跨包匹配**：新增 `backend/bid_agent/core/package_scope.py`，统一 `single／multi／general／unknown` 四类作用域；`field_key` 分别为 `clause:第N包:…`、`clause:multi:第1包,第2包:…`、`clause:general:…`、`clause:unknown:…`，候选包集合规范化排序后进入身份；`response_matrix.py`、`repositories/responses.py`、`score_coverage.py`、`bid_analysis.py`、`evidence_section.py` 使用同一作用域规则匹配章节与判断冲突，未确定行新增 `section_link_pending_scope`／`requirement_scope*` 与待人工确认 warning；`analysis/mandatory_clauses.py` 补 `_section_is_general()` 使通用章节下正文／表格得到 `package_source='general'`。回归覆盖复核 3 类跨包场景、通用优先公共章节、未确定不自动绑定、同正文四作用域不同身份与候选顺序不变。
+- **P1 强制条款响应指标拆分**：`scripts/eval_quality_metrics.py` 的 `mandatory_clause_stats()` 以固定 `source_clause_total` 为分母（冲突／掉行不缩小分母），保留宽松 `responded/rate` 兼容字段并新增源文抽取、需求入库、矩阵覆盖、宽松响应、正式响应（`responded`）、有效豁免（`waived`）、正文且证据充分（`content_evidence_*`）指标。干净基线副本复算：源文抽取 43/43、需求入库 43/43、矩阵覆盖 43/43、宽松响应 **7/43（16.28%）**、正式响应 **0/43**、有效豁免 **0/43**、正文且证据充分 **0/43**；7 条宽松命中的实际状态全为 `drafted`（02 两条所在章节 8423 字含 7 占位符，03 五条所在章节 3110 字含 4 占位符）。36 条缺失全部为 `drafted`：35 条章节正文含 `【待补充】`、1 条旧正文未含新条款文本、4 条另有 missing_materials；按章节分布技术响应 32／商务响应 4。明细见 `clause-gap-attribution.json`。
+- **P1 严格证据来源检查**：保留宽松 `unevidenced_facts`（三样例复算均 0）；新增 `classify_fact_type()`／`strict_evidence_fact_stats()` 与 `strict_evidence_facts`，按招标原文／有效企业资质资产／人员业绩与历史合同／产品检测资料／经确认响应五桶限定来源，排除非 active 或 expired／invalid 资产。三样例严格未命中 **130/397（32.75%）**（01 42/135、02 36/116、03 52/146），分类型为企业资质 17/83、人员业绩 18/107、招标要求 14/94、技术参数 31/31、服务承诺 50/50；修复 `履约` 宽泛关键词误分类并补 `合同金额` 等招标词。该指标为启发式 token 检查，不等同人工事实核实；宽松 0 不能解释为全部事实已被证据支持。
+- **P1 存量混合版本库重抽修复**：`repositories/requirements.py` 的 `_select_latest_extractor()` 忽略 conflict 壳行、在 active 行中选最新版本；`replace_drafts()` 按 `confirmed/rejected > draft > conflict` 选既有行，人工确认行保留 id 与状态并迁移版本，未命中人工审核行保留，被响应引用的旧草稿转 conflict 并迁移、未被引用草稿清理。隔离副本 `.tmp-e2e/quality-20261218/round2-mixed-recheck/`（自历史失败混合副本复制，原库未改）重抽取后：三样例 clause 需求 1／25／17，连续 3 次 `rebuild_matrix` 矩阵 clause 行稳定 1／25／17 且每次唯一 requirement 数相同；副本报告 `mixed-recheck-report.json`。新增 `test_reextract_after_hybrid_and_mixed_conflict_keeps_matrix_rows_stable` 覆盖规则→混合→人工确认／响应→再次规则重抽→连续 3 次重建矩阵。
+- **审计脚本 UTF-8**：`scripts/audit_heldout_clause_cases.py` 入口配置 stdout UTF-8，Windows 子进程读取审计输出的解码警告消失。
+- **自动化检查**：SQLite 全量 `python -m pytest -q` **354 passed、4 skipped、1 warning**（较上轮 348 增加 6 项回归）；4 个 skipped 仍为 `tests/test_postgres_migration.py` 70／89／100／110 行（未设置 `BID_TEST_DATABASE_URL` 走默认 SQLite）；专项三文件 **77 passed、1 warning**（仅 Starlette／httpx 弃用）；第一批独立样本审计 15/15、18/18，第二批 10/10、24/24，误报／漏报 0；`ruff check backend tests scripts`、`git diff --check` 退出码 0（仅 LF/CRLF 提示）。
+- **未运行／未覆盖**：真实模型端到端（未调用、未获授权）、隔离 PostgreSQL 回归（4 skipped）、Word 人工验收、生产切流均未运行；SQLite v15／`b08_0007` 继续暂缓。P1 待办：正式响应 0/43、36/43 缺失（35 条占位符＋1 条旧正文未逐条响应）、占位符 168、评分正式响应 0/30、正文及材料完整 2/30、未授权验收项。真实投标仍不建议放行。
+
+## 真实业务质量验收（十六）：GPT 复核七项确定性规则修复、新口径复算与全链路重跑（2026-12-20 01:08）
+
+详见 [第四轮质量验收报告](evaluation/2026-12-20-round4-quality-acceptance.md)；隔离产物 `.tmp-e2e/quality-20261218/round4-final/`（`quality-metrics-round4.json/.txt` 为全链路新基线，`quality-metrics-round3-recomputed.json` 为归档 `round3-final` 新口径复算，`summary.json` 为三样例全链路运行摘要，未入库）。**披露：全链路重跑调用了本机 `.env` 已配置 LLM（既有 `run_quality.py` 写死 `use_llm: True`），模型调用行数 15／20／16，tokens 94,472／91,083／79,959；三份公开招标样例文本经该接口发送。归档复算与自动化测试未调用模型。**
+
+- **七项修复与回归**：① 企业资产跨包／跨型号／授权主体隔离（`core/asset_applicability.py`，接入资产匹配、矩阵字段、证据成章）；② 评测证据充分性改为条款块与显式 marker 绑定，否定备注与其他条款附件不采信，校验资产最新版本；③ `core/proof_materials.py` 拆分 ISO9001／ISO14001／ISO45001／ITSS／安全生产许可证／经营许可证等规则，支持 `all_of`／`any_of`、等级冲突与模板排除；④ `core/waivers.py` 下沉为共享规则并接入响应写入（400）、合规检查（`waiver_validation`）、检查闸门与正式导出（强制跳过也阻断）；⑤ 评测拆分章节正文有效、条款块有效、条款独立响应、条款实质响应、证据充分率，评分材料完整要求本条款自身响应；⑥ 包号解析支持共享单位列表与范围、超 200 包输出 `范围待确认`、收紧单独“通用”误判、屏蔽“分包一年”；⑦ Word 标题清理保留 `2.4GHz`／`3.5mm`／`2026.12` 等参数与日期。
+- **归档 `round3-final` 新口径复算**：宽松响应与章节正文有效仍 43/43，但条款块有效／独立响应／实质响应均 **10/43（23.26%）**（01 1/1、02 3/25、03 6/17）；证据充分仍 0/43；评分正文及材料完整由 26/30 降为 **24/30**（条款块／独立响应 28/30，实质响应 1/30）；严格证据未命中 266/642 不变；重复段落 0.0508；Golden 抽取全 1.0。
+- **全链路 `round4-final` 重跑（2026-12-20 00:31–01:07）**：三份均 `ok=true`，解析 `bid-parser-v2/pdfplumber`，14／19／15 共 48 章节；批准与检查闸门均 `force=False` 通过；每份导出四模板共 12 份 DOCX，`dark_technical` 身份词泄漏 0、含 TOC 域。指标：占位符 **149**（46／60／43）；章节正文有效 **7/48**；条款入库与矩阵行 43/43、宽松／正式／条款独立／实质响应均 **0/43**，证据充分 0；评分草稿覆盖 30/30、正文及材料完整／独立响应／实质响应 **1/30**；严格证据未命中 **348/924（37.66%）**；重复段落 0.0067；Golden 抽取 43/43 全 1.0。条款 0/43 原因：01 唯一条款作用域收紧为 `clause:unknown` 待确认；02／03 包号条款当前不会自动绑定到无包号作用域标题的章节，全部 `uncovered`，需人工绑定或按包号建章。
+- **自动化检查**：SQLite 全量 `pytest -q` **397 passed、4 skipped、1 warning**（较上轮 372 增加 25 项：`test_asset_applicability.py` 5、`test_proof_materials.py` 11、`test_package_scope_boundaries.py` 11、`test_waiver_enforcement.py` 3、`test_eval_quality_metrics.py` 新增 6；另既有用例 3 处裸 `waived` 调整后通过）；4 个 skipped 仍为 `tests/test_postgres_migration.py`（未设置 `BID_TEST_DATABASE_URL`）；`ruff check backend tests scripts` 通过；前端 6 个 JS 逐文件 `node --check` 通过。
+- **未运行／未覆盖**：未接入真实企业资料库试点（GPT 建议第 8 步）；未运行隔离 PostgreSQL 全量回归（4 skipped）；未做 Word 人工排版验收；未改 SQLite／Alembic schema，未切生产。三份样例草稿均不可作为正式投标文件；下一轮优先处理包号条款自动绑定／按包号建章、提示词逐条响应与证据 marker、旧稿合并与占位符治理。

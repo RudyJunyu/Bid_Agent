@@ -42,7 +42,7 @@ Bid_Agent/
 │   ├── docker/                  # backend／frontend Dockerfile（DaoCloud 基础镜像）
 │   └── nginx/                   # 同源反代、上传与流式超时
 ├── requirements/                # base／full／dev 输入与锁文件
-├── scripts/                     # start、smoke、backup、reindex
+├── scripts/                     # start、smoke、backup、reindex、offline_quality
 ├── tests/                       # pytest 回归与旧路由契约夹具
 ├── docs/                        # 方案、架构、实施、部署、验证、样例招标文件
 ├── archives/                    # 历史迁移包说明（非开发基线）
@@ -80,6 +80,10 @@ PostgreSQL overlay 增加 postgres 与一次性 migrate；应用账号和 schema
 | 本轮已验证与未覆盖项 | [验证记录](docs/verification.md) |
 | 三份样例真实业务基线与失败清单（2026-12-17） | [基线报告](docs/evaluation/2026-12-17-baseline.md) |
 | 真实业务质量验收：非强制闭环、占位符、暗标与 Word（2026-12-18） | [质量验收报告](docs/evaluation/2026-12-18-quality-acceptance.md) |
+| 第三轮质量验收：P1/P2 修复、规则成章、43 条追踪与离线 Word（2026-12-19） | [第三轮质量验收](docs/evaluation/2026-12-19-round3-quality-acceptance.md) |
+| 第四轮质量验收：GPT 复核七项确定性规则修复、新口径复算与全链路重跑（2026-12-20） | [第四轮质量验收](docs/evaluation/2026-12-20-round4-quality-acceptance.md) |
+| 第五轮离线验收（2026-12-20，审批阻断、按包建章与证据复算） | [第五轮离线验收](docs/evaluation/2026-12-20-round5-offline-acceptance.md) |
+| 第六轮复核修复（2026-12-20，评测口径、豁免两段确认、标题边界与隔离回放） | [第六轮复核修复](docs/evaluation/2026-12-20-round6-review-fixes.md) |
 | 解析评测样例招标文件 | [docs/samples](docs/samples/README.md) |
 | 结构化入库目标表设计（后续） | [库表设计](docs/database/schema-design.md) |
 
@@ -115,7 +119,7 @@ python -m pip install --no-deps -e .
 | 整栈冒烟 | `docker compose up -d --build --wait`，再 `curl` `/healthz` 与 `/api/ready`，或 `python scripts/smoke_test.py` |
 | 仅 API 本地调试 | 须同时配置一致的 DB 与原件目录，并启动 worker（`python -m bid_agent.worker`）；只跑 uvicorn **不会**消费后台任务队列 |
 | 纯文档 | 检查链接与事实；不宣称完成业务回归 |
-| 离线质量验收指标 | `python scripts/eval_quality_metrics.py --run-dir <运行目录> --bidder-name <投标人名称>`（读取隔离 DB 与导出 DOCX，输出占位密度、必填事实缺失率、强制条款逐条响应（分母为 0 显示「未检出／无法评估」）、★／▲ 源文候选与逐条文本匹配覆盖率、按 `docs/samples/golden/*.clauses.json` 计算的条款抽取准确率／召回率／完整率、评分规则草稿覆盖／正式响应／豁免／正文及材料完整率（不等同证据充分）、无证据事实、重复段落、暗标泄漏等；可用 `--golden-dir` 指定黄金标注目录） |
+| 离线质量验收指标 | `python scripts/eval_quality_metrics.py --run-dir <运行目录> --bidder-name <投标人名称>`（读取隔离 DB 与导出 DOCX，输出占位密度、必填事实缺失率、强制条款逐条响应（分母为 0 显示「未检出／无法评估」）、★／▲ 源文候选与逐条文本匹配覆盖率、按 `docs/samples/golden/*.clauses.json` 计算的条款抽取准确率／召回率／完整率、来源偏移匹配率、包号识别覆盖率／包号归属准确率、标记一致率、文本＋标记＋包号联合完全匹配率、评分规则草稿覆盖／正式响应／豁免／正文及材料完整率（不等同证据充分）、无证据事实、重复段落、暗标泄漏等；可用 `--golden-dir` 指定黄金标注目录） |
 
 CI（`.github/workflows/ci.yml`）覆盖 pytest、ruff、前端 `node --check`、Compose 构建与健康检查。完整队列／恢复类验证以 [verification](docs/verification.md) 为准；本地未提交的额外脚本不得当作仓库默认可复现步骤。
 

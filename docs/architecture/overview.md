@@ -1,5 +1,7 @@
 # 项目架构梳理
 
+第五轮补充（2026-12-20）：目录与矩阵共用 `score_coverage.clause_chapter` 定位按包子章节。审查决定与批准在事务中读取要求和矩阵，检查闸门核对项目最新标书，正式导出核对待导出的快照。三处共用 `core/waivers.py` 的 ★ 正式响应判定。离线入口 `scripts/offline_quality.py` 只向新建副本写入，直接渲染草稿，不生成生产导出记录。参见[第五轮验收](../evaluation/2026-12-20-round5-offline-acceptance.md)。
+
 更新至 0.3.0：在工程重组和 Docker 基础上落地 B01–B06。详细数据模型、状态机和接口见 [实施说明](../implementation/b01-b06.md)。
 
 ## 1. 原工程情况

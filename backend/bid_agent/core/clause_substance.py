@@ -96,10 +96,10 @@ TEMPLATE_GENERIC_ONLY_RE = re.compile(
 )
 
 CONDITION_FILLER_RE = re.compile(
-    r'(?:不超过|不高于|不大于|至多|最多|不低于|不小于|不少于|至少|大于|高于|超过|小于|低于|少于|'
-    r'以内|以下|以上|须|必须|应当|需要|要求|达到|承诺|保证|确保|提供|'
-    r'我方|我公司|本公司|投标人|供应商|中标人|本项目|项目|并且|同时|以及|和|与|及|且|并|对|按|按照|符合|'
-    r'时间|期限|周期|时长|能力|速率|指标|实际)+'
+    r'(?:含以上|含以下|及以上|及以下|不超过|不高于|不大于|至多|最多|不低于|不小于|不少于|至少|'
+    r'大于|高于|超过|小于|低于|少于|以内|以下|以上|须|必须|应当|需要|要求|达到|承诺|保证|确保|提供|'
+    r'具有|具备|人民币|其中|我方|我公司|本公司|投标人|供应商|中标人|本项目|项目|并且|同时|以及|'
+    r'和|与|及|且|并|对|按|按照|符合|为|内|的|时间|期限|周期|时长|能力|速率|指标|实际)+'
 )
 OFFER_NEGATION_RE = re.compile(
     r'无法|不能|未能|未提供|未承诺|不满足|不符合|达不到|不具备|没有|拒绝|不含|不包含|'
@@ -189,6 +189,48 @@ def _split_condition_segments(text: str) -> list[str]:
     ]
 
 
+PACKAGE_LABEL_RE = re.compile(
+    r'(?:第\s*\d+\s*包|包\s*\d+|第\s*\d+\s*标段|标段\s*\d+)'
+)
+# ``：``/``:`` separates a label from its value (``预算金额：7293656元``), so it must not
+# cut away the left-hand metric label.
+LOCAL_WINDOW_SEP_RE = re.compile(r'[，,。；;、！!？?\n]+|并且|同时|以及')
+_SUBJECT_TERM_STRIP_RE = re.compile(r'[^A-Za-z\u4e00-\u9fff]+')
+_PACKAGE_TAG_RE = re.compile(r'^包[A-J]+$')
+_PACKAGE_DIGIT_TO_ALPHA = str.maketrans('0123456789', 'ABCDEFGHIJ')
+
+
+def _mask_package_labels(text: str) -> str:
+    """Mask ``包1``/``第2包`` labels with equal-length spaces before numeric matching.
+
+    Without this, ``包1人民币`` exposes the substring ``1人`` and extracts a bogus
+    headcount condition ``('人', 1, '=')``.  Equal-length replacement keeps every
+    match offset aligned with the original text.
+    """
+    return PACKAGE_LABEL_RE.sub(lambda m: ' ' * len(m.group(0)), str(text or ''))
+
+
+def _normalize_numeric_text(text: Any) -> str:
+    """Strip thousands separators and mask package labels before segmenting/matching.
+
+    Stripping commas inside ``9,600,000.00`` first prevents the numeric regex from
+    skipping ``9,600,`` and matching ``000.00元`` (value 0.00) in offered text.
+    """
+    without_commas = re.sub(
+        r'(?<=\d)[,，](?=\d{3}(?:\D|$))', '', str(text or '').replace('％', '%'),
+    )
+    return _mask_package_labels(without_commas)
+
+
+def _normalize_package_tokens(text: str) -> str:
+    # Map ``包1``->``包A`` so package labels survive digit stripping as clean subject tags.
+    return re.sub(
+        r'包\s*(\d+)',
+        lambda m: '包' + m.group(1).translate(_PACKAGE_DIGIT_TO_ALPHA),
+        str(text or ''),
+    )
+
+
 def _quantity_tuple(text: str, match: re.Match, *, ignore_score_points: bool = False):
     from decimal import Decimal
 
@@ -198,19 +240,37 @@ def _quantity_tuple(text: str, match: re.Match, *, ignore_score_points: bool = F
     unit = match.group()[len(number):].strip()
     if ignore_score_points and unit == '分':
         return None
+    # Service coverage windows like ``7×24小时`` (and ``7*24``) describe duty
+    # schedules rather than a metric value; likewise ``24小时值守/值班/待命``.
+    if re.search(r'[×*]\s*$', prefix):
+        return None
+    if unit == '小时' and re.match(r'^(?:值守|值班|热线|待命)', suffix):
+        return None
+    # Calendar years (``2024年``) are dates, not durations of thousands of months.
+    if unit == '年' and re.fullmatch(r'(?:19|20)\d{2}', number):
+        return None
+    # Clock timestamps like ``17时30分`` / ``9:30 分`` use ``分`` for minutes of the hour, not score points.
+    if unit == '分' and re.search(r'(?:时|\d{1,2}\s*[:：])\s*$', prefix):
+        return None
+    # Lookback experience windows like ``近2年内`` / ``近3年以来`` specify when past
+    # projects happened, not a maximum service-duration bound (<=24 months).
+    if re.search(r'(?:近|最近)\s*$', prefix) and re.match(
+        r'^(?:内|以内|之内|以来|有|参与|承担|完成)', suffix,
+    ):
+        return None
     direction = '='
     for pattern, op in (
-        (r'不超过|不高于|不大于|至多|最多|≤|<=', '<='),
-        (r'不低于|不小于|不少于|至少|≥|>=', '>='),
+        (r'不超过|不高于|不大于|至多|最多|≤|<=|含以下|及以下', '<='),
+        (r'不低于|不小于|不少于|至少|≥|>=|含以上|及以上', '>='),
         (r'大于|高于|超过|>', '>'), (r'小于|低于|少于|<', '<'),
     ):
         if re.search(f'(?:{pattern})$', prefix):
             direction = op
             break
     else:
-        if suffix.startswith(('内', '以内', '以下')):
+        if suffix.startswith(('内', '以内', '以下', '含以下', '及以下')):
             direction = '<='
-        elif suffix.startswith('以上'):
+        elif suffix.startswith(('以上', '含以上', '及以上')):
             direction = '>='
     base, multiplier = {
         '小时': ('秒', 3600), '分钟': ('秒', 60), '万元': ('元', 10000),
@@ -220,7 +280,7 @@ def _quantity_tuple(text: str, match: re.Match, *, ignore_score_points: bool = F
 
 
 def _quantities(text: str, *, ignore_score_points: bool = False) -> list[tuple]:
-    cleaned = re.sub(r'(?<=\d)[,，](?=\d{3}(?:\D|$))', '', str(text or '').replace('％', '%'))
+    cleaned = _normalize_numeric_text(text)
     values = []
     for match in CLAUSE_NUMERIC_RE.finditer(cleaned):
         value = _quantity_tuple(cleaned, match, ignore_score_points=ignore_score_points)
@@ -229,33 +289,77 @@ def _quantities(text: str, *, ignore_score_points: bool = False) -> list[tuple]:
     return values
 
 
-def _subject_terms(segment: str, match: re.Match) -> frozenset[str]:
-    leftover = (segment[:match.start()] + ' ' + segment[match.end():]).replace('★', ' ')
+def _local_context_bounds(
+    segment: str, match: re.Match, matches: list[re.Match], index: int,
+) -> tuple[int, int]:
+    """Window around one numeric match bounded by adjacent numbers and punctuation."""
+    prev_end = matches[index - 1].end() if index > 0 else 0
+    next_start = matches[index + 1].start() if index + 1 < len(matches) else len(segment)
+    start = max(prev_end, match.start() - 16)
+    end = min(next_start, match.end() + 8)
+    left_text = segment[start:match.start()]
+    seps = list(LOCAL_WINDOW_SEP_RE.finditer(left_text))
+    if seps:
+        start = start + seps[-1].end()
+    left_markers = list(re.finditer(r'[★▲]|\d+(?:\.\d+)+\s*', segment[start:match.start()]))
+    if left_markers:
+        start = start + left_markers[-1].end()
+    right_raw = segment[match.end():end]
+    msep = LOCAL_WINDOW_SEP_RE.search(right_raw)
+    if msep:
+        end = match.end() + msep.start()
+    # A following sub-item lead-in or clause-number label (``其中包1...``, ``1.5采购需求``,
+    # ``★下一项``) belongs to the next value, not this one.
+    cut = re.search(
+        r'[★▲]|其中|第\s*\d+\s*包|包\s*\d+|\d+(?:\.\d+)+\s*',
+        segment[match.end():end],
+    )
+    if cut:
+        end = match.end() + cut.start()
+    return start, end
+
+
+def _subject_terms_in_window(
+    segment: str, start: int, end: int, match_start: int, match_end: int,
+) -> frozenset[str]:
+    """Clean subject terms around one numeric expression (never whole-segment sharing)."""
     terms: set[str] = set()
-    for part in CONDITION_FILLER_RE.split(leftover):
-        part = re.sub(r'^[0-9.%]+|[^0-9A-Za-z\u4e00-\u9fff]+', '', part)
-        if len(part) < 2 or part in CLAUSE_GENERIC_TERMS:
-            continue
-        terms.add(part)
-        if len(part) >= 3:
-            for index in range(len(part) - 1):
-                gram = part[index:index + 2]
-                if gram not in CLAUSE_GENERIC_TERMS:
-                    terms.add(gram)
+    for raw_chunk in (segment[start:match_start], segment[match_end:end]):
+        chunk = _normalize_package_tokens(raw_chunk.replace('★', ' ').replace('▲', ' '))
+        for part in CONDITION_FILLER_RE.split(chunk):
+            cleaned = _SUBJECT_TERM_STRIP_RE.sub(' ', part)
+            for tok in cleaned.split():
+                if len(tok) < 2 or tok in CLAUSE_GENERIC_TERMS:
+                    continue
+                if tok.isdigit():
+                    continue
+                if re.search(r'\d', tok) and not _PACKAGE_TAG_RE.match(tok):
+                    continue
+                terms.add(tok)
+                if len(tok) >= 3 and not re.search(r'\d', tok):
+                    for index in range(len(tok) - 1):
+                        gram = tok[index:index + 2]
+                        if gram not in CLAUSE_GENERIC_TERMS and not re.search(r'\d', gram):
+                            terms.add(gram)
     return frozenset(terms)
 
 
 def _quantity_conditions(text: str, *, ignore_score_points: bool = False) -> list[dict[str, Any]]:
-    """Numeric conditions paired with the metric subject they constrain."""
+    """Numeric conditions paired with their own local metric subject terms."""
     cleaned = re.sub(r'(?<=\d)[,，](?=\d{3}(?:\D|$))', '', str(text or '').replace('％', '%'))
     conditions: list[dict[str, Any]] = []
     seen: set[tuple] = set()
     for segment in _split_condition_segments(cleaned):
-        for match in CLAUSE_NUMERIC_RE.finditer(segment):
-            value = _quantity_tuple(segment, match, ignore_score_points=ignore_score_points)
+        masked_segment = _mask_package_labels(segment)
+        matches = list(CLAUSE_NUMERIC_RE.finditer(masked_segment))
+        for index, match in enumerate(matches):
+            value = _quantity_tuple(masked_segment, match, ignore_score_points=ignore_score_points)
             if value is None:
                 continue
-            subjects = _subject_terms(segment, match)
+            lstart, lend = _local_context_bounds(segment, match, matches, index)
+            subjects = _subject_terms_in_window(
+                segment, lstart, lend, match.start(), match.end(),
+            )
             key = (*value, tuple(sorted(subjects)))
             if key in seen:
                 continue
@@ -283,6 +387,130 @@ def _offered_text(response_text: str) -> str:
     return TEMPLATE_QUOTED_RE.sub('', str(response_text or ''))
 
 
+ACTUAL_ASSERTION_RE = re.compile(r'实际|实测|实为|目前为|现阶段为')
+BOUND_OFFER_MARKER_RE = re.compile(
+    r'不超过|不高于|不大于|至多|最多|≥|<=|不低于|不小于|不少于|至少|≤|>=|'
+    r'以内|含以上|含以下|及以上|及以下|以下|以上|承诺|保证|达到'
+)
+GENERIC_ACK_COMPACT_RE = re.compile(
+    r'^(?:我方|我公司|本公司|我司|投标人|供应商)?(?:已|已经)?'
+    r'(?:完全|全部|严格|全面|郑重|认真)?'
+    r'(?:无偏离|响应|满足|符合|遵照|遵守)'
+    r'(?:招标文件|采购文件|本招标文件|该项目|本项目|该条款|本条|上述)?(?:的)?'
+    r'(?:全部|所有|各项)?(?:要求|条款|规定)?$'
+)
+_QUAL_STOP_BIGRAMS = {
+    '要求', '条款', '内容', '项目', '文件', '招标', '投标', '提供', '相关',
+    '进行', '保证', '确保', '工作', '以上', '以下', '规定', '采购', '必须',
+    '应当', '具有', '具备', '服务', '我方', '公司', '满足', '响应', '符合',
+    '有效', '按照', '针对', '以及', '或者', '能够', '可以', '确保',
+}
+_SYNONYM_GROUPS = (
+    ('售后', '客服', '维修', '维保', '维护', '技术支持', '故障', '响应'),
+    ('培训', '教学', '课程'),
+    ('保密', '秘密', '信息安全', '数据安全'),
+    ('工期', '交付', '交货', '进度', '实施周期'),
+    ('质保', '保修', '质量保证期', '免费维修期'),
+)
+
+
+def _feature_set(text: str) -> set[str]:
+    plain = PUNCT_STRIP_RE.sub('', strip_markdown_noise(text))
+    features: set[str] = set()
+    for index in range(len(plain) - 1):
+        gram = plain[index:index + 2]
+        if gram not in _QUAL_STOP_BIGRAMS:
+            features.add(gram)
+    for group_index, words in enumerate(_SYNONYM_GROUPS):
+        if any(word in plain for word in words):
+            features.add(f'__syn{group_index}')
+    return features
+
+
+def _qualitative_relevant(clause_text: str, response_plain: str) -> bool:
+    clause_features = _feature_set(clause_text)
+    if not clause_features:
+        return True
+    return bool(clause_features & _feature_set(response_plain))
+
+
+def _quantity_condition_status(
+    condition: dict[str, Any],
+    offered_values: list[dict[str, Any]],
+    *,
+    is_single_condition: bool,
+) -> str:
+    """Return ``ok``, ``conflict`` (values present on metric but contradictory) or ``fail``.
+
+    Both required conditions and offered values carry subject terms computed from
+    their own local numeric/punctuation-bounded windows (never from the whole shared
+    segment).  A compliant promise cannot mask a conflicting value on the same metric
+    (``承诺不超过2小时。实际为8小时。``), while distinct same-unit sub-clauses such as
+    ``12个月完成建设，24个月售后`` or ``总预算960万/包1 600万/包2 360万`` do not clash.
+    """
+    required_value = condition['value']
+    req_unit = required_value[0]
+    subjects = condition['subjects']
+    unit_items = [o for o in offered_values if o['value'][0] == req_unit]
+    if not unit_items:
+        return 'fail'
+    primary: list[dict[str, Any]] = []
+    for o in unit_items:
+        overlap = bool(subjects and (subjects & o['subjects']))
+        if overlap:
+            primary.append(o)
+            continue
+        # Explicit actual-value assertions enter the pool when single-condition or
+        # unattributed; unrelated subject-bound metrics do not cross-contaminate.
+        if ACTUAL_ASSERTION_RE.search(o['ctx']) and (
+            is_single_condition or not subjects or not o['subjects']
+        ):
+            primary.append(o)
+    if not primary and is_single_condition:
+        primary = [
+            o for o in unit_items
+            if o.get('has_bound') or ACTUAL_ASSERTION_RE.search(o['ctx'])
+        ]
+    if not primary:
+        return 'fail'
+    satisfying = [o['value'] for o in primary if _meets_quantity(required_value, o['value'])]
+    if not satisfying:
+        return 'fail'
+    if any(not _meets_quantity(required_value, o['value']) for o in primary):
+        return 'conflict'
+    return 'ok'
+
+
+def ordinary_clause_substance(
+    clause_text: str,
+    response_text: str,
+    *,
+    category: str | None = None,
+    item_view: dict[str, Any] | None = None,
+) -> bool:
+    """Substance gate for non-star, non-scoring clause formal responses.
+
+    Pure acknowledgements (``我方完全响应招标文件的全部要求``) and rule writing
+    prompts are rejected.  When the clause states quantitative bounds or standard
+    codes the full ``clause_substance`` metric match (including conflict checks)
+    applies; qualitative clauses require non-generic topical overlap rather than
+    exact phrase restatement.
+    """
+    if category == 'scoring':
+        return True
+    offered_source = _offered_text(response_text)
+    plain = PUNCT_STRIP_RE.sub('', strip_markdown_noise(offered_source))
+    if not plain or GENERIC_ACK_COMPACT_RE.match(plain):
+        return False
+    if item_view is not None and response_template_only(response_text, item_view):
+        return False
+    has_codes = bool(CLAUSE_CODE_RE.search(clause_text))
+    has_quantities = bool(_quantity_conditions(clause_text, ignore_score_points=False))
+    if has_codes or has_quantities:
+        return clause_substance(clause_text, response_text, category=category)
+    return _qualitative_relevant(clause_text, plain)
+
+
 def clause_substance(
     clause_text: str, response_text: str, *, category: str | None = None,
 ) -> bool:
@@ -295,6 +523,9 @@ def clause_substance(
     templates never count as an offered value.
     """
     offered_source = _offered_text(response_text)
+    offered_source_normalized = re.sub(
+        r'(?<=\d)[,，](?=\d{3}(?:\D|$))', '', offered_source.replace('％', '%'),
+    )
     response_compact = strip_markdown_noise(offered_source)
     if len(response_compact) < 8:
         return False
@@ -312,30 +543,38 @@ def clause_substance(
         clause_text, ignore_score_points=(category == 'scoring'),
     )
     if conditions:
-        offered_clauses: list[tuple[str, list[tuple]]] = []
-        for segment in _split_condition_segments(offered_source):
+        offered_values: list[dict[str, Any]] = []
+        for segment in _split_condition_segments(offered_source_normalized):
             if OFFER_NEGATION_RE.search(segment):
                 continue
             if RESTATEMENT_CLAUSE_RE.search(segment) and not COMMITMENT_CLAUSE_RE.search(segment):
                 continue
-            quantities = _quantities(segment)
-            if quantities:
-                offered_clauses.append((segment, quantities))
-        if not offered_clauses:
+            masked_segment = _mask_package_labels(segment)
+            matches = list(CLAUSE_NUMERIC_RE.finditer(masked_segment))
+            for index, match in enumerate(matches):
+                value = _quantity_tuple(
+                    masked_segment, match,
+                    ignore_score_points=(category == 'scoring'),
+                )
+                if value is None:
+                    continue
+                lstart, lend = _local_context_bounds(segment, match, matches, index)
+                v_subjects = _subject_terms_in_window(
+                    segment, lstart, lend, match.start(), match.end(),
+                )
+                v_ctx = segment[lstart:lend]
+                offered_values.append({
+                    'value': value,
+                    'subjects': v_subjects,
+                    'ctx': v_ctx,
+                    'has_bound': bool(BOUND_OFFER_MARKER_RE.search(v_ctx)),
+                })
+        if not offered_values:
             return False
         for condition in conditions:
-            subjects = condition['subjects']
-            candidates = [
-                (segment, quantities) for segment, quantities in offered_clauses
-                if subjects and any(term in segment for term in subjects)
-            ]
-            if not candidates and len(conditions) == 1:
-                # Single-condition replies often state just “90分钟”.
-                candidates = offered_clauses
-            if not candidates:
-                return False
-            offered = [value for _segment, quantities in candidates for value in quantities]
-            if not any(_meets_quantity(condition['value'], value) for value in offered):
+            if _quantity_condition_status(
+                condition, offered_values, is_single_condition=len(conditions) == 1,
+            ) != 'ok':
                 return False
         return True
     if standards:

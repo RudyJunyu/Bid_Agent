@@ -14,7 +14,8 @@ Two levels are deliberately kept separate:
   other real prose exists.
 - :func:`formal_body_problem` is the stricter gate for ``responded`` rows: the
   body must be substantive *and* contain no unresolved placeholder tokens, and
-  mandatory clauses must have their own substantive response block when the
+  non-scoring clauses (both mandatory/star and ordinary technical/business terms)
+  must have their own non-generic, requirement-aligned response block when the
   chapter is structured into per-clause blocks.
 """
 from __future__ import annotations
@@ -314,6 +315,7 @@ def clause_response_problem(
     from bid_agent.core.clause_substance import (
         clause_response_text,
         clause_substance,
+        ordinary_clause_substance,
         response_template_only,
     )
 
@@ -340,17 +342,27 @@ def clause_response_problem(
     is_star = category != 'scoring' and is_mandatory_marker_text(
         requirement_title, requirement_text,
     )
-    if is_star and (requirement_title or clause_source):
+    if category != 'scoring' and (requirement_title or clause_source):
         item_view = {
             'title': requirement_title or '',
             'normalized_value': clause_source,
             'raw_text': clause_source,
         }
         response_text = clause_response_text(text, item_view)
-        clause_text = f'{requirement_title or ""} {clause_source}'.strip()
-        if (
-            response_template_only(response_text, item_view)
-            or not clause_substance(clause_text, response_text, category=category)
+        raw_parts = [str(requirement_title or '').strip(), clause_source]
+        clause_parts = list(dict.fromkeys(
+            piece
+            for piece in raw_parts
+            if piece and not any(other != piece and piece in other for other in raw_parts)
+        ))
+        clause_text = '\n'.join(clause_parts)
+        if response_template_only(response_text, item_view):
+            return 'non_substantive_clause'
+        if is_star:
+            if not clause_substance(clause_text, response_text, category=category):
+                return 'non_substantive_clause'
+        elif not ordinary_clause_substance(
+            clause_text, response_text, category=category, item_view=item_view,
         ):
             return 'non_substantive_clause'
     return None
@@ -392,7 +404,7 @@ FORMAL_BODY_PROBLEM_LABELS: dict[str, str] = {
     'missing_clause_block': '未找到本条要求自身的响应区块',
     'placeholder_clause_block': '本条响应区块仅为占位内容',
     'ambiguous_clause_block': '本条响应区块定位不唯一',
-    'non_substantive_clause': '本条响应仍为通用写作提示、复述要求或未针对本条给出具体承诺值',
+    'non_substantive_clause': '本条响应为通用写作提示、笼统套话、与要求无关，或量化承诺不满足要求/自相矛盾',
 }
 
 

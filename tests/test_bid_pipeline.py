@@ -517,11 +517,19 @@ def test_response_matrix_preserves_manual_status(client):
         json={'document_version_id': version_id},
     ).json()['bid_version']['id']
     first = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild').json()
-    row = next(item for item in first['rows'] if item.get('section_id'))
+    row = next(
+        item for item in first['rows']
+        if item.get('section_id') and item.get('requirement_category') != 'scoring'
+    )
     row_id = row['id']
+    body = (
+        '我方郑重承诺本项目故障响应时间不超过2小时，安排7×24小时专人值班处置。'
+        if '响应时间' in str(row.get('requirement_title') or '')
+        else '我方郑重承诺严格遵守诚实信用原则，绝不提供虚假材料或弄虚作假，如有违规愿依法承担废标责任。'
+    )
     saved = client.patch(
         f'/v1/bid-sections/{row["section_id"]}',
-        json={'body_markdown': '我方已按要求完成实质性响应，正文包含可核实措施与说明。'},
+        json={'body_markdown': body},
     )
     assert saved.status_code == 200, saved.text
     patched = client.patch(

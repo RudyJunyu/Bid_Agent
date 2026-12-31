@@ -1,5 +1,27 @@
 # 0.3.0 验证记录
 
+## 2027-01-01 02:40 GPT 复核缺陷修复与三样例零 force 全链路验收（最终 v3 代码）
+
+- **报告与范围**：[GPT 复核缺陷修复与三样例零 force 全链路验收](evaluation/2027-01-01-gpt-review-acceptance.md)。修复量化达标值掩盖冲突值（含局部窗口冒号/编号边界、日历年份与时刻分钟过滤、含以上/回溯窗口保护）、普通非 ★ 条款被套话或无关正文放行及 `response_matrix_check` 前移拦截「标 responded 后改坏正文」、写入 PATCH 与矩阵列表 `requirement_text` 拼接及 `clause_parts` 去重一致性；去掉 `test_formal_response_contract.py` 的 `or True` 恒真断言；正式收回早前口头汇报把 A2（含 2 小时达标承诺与 7×24 值班措施）称为「无实质套话」的夸大表述。
+- **自动化与数据库实测（最终 v3 代码）**：
+  - SQLite 全量（清空 `DATABASE_URL`/`BID_TEST_DATABASE_URL`）：`python -m pytest -q --tb=short` **550 passed、4 skipped、1 warning in 144.61s**（exit 0；跳过项为未设 `BID_TEST_DATABASE_URL` 的 4 项 PG 集成测试，警告为 Starlette/httpx 弃用提示）。
+  - 隔离 PostgreSQL：一次性 `postgres:17-alpine` 容器 `bid-pg-verify-gpt3`（绑定 `127.0.0.1:61873` 随机空闲端口）设 `BID_TEST_DATABASE_URL` 全量 **554 passed、1 warning in 155.50s**（exit 0，0 failed、0 skipped；多出的 4 项即上述 PG 专属用例）。结束后 `docker rm -fv` 删除该临时容器；用户原有约 21 个运行容器未做任何 `down`/重启/prune。
+  - 静态与前端：`ruff check backend tests scripts` 全过；6 个前端 JS `node --check` 全过；`node tests/workspace_matrix_dom.test.mjs` 输出 `{"ok":true,"patches":17}`；默认 Compose 与 `compose.yaml + compose.postgres.yaml` 合并 `config --quiet` 均 exit 0。
+  - GPT 原例复测：★ 与去 ★ 两组下 `1小时` 与 A2 均 `formal_body_problem=None` 通过，`8小时`、笼统「完全响应」、「承诺 2 小时实际 8 小时」、环保包装无关正文均返回 `non_substantive_clause` 拒绝；新增 4 项端到端用例验证「先标 responded 再改坏正文→审查 high→零 force 审批/check/导出与 `decide(accepted)` 均被拦截→改正后恢复」。
+- **三样例零 force 业务链（公开样例仅供评测＋25 项 `PRESET-` 预设虚构资产全部 `usable`＋真实 `.env` LLM `deepseek-ai/DeepSeek-V4.1-Flash`）**：
+  - 首次 LLM 全量成章 28/28、36/36、17/17 全 `llm_generate` 成功（0 规则兜底填空章）；随后经多轮人工/规则补正与 2 处最终定点人工块改写，最新版本含 `manual` 3／7／6 章（`manual_revision_ratio` 0.3594／0.2165／0.2670），**最终导出不是纯首轮 LLM 零修改产物**。
+  - 分轮负向拦截证据：首轮 03 缺 4 条 ★ 时零 force 审批/check/导出全 **400** 且对缺 ★ 项 `decide(accepted)` 也 **400**；reverify2 中 01/02 非 ★ `responded` 坏正文触发 `response_matrix:high` 致零 force 审批 **400**；03 最终轮 `use_llm=False` 审查 run（`rr_ce99d6e8a8934e329fb7f2970f4de96e`）有 2 条非硬门禁 open_high（`rejection_alignment:high`、`score_coverage:high`），零 force `approve` 先实测 **HTTP 400**（「仍有 2 条高风险／严重发现未处理，不能批准」），再以书面说明 `decide(accepted)` 两条（HTTP 200）后放行。
+  - 最终零 force 结果：三份新建 `use_llm=False` 审查 run 零 force `approve` 均 **HTTP 200 `approved`**，`stages/check`（`force_skip_high_risk=False`）均 **HTTP 200**（`project_stages` 中 `requirements`/`outline`/`check` 均 `passed`），`full` 与 `dark_technical` 导出任务全部 `succeeded`、下载 HTTP 200；正式导出后未再建审查 run。只读扫描三份隔离库 `audit_logs` 与 `jobs.options_json`，`force:true`／`force_skip_high_risk:true`／`force_skip_gate:true` 计数均为 **0**。
+- **官方指标与导出深度核查**（统一在最终导出后调用 `scripts/eval_quality_metrics.py` 的 `evaluate_sample` 重算）：
+  - 黄金 43 条：召回率 1.0、完整率 1.0、联合完全匹配率／标记一致率／包号归属准确率均 1.0；候选 50 条、总准确率 **0.86**（03 **0.7083**，多 7 个假阳性）；来源偏移匹配率聚合 **0.6047**（03 DOCX 为 **0.0**）。
+  - 强制源文条款 50 条：正式响应率与条款自身响应块有效率均 **1.0**、`star_check_findings` 全 0，但证据充分率仅 **0.58**（01 **0.0**、02 1.0、03 **0.1667**），21 条仍需人工核验证据。
+  - 评分规则 58 条：`responded` 比例 1.0，但条款区块有效率仅 **0.3966**、正文及材料完整率仅 **0.3621**（硬门禁跳过 `scoring`）。
+  - 章节与占位：81 章正文共 **102** 处 `【待补充】`，整章有效率仅 **0.3929／0.4444／0.4706**；Word 导出占位 `full` 61/29/12、`dark_technical` 47/13/7，暗标 26 个身份词泄漏三份均 **0**；宽口径 `unevidenced_facts` 为 0 但严格证据口径未绑定率 **0.3873**，聚合重复段落率 **0.1686**。
+  - 缺材料风险：`require_star_responses` 只强制 ★ 检查 `missing_materials`，`require_formal_response_bodies` 不查缺材料——最终库中 `responded` 且 `is_mandatory=1` 但缺材料的行仍有 01 **13**、02 **9**、03 **13** 行并通过零 force（本轮未改 `waivers.py` 既有契约）。
+  - 导出完整度：81/81 章首/中/尾分散探针与末行在 `export-full.docx` 中 **100% 命中（末行截断 0）**；HTML 注释／`#` 标题／`evidence-bind` 内部标记残留均为 0，原生表格 6/8/8 且含重复表头与 `w:updateFields`。01/02 分别有 19/21 处 `| --- |` 管道符残留段落（段首拼接来自 `.work` 测试修补脚本，非产品后端代码；管道片段源自 PDF 源文表格文本）。
+  - Word COM 真实渲染（每份独立 `Word.Application` 只读打开 `.work` 副本、更新全部域与 TOC、重分页并导出 PDF，不改原始导出）：三份全部成功，TOC 域各 1 个，刷新前→刷新后页数 **326→341、319→334、211→222**（不刷新域直接打印目录页码会偏 11–15 页），PDF 大小 1,307,005／1,372,451／988,482 字节。TOC 实测文本证实存在多级编号与原文条款号叠加（`1.1.1 3.4 详细评审` 挂在 `1 封面与投标函` 下）、层级跳号与目录过长（01 正文第 18 页才开始），正文另有 `7.1（7.1分）` 等伪评分标题；渲染前后 `WINWORD` 进程均为 0。
+- **未覆盖／限制**：**未做人工逐页肉眼翻阅 Word/PDF 检查全部排版细节**；未做真实多用户浏览器逐项点击（接口走 `TestClient` HTTP＋Worker 执行器，`BID_AUTH_ENABLED=false`）；样例全为公开案例仅供评测、企业与资质全为预设虚构夹具；零 force 通过不等于可直接正式投标。`AGENTS.md` 已同步「开发前阅读」报告入口，长期约定无变化。
+
 ## 2026-12-31 19:40 审查修复第 8 批（前端契约、矩阵活跃口径、错误脱敏、脚本与跨库实测）
 
 - **修复范围**：工作台精抽请求体／审查 force 与豁免理由／审查与导出标的 `document_version_id`／批量闸门展示／矩阵留痕徽标，旧分析页 NDJSON 容错与知识库 HTTP 状态与 `db_path` 泄漏；矩阵 `summary`／`missing_materials`／`warnings` 与导出、审查、投标分析统一只算 `is_active_for_generation` 活跃行（默认 `rows` 保留 `is_orphan` 留痕追溯，`include_orphans=false` 纯活跃行，快照只算自身）；`_exception_traceback_tail` 默认脱敏、`json_repair` 字符串感知括号栈与截断恢复、`score_coverage` 真实映射覆盖率、`prompts.py` 8 个被覆盖旧函数清理、SerpApi 死脚本与依赖移除、`score_clauses` 一对一与 `must_contain_all`／显式 `categories`、`smoke_test.py` 认证闭环、`export_db_schema_excel.py` 双库与 `--force` 保护、`test_connection()` 诚实鉴权语义、`table_exists` 按连接判型、PG overlay Cookie 与 Nginx Host 端口、ruff `F811`。详见 [改动说明](改动说明.md)。

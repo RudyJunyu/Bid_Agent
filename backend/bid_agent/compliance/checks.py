@@ -246,8 +246,9 @@ def response_matrix_check(ctx: CheckContext) -> list[CheckFinding]:
                 ))
             continue
         star = is_star_requirement(item_view_from_row(row))
-        if not row.get('is_mandatory') and not star:
-            continue
+        # Any row claimed as formally ``responded`` must have a valid formal body,
+        # including non-mandatory non-star ordinary requirements; otherwise an
+        # edit after marking ``responded`` would bypass review/approval gates.
         if status == 'responded' and row.get('formal_body_problem'):
             from bid_agent.core.body_validity import formal_body_problem_label
             findings.append(CheckFinding(
@@ -258,6 +259,8 @@ def response_matrix_check(ctx: CheckContext) -> list[CheckFinding]:
                 requirement_item_id=row.get('requirement_item_id'),
                 section_key=row.get('section_key'),
             ))
+            continue
+        if not row.get('is_mandatory') and not star:
             continue
         if status in {'responded', 'drafted'} and not (
             star and star_response_pending(row)

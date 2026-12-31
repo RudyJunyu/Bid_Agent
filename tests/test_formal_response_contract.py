@@ -315,7 +315,10 @@ def test_http_boilerplate_blocked_but_completed_clause_passes_zero_force(client)
         json={'status': 'passed'},
     )
     assert checked.status_code == 200, checked.text
-    assert checked.json().get('status') in {'passed', 'ok', None} or True
+    checked_payload = checked.json()
+    assert checked_payload['stage'] == 'check'
+    assert checked_payload['status'] == 'passed'
+    assert checked_payload['passed'] is True
 
     exported = client.post(
         f'/v1/projects/{project_id}/export-jobs',

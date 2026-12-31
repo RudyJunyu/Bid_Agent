@@ -135,7 +135,7 @@ def _section_body_has_content(body: Any) -> bool:
 def _apply_body_validity(item: dict, body: Any) -> dict:
     item['section_has_body'] = _section_body_has_content(body)
     if item.get('section_id'):
-        requirement_text = ' '.join(dict.fromkeys(
+        requirement_text = '\n'.join(dict.fromkeys(
             str(value).strip()
             for value in (item.get('requirement_value'), item.get('requirement_raw_text'))
             if value and str(value).strip()
@@ -1010,7 +1010,7 @@ def update_response(
                 next_section_body,
                 requirement_id=row['requirement_item_id'],
                 requirement_title=row.get('requirement_title'),
-                requirement_text=' '.join(filter(None, [
+                requirement_text='\n'.join(filter(None, [
                     str(row.get('requirement_value') or '').strip(),
                     str(row.get('requirement_raw_text') or '').strip(),
                 ])),

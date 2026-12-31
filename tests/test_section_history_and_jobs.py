@@ -12,7 +12,7 @@ from bid_agent.repositories.platform import ForbiddenError, NotFoundError, now, 
 from bid_agent.services import bid_sections, evidence_section, section_jobs
 
 USER = Principal('local', '__local__', True)
-_HUMAN_BODY = '人工编写的有效响应正文，覆盖本章响应要点与核实依据，可供正式审批。'
+_HUMAN_BODY = '我方具备有效的质量管理体系认证，质量管理体系覆盖全流程并已通过年度监督审核。'
 
 
 def _save_section_body(client, section_id, body=_HUMAN_BODY):
@@ -765,7 +765,7 @@ def test_batch_overwrite_allows_planned_human_finalized_but_blocks_new_ones(clie
     commercial = _section(bid, 'commercial')
     cover = _section(bid, 'cover')
     _save_section_body(client, commercial['id'])
-    _save_section_body(client, cover['id'], '人工编写的封面响应正文，已由业务人员确认。')
+    _save_section_body(client, cover['id'], '我方质量管理体系认证证书真实有效并已随附在册，投标文件已由业务负责人审核确认。')
     rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
     assert rebuild.status_code == 200, rebuild.text
     non_star_rows = [
@@ -828,7 +828,7 @@ def test_batch_overwrite_allows_planned_human_finalized_but_blocks_new_ones(clie
         item for item in refreshed['sections'] if item['id'] == cover['id']
     )['body_markdown']
     assert commercial_body.strip()
-    assert cover_body == '人工编写的封面响应正文，已由业务人员确认。'
+    assert cover_body == '我方质量管理体系认证证书真实有效并已随附在册，投标文件已由业务负责人审核确认。'
 
 
 def test_batch_overwrite_invalidates_same_response_when_decision_changes(client):
@@ -1118,7 +1118,7 @@ def test_batch_generation_rechecks_human_finalized_before_and_during_chapter(cli
     commercial = _section(bid, 'commercial')
     cover = _section(bid, 'cover')
     _save_section_body(client, commercial['id'])
-    _save_section_body(client, cover['id'], '人工编写的封面响应正文，已由业务人员确认。')
+    _save_section_body(client, cover['id'], '我方质量管理体系认证证书真实有效并已随附在册，投标文件已由业务负责人审核确认。')
     rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
     assert rebuild.status_code == 200, rebuild.text
     row = rebuild.json()['rows'][0]
@@ -1168,7 +1168,7 @@ def test_batch_generation_rechecks_human_finalized_before_and_during_chapter(cli
     )['body_markdown'] == _HUMAN_BODY
     assert next(
         item for item in refreshed['sections'] if item['id'] == cover['id']
-    )['body_markdown'] == '人工编写的封面响应正文，已由业务人员确认。'
+    )['body_markdown'] == '我方质量管理体系认证证书真实有效并已随附在册，投标文件已由业务负责人审核确认。'
 
 
 def test_batch_generation_idempotent_replay_after_completion(client):

@@ -115,5 +115,3 @@ class BidSectionDraftRequest(BaseModel):
     llm_vendor: str = Field(default="siliconflow")
     llm_model: Optional[str] = Field(default=None)
     enable_deep_thinking: bool = Field(default=False)
-    enable_deep_thinking: bool = Field(default=False)
-

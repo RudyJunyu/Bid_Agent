@@ -85,8 +85,8 @@ BID_COOKIE_SECURE=false
 | `PYTHON_IMAGE` | DaoCloud Python 3.12 | 可替换为私有仓库／固定 digest |
 | `NGINX_IMAGE` | DaoCloud Nginx 1.31.3（固定摘要） | 可替换为私有仓库／固定 digest |
 | `BID_AUTH_ENABLED` | `false` | 团队访问设置 true |
-| `BID_ADMIN_USERNAME`／`BID_ADMIN_PASSWORD` | 空 | 首次认证启动的管理员；已存在时不重置 |
-| `BID_COOKIE_SECURE` | `false` | HTTPS 时 true |
+| `BID_ADMIN_USERNAME`／`BID_ADMIN_PASSWORD` | 空 | 首次认证启动的管理员；已存在时不重置。`BID_AUTH_ENABLED=true`（含 PG overlay 强制开启）时密码必须为 12–256 字符强密码，缺失或弱密码 fail-closed 拒绝启动 |
+| `BID_COOKIE_SECURE` | `false` | `compose.yaml` 与 `compose.postgres.yaml` 本地默认均为 `false`（适配本机 `127.0.0.1` HTTP）；正式 HTTPS 必须显式设为 `true`，否则登录 Cookie 不带 Secure |
 | `LLM_API_KEY` | 空 | 各部署自己的模型密钥，不提交到仓库 |
 | `LLM_MODEL_ID` | `deepseek-ai/DeepSeek-V4.1-Flash` | 模板默认硅基流动上的 DeepSeek V4.1 Flash |
 | `LLM_BASE_URL` | `https://api.siliconflow.cn/v1` | 模板默认的硅基流动 OpenAI 兼容地址 |
@@ -105,7 +105,7 @@ BID_COOKIE_SECURE=false
 | `RERANKER_MODEL_ID` | `BAAI/bge-reranker-v2-m3` | 重排模型 |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | 模型仓库镜像，与 Docker 镜像站不同 |
 
-资格预筛、结构化输出、MinerU 分页参数继续保留于 `.env.example`。模型界面选项会覆盖本次请求的模型选择，但不会改变其他请求的全局配置。默认走硅基流动上的 `deepseek-ai/DeepSeek-V4.1-Flash`。旧分析页仍可改选 DeepSeek 官方接口（`deepseek-flash`）。密钥、令牌和数据库密码都来自本机 `.env`，克隆仓库的人需要各自填写。
+资格预筛、结构化输出、MinerU 分页参数继续保留于 `.env.example`。工作台「LLM 精抽」默认只提交 `use_llm`，后端按服务端 `LLM_BASE_URL`／`LLM_MODEL_ID` 推断模型（前端不再写死 `siliconflow`／展示名）；只有旧分析页手动选择模型时请求才携带厂商／模型，且校验模型与端点匹配，不改变其他请求的全局配置。模板默认走硅基流动上的 `deepseek-ai/DeepSeek-V4.1-Flash`。旧分析页仍可改选 DeepSeek 官方接口（`deepseek-flash`）。密钥、令牌和数据库密码都来自本机 `.env`，克隆仓库的人需要各自填写。
 
 Compose 强制设置容器内 `BID_DB_PATH=/app/storage/data/bid_agent.db`、`CHROMA_PERSIST_DIR=/app/storage/chroma`、`HF_HOME=/app/.cache/huggingface`、`BID_ROOT_PATH=/api`。不要把宿主机 Windows 路径写入容器环境。
 
@@ -230,7 +230,10 @@ docker compose exec api python -c "from bid_agent.core.settings import DB_PATH; 
 docker compose exec web nginx -t
 curl --fail http://127.0.0.1:8080/healthz
 curl --fail http://127.0.0.1:8080/api/ready
+python scripts/smoke_test.py --base-url http://127.0.0.1:8080
 ```
+
+`scripts/smoke_test.py` 只发普通 HTTP 请求，不调用付费模型：固定检查静态入口、`/healthz`、`/api/health`、`/api/ready` 与 `/api/auth/status`。未开启认证时继续检查 `/api/projects`、`/api/knowledge/entries`、`/api/openapi.json`；开启认证时先断言未登录 `/api/projects` 返回 401／403。若提供账号密码（`--username`／`--password` 或环境变量 `BID_SMOKE_USERNAME`／`BID_SMOKE_PASSWORD`，回退 `BID_ADMIN_USERNAME`／`BID_ADMIN_PASSWORD`）则执行登录（解析 `bid_session` 与 `csrf_token`，兼容本机 HTTP 下 `Secure` Cookie）、`/api/auth/me`、`/api/projects`、`/api/knowledge/entries`（管理员 200，非管理员按设计验证 403）与退出登录；全程不打印密码、Cookie 或 token。未提供凭据时默认跳过登录后检查并以 0 退出，传 `--require-auth` 则判失败（退出码 1）。
 
 | 现象 | 检查与处理 |
 |---|---|
@@ -242,7 +245,7 @@ curl --fail http://127.0.0.1:8080/api/ready
 | 容器里无法连接宿主模型 | Docker Desktop 使用 `host.docker.internal`，不要填容器自身的 `127.0.0.1` |
 | 数据库只读／Permission denied | 检查命名卷权限和导入文件的 UID/GID 10001 |
 | 上传 413 | 文件上限／Nginx 上限需一起检查 |
-| 任务一直排队 | 检查 worker 是否 healthy；确认 `worker-heartbeat` 心跳文件在更新，再查看 worker 日志中的认领记录 |
+| 任务一直排队 | 检查 worker 是否 healthy；确认 `worker-heartbeat*`（默认形如 `worker-heartbeat-<pid>`，在 tmpfs `/tmp` 下，可用 `BID_WORKER_HEARTBEAT_PATH` 指定前缀）心跳文件在更新，再查看 worker 日志中的认领记录 |
 | 任务解析阶段无变化 | 进度是阶段标记；本地解析／远程服务尚未结束时不会逐页更新。检查 Worker 日志 |
 | 取消后仍在运行 | 当前解析调用结束后才终止；失联 Worker 等租约恢复 |
 | 登录后写入 403 | 刷新页面获取 CSRF；核对项目角色、Cookie 与 HTTPS 的 Secure 设置 |

@@ -37,7 +37,9 @@ def collect_export_sources(
         version_id = (bid or {}).get('document_version_id') or document_version_id
         response_rows: list[dict] = []
         if bid_version_id:
-            response_rows = responses_repo.list_for_bid(bid_version_id, user, conn=active_conn)
+            response_rows = responses_repo.list_for_bid(
+                bid_version_id, user, conn=active_conn, include_orphans=False,
+            )
         items: list[dict] = []
         extractor = None
         if version_id:

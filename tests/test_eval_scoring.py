@@ -135,3 +135,46 @@ def test_golden_scoring_annotations_include_calibrated_package_totals():
     assert len(customs_items) == 9
     assert sum(item['score'] for item in customs_items) == 100
     assert all(item.get('group') == '第2包' for item in customs_items)
+
+def test_score_clauses_is_one_to_one_and_respects_categories():
+    module = _load_script('eval_requirement_recall')
+    items = [
+        {'category': 'rejection', 'title': '信用中国失信', 'raw_text': '信用中国失信被执行人查询', 'field_key': 'clause:a'},
+        {'category': 'qualification', 'title': '信用中国资格', 'raw_text': '信用中国失信被执行人重大税收违法', 'field_key': 'clause:b'},
+    ]
+    specs = [
+        {'id': 'q1', 'must_contain_any': ['信用中国']},
+        {'id': 'q2', 'must_contain_any': ['失信被执行人']},
+    ]
+    report = module.score_clauses(items, 'qualification', specs)
+    # Only one qualification item exists; second spec cannot reuse it.
+    assert report['total'] == 2
+    assert report['hits'] == 1
+    assert report['recall'] == 0.5
+    assert report['one_to_one'] is True
+    assert report['pool_size'] == 1
+
+    cross_spec = [{'id': 'cross', 'categories': ['qualification', 'rejection'], 'must_contain_any': ['信用中国']}]
+    cross_report = module.score_clauses([items[0]], 'qualification', cross_spec)
+    # Explicit categories override honors multi-category pool.
+    assert cross_report['hits'] == 1
+    # Default pool for qualification on rejection-only items never matches silently.
+    default_only = module.score_clauses([items[0]], 'qualification', [{'id': 'q', 'must_contain_any': ['信用中国']}])
+    assert default_only['hits'] == 0
+
+
+def test_score_clauses_must_contain_all_and_specificity_ranking():
+    module = _load_script('eval_requirement_recall')
+    items = [
+        {'category': 'qualification', 'title': '供应商一般要求', 'raw_text': '供应商应符合要求', 'field_key': 'clause:1'},
+        {'category': 'qualification', 'title': '中小企业声明函要求', 'raw_text': '供应商须提供中小企业声明函', 'field_key': 'clause:2'},
+    ]
+    specs = [
+        {'id': 'sme', 'must_contain_any': ['供应商'], 'must_contain_all': ['中小企业', '声明函']},
+        {'id': 'generic', 'must_contain_any': ['供应商']},
+    ]
+    report = module.score_clauses(items, 'qualification', specs)
+    assert report['hits'] == 2
+    by_id = {row['id']: row for row in report['rows']}
+    assert by_id['sme']['title'] == '中小企业声明函要求'
+    assert by_id['generic']['title'] == '供应商一般要求'

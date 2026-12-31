@@ -824,14 +824,11 @@ async function runStreamingAnalyze(apiBase, formData) {
     pending += decoder.decode(value, { stream: true });
     const lines = pending.split("\n");
     pending = lines.pop() || "";
-    lines.filter(Boolean).forEach((line) => {
-      const event = JSON.parse(line);
-      handleStreamEvent(event, buffers);
-    });
+    lines.forEach((line) => handleNdjsonLine(line, buffers));
   }
 
   if (pending.trim()) {
-    handleStreamEvent(JSON.parse(pending), buffers);
+    handleNdjsonLine(pending, buffers);
   }
 }
 
@@ -867,14 +864,28 @@ async function runStreamingEditedAnalyze(apiBase, payload) {
     pending += decoder.decode(value, { stream: true });
     const lines = pending.split("\n");
     pending = lines.pop() || "";
-    lines.filter(Boolean).forEach((line) => {
-      const event = JSON.parse(line);
-      handleStreamEvent(event, buffers);
-    });
+    lines.forEach((line) => handleNdjsonLine(line, buffers));
   }
 
   if (pending.trim()) {
-    handleStreamEvent(JSON.parse(pending), buffers);
+    handleNdjsonLine(pending, buffers);
+  }
+}
+
+function handleNdjsonLine(line, buffers) {
+  const trimmed = String(line || "").trim();
+  if (!trimmed) {
+    return;
+  }
+  let event;
+  try {
+    event = JSON.parse(trimmed);
+  } catch (error) {
+    console.warn("跳过无法解析的 NDJSON 行：", error);
+    return;
+  }
+  if (event && typeof event === "object") {
+    handleStreamEvent(event, buffers);
   }
 }
 
@@ -2463,7 +2474,7 @@ async function saveKnowledgeEntry() {
   };
 
   let savedPayload = payload;
-  let saveMessage = "已保存到前端本地知识库。";
+  let saveMessage = "已暂存到浏览器本地知识库（未同步服务端）。";
   try {
     const apiBase = getApiBase();
     await ensureBackendReady(apiBase);
@@ -2473,13 +2484,14 @@ async function saveKnowledgeEntry() {
       body: JSON.stringify(payload)
     });
     if (!response.ok) {
-      throw new Error(await response.text());
+      const detail = await response.text();
+      throw new Error(`HTTP ${response.status}：${String(detail || response.statusText).slice(0, 200)}`);
     }
     const data = await response.json();
     savedPayload = normalizeKnowledgeEntry(data.entry || payload);
-    saveMessage = "已保存到后端 SQLite 知识库。";
-  } catch {
-    saveMessage = "后端不可用，已保存到前端本地知识库。";
+    saveMessage = "已保存到服务端共享知识库。";
+  } catch (error) {
+    saveMessage = `服务端保存失败，已暂存到浏览器本地知识库（未同步）：${String(error?.message || error).slice(0, 200)}`;
   }
 
   const index = entries.findIndex((item) => item.id === savedPayload.id);
@@ -2504,22 +2516,31 @@ async function deleteKnowledgeEntry() {
   try {
     const apiBase = getApiBase();
     await ensureBackendReady(apiBase);
-    await fetch(`${apiBase}/knowledge/entries/${encodeURIComponent(activeKnowledgeId)}`, {
+    const response = await fetch(`${apiBase}/knowledge/entries/${encodeURIComponent(activeKnowledgeId)}`, {
       method: "DELETE"
     });
-  } catch {
+    if (!response.ok) {
+      const detail = await response.text();
+      throw new Error(`HTTP ${response.status}：${String(detail || response.statusText).slice(0, 200)}`);
+    }
+    const data = await response.json().catch(() => ({}));
+    knowledgeStore[activeKnowledgeType] = (knowledgeStore[activeKnowledgeType] || []).filter(
+      (entry) => entry.id !== activeKnowledgeId
+    );
+    persistKnowledgeStore();
+    renderKnowledgeTypes();
+    clearKnowledgeEditor();
+    knowledgeStatus.textContent = data.deleted === false
+      ? "服务端本不存在该条目，已清理本地副本。"
+      : "已从服务端和本地知识库删除。";
+  } catch (error) {
+    knowledgeStatus.textContent = `删除失败，本地条目已保留：${String(error?.message || error).slice(0, 200)}`;
   }
-  knowledgeStore[activeKnowledgeType] = (knowledgeStore[activeKnowledgeType] || []).filter(
-    (entry) => entry.id !== activeKnowledgeId
-  );
-  persistKnowledgeStore();
-  renderKnowledgeTypes();
-  clearKnowledgeEditor();
-  knowledgeStatus.textContent = "已删除。";
 }
 
 async function exportKnowledgeBase() {
   let store = knowledgeStore;
+  let sourceMessage = "服务端不可达，已导出浏览器本地缓存（可能与服务端不一致）。";
   try {
     const apiBase = getApiBase();
     await ensureBackendReady(apiBase);
@@ -2527,10 +2548,12 @@ async function exportKnowledgeBase() {
     if (response.ok) {
       const data = await response.json();
       store = data.store || store;
+      sourceMessage = "已导出服务端共享知识库。";
     }
   } catch {
   }
   exportText(`知识库-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(store, null, 2));
+  knowledgeStatus.textContent = sourceMessage;
 }
 
 function importKnowledgeBase(event) {
@@ -2542,25 +2565,29 @@ function importKnowledgeBase(event) {
   reader.onload = async () => {
     try {
       const imported = JSON.parse(String(reader.result || "{}"));
-      knowledgeStore = { ...createEmptyKnowledgeStore(), ...(imported.store || imported) };
-      try {
-        const apiBase = getApiBase();
-        await ensureBackendReady(apiBase);
-        await fetch(`${apiBase}/knowledge/import`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ store: knowledgeStore })
-        });
-      } catch {
+      const nextStore = { ...createEmptyKnowledgeStore(), ...(imported.store || imported) };
+      const apiBase = getApiBase();
+      await ensureBackendReady(apiBase);
+      const response = await fetch(`${apiBase}/knowledge/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ store: nextStore })
+      });
+      if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(`HTTP ${response.status}：${String(detail || response.statusText).slice(0, 200)}`);
       }
+      const data = await response.json().catch(() => ({}));
+      knowledgeStore = nextStore;
       persistKnowledgeStore();
       activeKnowledgeId = null;
       renderKnowledgeTypes();
       renderKnowledgeList();
       clearKnowledgeEditor();
-      knowledgeStatus.textContent = "知识库导入完成。";
+      const countText = typeof data.imported_count === "number" ? `（服务端导入 ${data.imported_count} 条）` : "";
+      knowledgeStatus.textContent = `知识库已导入服务端并同步到本地${countText}。`;
     } catch (error) {
-      knowledgeStatus.textContent = `导入失败：${error.message || error}`;
+      knowledgeStatus.textContent = `导入失败（本地原有知识库未改动）：${String(error?.message || error).slice(0, 200)}`;
     } finally {
       knowledgeImportFile.value = "";
     }
@@ -2705,7 +2732,7 @@ function formatErrorDetail(error, apiBase) {
         extraLines.push("", "最近后端日志：", detail.logs);
       }
       if (detail.traceback) {
-        extraLines.push("", "后端 traceback 摘要：", detail.traceback);
+        extraLines.push("", "后端错误摘要：", detail.traceback);
       }
     }
   } catch {

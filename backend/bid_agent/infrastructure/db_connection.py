@@ -159,8 +159,28 @@ def verify_schema():
             raise RuntimeError('Database schema mismatch; run the documented Alembic upgrade before starting services')
 
 
+def is_postgres_connection(conn) -> bool:
+    """Dialect of an explicit connection object.
+
+    A process-wide DATABASE_URL cannot describe callers that pass an explicit
+    SQLite connection (e.g. offline evaluation opening an isolated SQLite file
+    while the server default is PostgreSQL).
+    """
+    if isinstance(conn, sqlite3.Connection):
+        return False
+    if isinstance(conn, Connection):
+        return True
+    dialect = getattr(getattr(conn, "dialect", None), "name", None)
+    if dialect:
+        return dialect == "postgresql"
+    inner = getattr(conn, "connection", None)
+    if inner is not None and inner is not conn and isinstance(inner, sqlite3.Connection):
+        return False
+    return is_postgres()
+
+
 def table_exists(conn, name: str) -> bool:
-    if is_postgres():
+    if is_postgres_connection(conn):
         return bool(conn.execute(
             'SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name=?',
             (name,),

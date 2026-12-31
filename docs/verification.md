@@ -1,5 +1,16 @@
 # 0.3.0 验证记录
 
+## 2026-12-31 19:40 审查修复第 8 批（前端契约、矩阵活跃口径、错误脱敏、脚本与跨库实测）
+
+- **修复范围**：工作台精抽请求体／审查 force 与豁免理由／审查与导出标的 `document_version_id`／批量闸门展示／矩阵留痕徽标，旧分析页 NDJSON 容错与知识库 HTTP 状态与 `db_path` 泄漏；矩阵 `summary`／`missing_materials`／`warnings` 与导出、审查、投标分析统一只算 `is_active_for_generation` 活跃行（默认 `rows` 保留 `is_orphan` 留痕追溯，`include_orphans=false` 纯活跃行，快照只算自身）；`_exception_traceback_tail` 默认脱敏、`json_repair` 字符串感知括号栈与截断恢复、`score_coverage` 真实映射覆盖率、`prompts.py` 8 个被覆盖旧函数清理、SerpApi 死脚本与依赖移除、`score_clauses` 一对一与 `must_contain_all`／显式 `categories`、`smoke_test.py` 认证闭环、`export_db_schema_excel.py` 双库与 `--force` 保护、`test_connection()` 诚实鉴权语义、`table_exists` 按连接判型、PG overlay Cookie 与 Nginx Host 端口、ruff `F811`。详见 [改动说明](改动说明.md)。
+- **自动化与数据库实测**：
+  - SQLite 全量 `pytest -q -p no:warnings --tb=short` **538 passed、4 skipped**（4 项为 `test_postgres_migration.py` 未设 `BID_TEST_DATABASE_URL` 的跳过）。
+  - 隔离一次性 `postgres:17-alpine` 容器（`bid-pg-verify-8`，`127.0.0.1:55433`，非超级用户 `bid_test` 具 `CREATEDB`／`CREATEROLE` 并拥有空库 `bid_test_ci`）设 `BID_TEST_DATABASE_URL` 全量 **542 passed、0 failed、0 skipped**；`test_runtime_role_can_write_business_but_not_schema` 实测 `provision_runtime` 后 owner 新建表与序列自动具备运行时 DML／`nextval` 权限，`CREATE/DROP TABLE` 与 `alembic_version` 写均 `ProgrammingError` 拒绝；PG 测试中发现并修复 `table_exists` 在全局 PG 时对显式 SQLite 连接误查 `information_schema` 的缺陷。验证后已 `docker rm -fv bid-pg-verify-8` 删除该隔离容器。
+  - `ruff check backend tests scripts`（含 `F811`）全过；`node --check` 前端全部脚本通过；`node tests/workspace_matrix_dom.test.mjs` 为 `{"ok":true,"patches":17}`；默认与 PG overlay `docker compose ... config --quiet` 均通过。
+- **隔离 Compose 与 Worker 真实消费**：独立项目 `bid_agent_verify8`、独立 `verify8` 镜像 tag、`runtime` target、端口 `127.0.0.1:18088`、认证开启＋预设虚构强口令、独立 SQLite 卷并清空 `DATABASE_URL` 与容器内真实 Key：三服务 healthy；`smoke_test.py` 带凭据（经环境变量传入）12 项 PASS 退出 0、无凭据模式验证 401 后退出 0；匿名 `/api/v1/projects` 401、OpenAPI `servers=[{'url':'/api'}]`。经 Nginx `/api` 上传纯预设虚构条款 DOCX 创建解析任务，状态 `queued → succeeded`（事件 `queued/running/progress×3/succeeded` 由独立 Worker 容器执行），`parser_version='bid-parser-v2'`、`parse_method='docx2python'`、2 个 section、预设标记与条款命中。完成后 `down -v` 清理该隔离项目全部容器／卷／网络并移除 `verify8` tag，用户原有 21 个运行容器与 `:local` 镜像 tag 完好。
+- **真实 `.env` Key 受控测试（临时隔离目录、不改 `.env`、不打印密钥、不消耗 MinerU 解析额度）**：`draft_section_with_llm`（`deepseek-ai/DeepSeek-V4.1-Flash`）对 3 条预设条款输出 1499 字、3 个原 `###` 标题、3 个精确 `evidence-bind requirement_id` 标记（ID 一一对应）、0 处 `【待补充】`、`has_substantive_content=True`，1 次调用（total 8604 tokens 含思考）。MinerU `test_connection` 用真实 token 只读探活返回 `ok=True` 及清晰中文成功说明，`get_public_config` 不泄露 token；假 token 实测 MinerU 返回 HTTP 401 `msgCode=A0202`。
+- **未覆盖／限制**：未重跑三样例离线全链路大基线与正式质量指标签字（历史 `docs/evaluation/` 不改）；未做真实浏览器逐项点击与 Word 人工验收；S3 真实桶与真实外部 OIDC IdP 未联调；MinerU 未创建真实解析任务；PostgreSQL 通过测试与权限隔离不代表多主机高并发切流验收。所有业务夹具均为预设虚构数据。`AGENTS.md` 已检查无需更新。
+
 ## 2026-12-20 23:13 第七轮复核修复（审批可靠性、评测口径与迁移）
 
 - **修复范围**：统一正文实质性校验（新增 `core/body_validity.py`），占位正文在正式响应写入、普通审批、检查闸门与导出预检均被阻断，强制条款校验自身响应区块；偏离编辑人与确认人独立持久化（SQLite v15／Alembic `b08_0007`），重建矩阵与普通备注不再改变偏离审批身份；量化条件按指标主体逐条绑定并识别否定／复述，证据版本按摘要／正文各自时间校验且缺版本 marker 转人工核实；工作台矩阵拆分章节映射率、草稿覆盖率、正式响应率、证据充分率与待闭环计数；Word 标题按完整行业单位与边界清理编号。

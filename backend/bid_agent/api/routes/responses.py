@@ -25,18 +25,26 @@ class ResponsePatchBody(BaseModel):
 
 
 @router.post('/bid-versions/{bid_version_id}/response-matrix/rebuild')
-def rebuild_matrix(bid_version_id: str, user: Principal = Depends(current_user)):
+def rebuild_matrix(
+    bid_version_id: str,
+    include_orphans: bool = True,
+    user: Principal = Depends(current_user),
+):
     try:
-        return response_matrix.rebuild_matrix(bid_version_id, user)
+        return response_matrix.rebuild_matrix(bid_version_id, user, include_orphans=include_orphans)
     except ValueError as exc:
         reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
 @router.get('/bid-versions/{bid_version_id}/response-matrix')
-def get_matrix(bid_version_id: str, user: Principal = Depends(current_user)):
+def get_matrix(
+    bid_version_id: str,
+    include_orphans: bool = True,
+    user: Principal = Depends(current_user),
+):
     try:
-        return response_matrix.get_matrix(bid_version_id, user)
+        return response_matrix.get_matrix(bid_version_id, user, include_orphans=include_orphans)
     except ValueError as exc:
         reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc

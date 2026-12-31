@@ -78,4 +78,4 @@ python scripts/eval_layered_baseline.py \
   --json-out docs/evaluation/2026-12-17-layered-eval.json
 ```
 
-2026-12-17 基线结果与失败清单见 [2026-12-17 基线报告](../evaluation/2026-12-17-baseline.md)，原始指标见 [2026-12-17-layered-eval.json](../evaluation/2026-12-17-layered-eval.json)（已由复核修复轮脚本刷新，包含 `scoring_table` 层）。`eval_requirement_recall.py` 的 `scoring_items` 评测强制一对一，并额外输出 `score_accuracy` 与 `group_accuracy`；安徽解析评分表 13/13 且分值/分包均 13/13，海关 9/9 且分值/分包均 9/9。
+2026-12-17 基线结果与失败清单见 [2026-12-17 基线报告](../evaluation/2026-12-17-baseline.md)，原始指标见 [2026-12-17-layered-eval.json](../evaluation/2026-12-17-layered-eval.json)（已由复核修复轮脚本刷新，包含 `scoring_table` 层）。`eval_requirement_recall.py` 的 `scoring_items` 评测强制一对一，并额外输出 `score_accuracy` 与 `group_accuracy`；安徽解析评分表 13/13 且分值/分包均 13/13，海关 9/9 且分值/分包均 9/9。2026-12-31 起，资格／废标 `qualification_clauses`／`rejection_clauses` 的 `score_clauses` 也强制一对一（不再多条目标重复吃同一抽取项抬召回），支持可选 `must_contain_all` 全部命中约束；未声明 `categories` 只在默认类别池匹配，显式 `categories`（如 `credit_china_restriction` 声明 `qualification`＋`rejection`）按声明池跨池检索。`docs/evaluation/` 下历史报告保留原口径结论不改。

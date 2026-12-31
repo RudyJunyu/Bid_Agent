@@ -154,7 +154,7 @@ flowchart LR
 | 部署        | Docker Compose、Nginx、DaoCloud 镜像      | 三服务运行、同源代理、健康检查与日志轮转 |
 | 桌面外壳    | Electron                                  | 打开同一网页，不单独启动 Python 后端     |
 
-默认 API 单进程，Worker 同一时间只跑一个解析进程。PostgreSQL 已可在单机 Compose 中运行；S3 和多主机扩容尚未验收，详见[架构说明](docs/architecture/overview.md)。
+默认 API 单进程，Worker 同一时间只跑一个解析进程。PostgreSQL 已可在单机 Compose 中运行；S3 对象存储后端与本地缓存并发已实现但未做真实桶联调，多主机扩容尚未验收，详见[架构说明](docs/architecture/overview.md)。
 
 ## 快速开始
 

@@ -68,12 +68,12 @@
               <p id="requirementsInfo" class="muted">解析成功后可抽取六类要求；点证据可跳到上方原文章节。</p>
             </div>
             <div class="actions">
-              <label class="check"><input id="useLlmRefine" type="checkbox" /> LLM 精抽（硅基流动）</label>
+              <label class="check"><input id="useLlmRefine" type="checkbox" /> LLM 精抽（默认服务端模型）</label>
               <button id="extractRequirements" class="primary" type="button">抽取／刷新</button>
               <button id="reloadRequirements" type="button">重新加载</button>
             </div>
           </div>
-          <p id="llmHint" class="muted">默认规则抽取。勾选精抽需在 `.env` 配置硅基流动的 `LLM_API_KEY`；模型为硅基流动上的 DeepSeek V4.1 Flash。</p>
+          <p id="llmHint" class="muted">默认规则抽取。勾选精抽默认使用服务端 <code>LLM_BASE_URL</code>／<code>LLM_MODEL_ID</code> 推断的模型（需在 <code>.env</code> 配置对应的 <code>LLM_API_KEY</code>），不再写死硅基流动展示名。</p>
           <div id="requirementFilters" class="requirement-filters" role="group" aria-label="要求类别"></div>
           <div id="requirements" class="requirements"></div>
         </section>
@@ -171,7 +171,7 @@
                 <p id="sectionEditorMeta" class="muted"></p>
               </div>
               <div class="actions">
-                <label class="check"><input id="markGenerateGate" type="checkbox" checked /> 保存时通过「章节生成」闸门</label>
+                <label class="check"><input id="markGenerateGate" type="checkbox" checked /> 内容有效且无待补充时通过「章节生成」闸门</label>
                 <button id="sectionHistory" type="button">历史版本</button>
                 <button id="seedSection" type="button">填入待补草稿</button>
                 <label class="check"><input id="useLlmSection" type="checkbox" /> 用模型改写（仍禁止编造编号和姓名）</label>

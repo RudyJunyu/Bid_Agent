@@ -236,10 +236,26 @@ def build_aligned_outline(
     lines.append('')
     coverage = compute_score_coverage(scoring_rows, section_flat)
     coverage['mapping'] = explicit_title_mapping
-    coverage['covered'] = len(scoring_rows)
-    coverage['total'] = len(scoring_rows)
-    coverage['coverage_rate'] = 1.0
-    coverage['uncovered'] = []
+    valid_section_keys = {section['section_key'] for section in section_flat}
+    uncovered = []
+    for row in scoring_rows:
+        target_key = None
+        field_key = str(row.get('field_key') or '')
+        req_id = str(row.get('requirement_item_id') or '')
+        if field_key and field_key_mapping.get(field_key) in valid_section_keys:
+            target_key = field_key_mapping[field_key]
+        elif req_id and requirement_mapping.get(req_id) in valid_section_keys:
+            target_key = requirement_mapping[req_id]
+        elif explicit_title_mapping.get(str(row.get('item'))) in valid_section_keys:
+            target_key = explicit_title_mapping[str(row.get('item'))]
+        if target_key is None:
+            uncovered.append({'item': row.get('item'), 'score': row.get('score')})
+    covered = len(scoring_rows) - len(uncovered)
+    total = len(scoring_rows)
+    coverage['covered'] = covered
+    coverage['total'] = total
+    coverage['coverage_rate'] = round(covered / total, 4) if total else 1.0
+    coverage['uncovered'] = uncovered
     coverage['field_key_mapping'] = field_key_mapping
     coverage['requirement_mapping'] = requirement_mapping
     coverage['scoring_sections'] = scoring_sections

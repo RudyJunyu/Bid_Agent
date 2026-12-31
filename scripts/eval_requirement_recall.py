@@ -93,21 +93,66 @@ def score_overview(items: list[dict[str, Any]], specs: list[dict[str, Any]]) -> 
     }
 
 
+def _count_matched_any(text: str, needles: list[str]) -> int:
+    compact_text = re.sub(r'\s+', '', text or '')
+    count = 0
+    for needle in needles:
+        cleaned = re.sub(r'\s+', '', str(needle or ''))
+        if cleaned and cleaned in compact_text:
+            count += 1
+    return count
+
+
+def _match_all_needles(text: str, needles: list[str]) -> bool:
+    compact_text = re.sub(r'\s+', '', text or '')
+    return all(bool(str(n or '').strip()) and re.sub(r'\s+', '', str(n)) in compact_text for n in needles)
+
+
 def score_clauses(
     items: list[dict[str, Any]],
     default_category: str,
     specs: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    """Score qualification/rejection clause recall with strict one-to-one matching.
+
+    - A spec without ``categories`` searches only ``default_category`` (no silent
+      cross-category fallback); an explicit ``categories`` list is honored.
+    - One extracted item can satisfy at most one golden spec across the call, using
+      original ``items`` indices so cross-category pools never double-count.
+    - ``must_contain_any`` requires at least one needle and ranks candidates by more
+      matched needles (then evidence presence); optional ``must_contain_all``
+      additionally requires every listed needle.
+    """
     default_pool = [item for item in items if item.get('category') == default_category]
+    used: set[int] = set()
     rows = []
     for spec in specs:
         categories = list(spec.get('categories') or [default_category])
-        pool = [item for item in items if item.get('category') in categories]
-        hit_item = None
-        for item in pool:
-            if match_needles(item_text(item), list(spec.get('must_contain_any') or [])):
-                hit_item = item
-                break
+        needles_any = list(spec.get('must_contain_any') or [])
+        needles_all = list(spec.get('must_contain_all') or [])
+        candidates = []
+        if needles_any or needles_all:
+            for index, item in enumerate(items):
+                if index in used or item.get('category') not in categories:
+                    continue
+                text_value = item_text(item)
+                if needles_any and not match_needles(text_value, needles_any):
+                    continue
+                if needles_all and not _match_all_needles(text_value, needles_all):
+                    continue
+                any_count = _count_matched_any(text_value, needles_any)
+                candidates.append((
+                    -any_count,
+                    0 if has_evidence(item) else 1,
+                    index,
+                    item,
+                ))
+        if candidates:
+            candidates.sort(key=lambda entry: entry[:3])
+            _, _, chosen_index, hit_item = candidates[0]
+            used.add(chosen_index)
+        else:
+            hit_item = None
         rows.append({
             'id': spec.get('id'),
             'hit': hit_item is not None,
@@ -123,6 +168,7 @@ def score_clauses(
         'hits': len(hits),
         'recall': (len(hits) / len(rows)) if rows else 0.0,
         'evidence_on_hits': (len(evid) / len(hits)) if hits else 0.0,
+        'one_to_one': True,
         'pool_size': len(default_pool),
         'rows': rows,
     }

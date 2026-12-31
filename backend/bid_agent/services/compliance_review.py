@@ -38,7 +38,7 @@ def create_review_run(
                 '请使用标书关联的招标文件版本发起审查'
             )
         version_id = bid_doc_version or version_id
-        matrix_rows = responses.list_for_bid(bid_version_id, user)
+        matrix_rows = responses.list_for_bid(bid_version_id, user, include_orphans=False)
 
     items: list[dict] = []
     if version_id:

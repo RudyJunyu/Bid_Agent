@@ -1,19 +1,27 @@
 # -*- coding: utf-8 -*-
-"""Export SQLite table structures to an Excel-compatible .xlsx file."""
+"""Export current database (SQLite or PostgreSQL) table structures to an .xlsx file.
+
+Never silently overwrites an existing file (including the tracked documentation
+workbook): pass ``--output <path>`` for a new location or ``--force`` to overwrite.
+PostgreSQL metadata is read from ``information_schema`` via the unified connection
+boundary; SQLite metadata is read from ``sqlite_master`` / ``pragma table_info``.
+"""
 
 from __future__ import annotations
 
+import argparse
 import html
 import re
-import sqlite3
 import sys
 import zipfile
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
-from bid_agent.infrastructure.database import DB_PATH, init_database  # noqa: E402
+from bid_agent.infrastructure.database import init_database  # noqa: E402
+from bid_agent.infrastructure.db_connection import is_postgres, transaction  # noqa: E402
 
 
 OUTPUT_PATH = ROOT / "docs" / "database" / "招投标智能体数据库表结构.xlsx"
@@ -83,25 +91,87 @@ FIELD_DESCRIPTIONS = {
 }
 
 
-def main() -> None:
-    init_database()
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
-        table_names = [
-            row["name"]
-            for row in conn.execute(
-                "select name from sqlite_master where type='table' and name not like 'sqlite_%' order by name"
-            )
-        ]
-        workbook = build_workbook(conn, table_names)
-
-    write_xlsx(OUTPUT_PATH, workbook)
-    print(OUTPUT_PATH)
 
 
-def build_workbook(conn: sqlite3.Connection, table_names: list[str]) -> list[tuple[str, list[list[object]]]]:
+TableSpec = tuple[str, list[dict[str, Any]], int]
+
+
+def collect_sqlite_tables(conn) -> list[TableSpec]:
+    table_names = [
+        row["name"]
+        for row in conn.execute(
+            "select name from sqlite_master where type='table' and name not like 'sqlite_%' order by name"
+        ).fetchall()
+    ]
+    specs: list[TableSpec] = []
+    for table_name in table_names:
+        columns = [dict(col) for col in conn.execute(f"pragma table_info({quote_identifier(table_name)})").fetchall()]
+        count = conn.execute(f"select count(*) from {quote_identifier(table_name)}").fetchone()[0]
+        specs.append((table_name, columns, count))
+    return specs
+
+
+def collect_postgres_tables(conn) -> list[TableSpec]:
+    """Read PostgreSQL table/column metadata from information_schema (no sqlite pragma)."""
+    tables = [
+        row["table_name"]
+        for row in conn.execute(
+            """
+            SELECT table_name FROM information_schema.tables
+            WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'
+            ORDER BY table_name
+            """
+        ).fetchall()
+    ]
+    column_rows = conn.execute(
+        """
+        SELECT table_name, column_name, data_type, udt_name, is_nullable, column_default
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+        ORDER BY table_name, ordinal_position
+        """
+    ).fetchall()
+    pk_rows = conn.execute(
+        """
+        SELECT kcu.table_name, kcu.column_name
+        FROM information_schema.table_constraints tc
+        JOIN information_schema.key_column_usage kcu
+          ON tc.constraint_name = kcu.constraint_name
+         AND tc.table_schema = kcu.table_schema
+         AND tc.table_name = kcu.table_name
+        WHERE tc.table_schema = current_schema() AND tc.constraint_type = 'PRIMARY KEY'
+        """
+    ).fetchall()
+    pk_set = {(row["table_name"], row["column_name"]) for row in pk_rows}
+    columns_by_table: dict[str, list[dict[str, Any]]] = {name: [] for name in tables}
+    for row in column_rows:
+        table_name = row["table_name"]
+        if table_name not in columns_by_table:
+            continue
+        data_type = row["data_type"]
+        col_type = row["udt_name"] if data_type == "USER-DEFINED" else data_type
+        columns_by_table[table_name].append({
+            "name": row["column_name"],
+            "type": col_type or "",
+            "notnull": 1 if row["is_nullable"] == "NO" else 0,
+            "pk": 1 if (table_name, row["column_name"]) in pk_set else 0,
+            "dflt_value": row["column_default"],
+        })
+    specs: list[TableSpec] = []
+    for table_name in tables:
+        count = conn.execute(f"SELECT count(*) FROM {quote_identifier(table_name)}").fetchone()[0]
+        specs.append((table_name, columns_by_table.get(table_name, []), count))
+    return specs
+
+
+def build_workbook(conn, table_names: list[str]) -> list[tuple[str, list[list[object]]]]:
+    """Backwards-compatible wrapper for legacy (conn, table_names) callers."""
+    table_set = set(table_names)
+    specs = [spec for spec in collect_sqlite_tables(conn) if spec[0] in table_set]
+    return build_workbook_from_tables(specs)
+
+
+def build_workbook_from_tables(table_specs: list[TableSpec]) -> list[tuple[str, list[list[object]]]]:
     design_fields = load_design_fields()
     sheets: list[tuple[str, list[list[object]]]] = []
     summary_rows = [["序号", "表名", "表说明", "落库字段数", "设计字段数", "当前记录数"]]
@@ -109,7 +179,7 @@ def build_workbook(conn: sqlite3.Connection, table_names: list[str]) -> list[tup
         "字段序号",
         "字段名",
         "设计类型",
-        "SQLite类型",
+        "数据库类型",
         "必填",
         "是否主键",
         "是否非空",
@@ -121,13 +191,11 @@ def build_workbook(conn: sqlite3.Connection, table_names: list[str]) -> list[tup
     ]
     all_fields = [["表名", *field_headers]]
 
-    for index, table_name in enumerate(table_names, start=1):
-        columns = conn.execute(f"pragma table_info({quote_identifier(table_name)})").fetchall()
-        count = conn.execute(f"select count(*) as count from {quote_identifier(table_name)}").fetchone()["count"]
+    for index, (table_name, columns, count) in enumerate(table_specs, start=1):
         table_design = design_fields.get(table_name, {})
-        sqlite_columns = {col["name"]: col for col in columns}
+        db_columns = {col["name"]: col for col in columns}
         ordered_field_names = [col["name"] for col in columns]
-        ordered_field_names.extend(name for name in table_design if name not in sqlite_columns)
+        ordered_field_names.extend(name for name in table_design if name not in db_columns)
         summary_rows.append([
             index,
             table_name,
@@ -139,10 +207,10 @@ def build_workbook(conn: sqlite3.Connection, table_names: list[str]) -> list[tup
 
         table_rows = [field_headers]
         for field_index, field_name in enumerate(ordered_field_names, start=1):
-            col = sqlite_columns.get(field_name)
+            col = db_columns.get(field_name)
             design = table_design.get(field_name, {})
             design_type = design.get("类型") or (col["type"] if col else "")
-            sqlite_type = col["type"] if col else ""
+            db_type = col["type"] if col else ""
             required = design.get("必填") or ("是" if col and (col["pk"] or col["notnull"]) else "否")
             field_meaning = design.get("含义") or describe_field(field_name)
             caliber = design.get("口径", "")
@@ -151,7 +219,7 @@ def build_workbook(conn: sqlite3.Connection, table_names: list[str]) -> list[tup
                 field_index,
                 field_name,
                 design_type,
-                sqlite_type,
+                db_type,
                 required,
                 "是" if col and col["pk"] else "否",
                 "是" if col and col["notnull"] else "否",
@@ -167,6 +235,34 @@ def build_workbook(conn: sqlite3.Connection, table_names: list[str]) -> list[tup
         sheets.append((safe_sheet_name(table_name), table_rows))
 
     return [("目录", summary_rows), ("全部字段", all_fields), *sheets]
+
+
+def main(argv: list[str] | None = None) -> Path:
+    parser = argparse.ArgumentParser(description="Export current DB table schema to .xlsx")
+    parser.add_argument("--output", type=Path, default=OUTPUT_PATH, help="输出 .xlsx 路径")
+    parser.add_argument(
+        "--force",
+        "--allow-overwrite",
+        dest="force",
+        action="store_true",
+        help="允许覆盖已存在的输出文件（默认拒绝覆盖，保护仓库内跟踪文档）",
+    )
+    args = parser.parse_args(argv)
+    output_path = args.output.resolve()
+    if output_path.exists() and not args.force:
+        raise SystemExit(
+            f"Refusing to overwrite existing file without --force: {output_path} "
+            "(use --output <new-path> or pass --force)"
+        )
+
+    init_database()
+    with transaction(repeatable_read=True) as conn:
+        specs = collect_postgres_tables(conn) if is_postgres() else collect_sqlite_tables(conn)
+    workbook = build_workbook_from_tables(specs)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    write_xlsx(output_path, workbook)
+    print(output_path)
+    return output_path
 
 
 def load_design_fields() -> dict[str, dict[str, dict[str, str]]]:

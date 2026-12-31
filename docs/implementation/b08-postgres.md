@@ -26,14 +26,14 @@ BID_MIGRATION_DATABASE_URL=postgresql+psycopg://bid_owner:<encoded-owner-passwor
 DATABASE_URL=postgresql+psycopg://bid_app:<encoded-app-password>@postgres:5432/bid_agent
 BID_ADMIN_USERNAME=<application-admin>
 BID_ADMIN_PASSWORD=<12-to-256-character-password>
-BID_COOKIE_SECURE=true
+BID_COOKIE_SECURE=false
 ```
 
 migrate 使用 schema owner 执行升级并创建／授权应用角色。API／Worker 使用独立应用角色，只能读取 schema 版本、读写业务表和使用序列，不能在 public 建表或修改 Alembic 版本。拒绝高权限、继承其他角色、持有 DDL／对象所有权或迁移版本表写权限的应用账号；已有角色的密码不会自动重置。owner URL 与 owner 密码在业务容器环境中显式清空。
 
-overlay 强制开启应用登录；公网须先配置 HTTPS，再使用 Secure Cookie。本机隔离演练可显式设 `BID_COOKIE_SECURE=false`。数据库不发布宿主机端口，镜像固定为已验证的 PostgreSQL 17 摘要。
+overlay 强制开启应用登录；首次启动必须提供 12–256 字符强管理员密码，缺失或弱密码 fail-closed 拒绝启动。为适配本机 `http://127.0.0.1:8080` 演练，overlay 默认 `BID_COOKIE_SECURE=false`；公网或正式部署必须先配置 HTTPS，并显式设置 `BID_COOKIE_SECURE=true` 启用 Secure Cookie（否则浏览器在 HTTP 下会丢弃 Cookie，HTTPS 下缺 Secure 也不合规）。数据库不发布宿主机端口，镜像固定为已验证的 PostgreSQL 17 摘要。
 
-外部托管库可直接配置一致的 DATABASE_URL，由运维使用 owner URL 执行 `python -m bid_agent.infrastructure.db_migrations upgrade`；设置 `BID_RUNTIME_DATABASE_URL` 可同时授权应用账号（`provision_runtime` 除当前表／序列授权外，还对迁移 owner 配置 `public` schema 的 `ALTER DEFAULT PRIVILEGES`，后续 Alembic 新建表的 SELECT/INSERT/UPDATE/DELETE 与序列 USAGE/SELECT 自动授予应用账号；`alembic_version`／`platform_migrations` 仍只授 SELECT）。应用启动前须完成 migration。Compose 备份脚本仅支持同 Compose 的 postgres；外部库须使用对应的一致性备份流程。
+外部托管库可直接配置一致的 DATABASE_URL，由运维使用 owner URL 执行 `python -m bid_agent.infrastructure.db_migrations upgrade`；设置 `BID_RUNTIME_DATABASE_URL` 可同时授权应用账号（`provision_runtime` 除当前表／序列授权外，还对迁移 owner 配置 `public` schema 的 `ALTER DEFAULT PRIVILEGES`，后续 Alembic 新建表的 SELECT/INSERT/UPDATE/DELETE 与序列 USAGE/SELECT 自动授予应用账号；`alembic_version`／`platform_migrations` 仍只授 SELECT）。应用启动前须完成 migration。Compose 备份脚本仅支持同 Compose 的 postgres；外部库须使用对应的一致性备份流程。跨库连接判型补充（2026-12-31）：`infrastructure.db_connection.table_exists(conn, name)` 与 `is_postgres_connection(conn)` 按传入 `conn` 对象判型（`sqlite3.Connection` → SQLite，`Connection` 包装器或 `dialect.name == 'postgresql'` → PostgreSQL），不再按进程全局 `DATABASE_URL` 猜测；因此离线评测等传入显式 SQLite 连接时，即使全局 `DATABASE_URL` 指向 PostgreSQL 也不会误查 `information_schema.tables`。
 
 ## 3. 全新空环境
 

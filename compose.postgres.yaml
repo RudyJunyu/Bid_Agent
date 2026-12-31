@@ -6,7 +6,8 @@ x-postgres-environment: &postgres-environment
   BID_AUTH_ENABLED: "true"
   BID_ADMIN_USERNAME: ${BID_ADMIN_USERNAME:-}
   BID_ADMIN_PASSWORD: ${BID_ADMIN_PASSWORD:-}
-  BID_COOKIE_SECURE: ${BID_COOKIE_SECURE:-true}
+  # 本地默认仅映射 127.0.0.1 HTTP，故默认 false；正式 HTTPS 部署必须显式设 BID_COOKIE_SECURE=true。
+  BID_COOKIE_SECURE: ${BID_COOKIE_SECURE:-false}
   # env_file also contains owner credentials; explicitly keep them out of the app.
   BID_MIGRATION_DATABASE_URL: ""
   POSTGRES_PASSWORD: ""

@@ -40,3 +40,20 @@ def test_scoring_matrix_and_coverage():
     assert coverage['total'] == 2
     assert coverage['covered'] >= 1
     assert 0 <= coverage['coverage_rate'] <= 1
+
+
+def test_build_aligned_outline_coverage_is_derived_from_mapping():
+    rows = [
+        {'seq': 1, 'item': '业绩', 'score': 6.0, 'field_key': 'score:g:1', 'requirement_item_id': 'r1', 'suggested_section': 'technical'},
+        {'seq': 2, 'item': '业绩', 'score': 8.0, 'field_key': 'score:g:2', 'requirement_item_id': 'r2', 'suggested_section': 'technical'},
+    ]
+    built = build_aligned_outline(project_name='预设测试项目', scoring_rows=rows)
+    coverage = built['score_coverage']
+    section_ids = {section['section_key'] for section in built['sections']}
+    assert coverage['total'] == 2
+    assert coverage['covered'] == 2
+    assert coverage['coverage_rate'] == 1.0
+    assert coverage['uncovered'] == []
+    assert coverage['field_key_mapping']['score:g:1'] != coverage['field_key_mapping']['score:g:2']
+    assert set(coverage['field_key_mapping'].values()) <= section_ids
+    assert set(coverage['mapping'].values()) <= section_ids

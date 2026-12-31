@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """B16 draft: verify a cold backup manifest without mutating production data.
 
+Scope boundary: checks manifest checksums, backup path containment, storage/ presence
+and (with --expect-db) SQLite file presence or PostgreSQL PGDMP magic header. It never
+runs pg_restore, never restores Docker volumes and never measures RTO cutover time.
+See docs/operations/drills.md and scripts/verify_postgres_rollout.py for real restore checks.
+
 Usage:
   python scripts/drill_recovery.py --backup-dir backups/<stamp>
   python scripts/drill_recovery.py --backup-dir backups/<stamp> --expect-db

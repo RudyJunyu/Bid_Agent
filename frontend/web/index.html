@@ -352,7 +352,7 @@
               </div>
 
               <div class="knowledge-editor-actions">
-                <span id="knowledgeStatus">本地保存，暂不上传服务器。</span>
+                <span id="knowledgeStatus">保存时优先写入服务端共享知识库；后端不可达时暂存到浏览器本地。</span>
                 <button id="knowledgeSaveBtn" class="next-btn" type="button">保存</button>
               </div>
             </section>
@@ -549,9 +549,11 @@
             <div class="panel-title">
               <h3>图片解析</h3>
               <div class="panel-actions">
+                <button class="ghost-btn" type="button" data-edit="parsedMarkdownOutput" data-title="编辑解析原文">编辑</button>
                 <button class="ghost-btn" type="button" data-copy="parsedMarkdownOutput">复制</button>
                 <button class="ghost-btn" type="button" data-expand="parsedMarkdownOutput" data-title="图片解析">展开</button>
                 <button class="ghost-btn" type="button" data-export="parsedMarkdownOutput" data-name="图片解析.md">导出</button>
+                <button id="reanalyzeEditedBtn" class="ghost-btn" type="button" title="用编辑后保留的解析原文重新运行大模型分析">用修改后原文重新分析</button>
               </div>
             </div>
             <div id="parsedMarkdownOutput" class="output-area image-analysis-view">

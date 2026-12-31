@@ -45,7 +45,7 @@ CATEGORY_DEFAULT_SECTION = {
 }
 
 
-def rebuild_matrix(bid_version_id: str, user: Principal) -> dict:
+def rebuild_matrix(bid_version_id: str, user: Principal, *, include_orphans: bool = True) -> dict:
     bid = bids.get_bid_version(bid_version_id, user)
     project_id = bid['project_id']
     stages.ensure_project_exists(project_id, user)
@@ -79,7 +79,7 @@ def rebuild_matrix(bid_version_id: str, user: Principal) -> dict:
     expired_assets = [item for item in linked_assets if item.get('status') == 'expired' or item.get('expired')]
     existing_by_req = {
         row['requirement_item_id']: row
-        for row in responses.list_for_bid(bid_version_id, user)
+        for row in responses.list_for_bid(bid_version_id, user, include_orphans=False)
     }
 
     rows: list[dict] = []
@@ -108,18 +108,18 @@ def rebuild_matrix(bid_version_id: str, user: Principal) -> dict:
             'notes': '',
         })
 
-    saved = responses.replace_matrix(
+    responses.replace_matrix(
         project_id=project_id,
         bid_version_id=bid_version_id,
         user=user,
         rows=rows,
     )
-    return matrix_payload(bid_version_id, user, rows=saved)
+    return matrix_payload(bid_version_id, user, include_orphans=include_orphans)
 
 
-def get_matrix(bid_version_id: str, user: Principal) -> dict:
+def get_matrix(bid_version_id: str, user: Principal, *, include_orphans: bool = True) -> dict:
     bids.get_bid_version(bid_version_id, user)  # access check
-    return matrix_payload(bid_version_id, user)
+    return matrix_payload(bid_version_id, user, include_orphans=include_orphans)
 
 
 def _resolve_effective_section(
@@ -304,9 +304,38 @@ def matrix_payload(
     user: Principal,
     *,
     rows: list[dict] | None = None,
+    include_orphans: bool = True,
 ) -> dict:
-    items = rows if rows is not None else responses.list_for_bid(bid_version_id, user)
-    summary = summarize(items)
+    """Build matrix payload with traceable ``rows`` and active-only metrics.
+
+    Default ``rows`` keeps preserved manual rows for rejected/conflict/stale
+    requirements traceable (tagged ``is_orphan=True``) as contracted by
+    ``list_for_bid``; pass ``include_orphans=False`` (or API ``?include_orphans=false``)
+    for strictly active rows. ``summary``, ``missing_materials`` and ``warnings``
+    are ALWAYS computed from active rows only so rejected/historical rows never
+    inflate mandatory_open, rates or pending material lists. When ``rows`` is
+    supplied by snapshot callers (Word export), metrics use that snapshot only and
+    never re-read mutable tables.
+    """
+    if rows is not None:
+        all_rows = [dict(row) for row in rows]
+        active_items = [row for row in all_rows if is_active_for_generation(row)]
+    else:
+        active_items = [
+            dict(row)
+            for row in responses.list_for_bid(bid_version_id, user, include_orphans=False)
+        ]
+        all_rows = (
+            [dict(row) for row in responses.list_for_bid(bid_version_id, user, include_orphans=True)]
+            if include_orphans
+            else [dict(row) for row in active_items]
+        )
+    active_req_ids = {row.get('requirement_item_id') for row in active_items}
+    for row in all_rows:
+        row['is_orphan'] = row.get('requirement_item_id') not in active_req_ids
+    result_rows = all_rows if include_orphans else [row for row in all_rows if not row['is_orphan']]
+
+    summary = summarize(active_items)
     warnings = [
         {
             'code': 'section_group_conflict',
@@ -317,7 +346,7 @@ def matrix_payload(
             'section_link_source': row.get('section_link_source'),
             'message': row.get('section_link_warning'),
         }
-        for row in items
+        for row in active_items
         if row.get('section_group_conflict')
     ]
     warnings.extend(
@@ -330,15 +359,15 @@ def matrix_payload(
             'section_link_source': row.get('section_link_source'),
             'message': row.get('section_link_warning'),
         }
-        for row in items
+        for row in active_items
         if row.get('section_link_pending_scope')
         and not row.get('section_group_conflict')
     )
     return {
         'bid_version_id': bid_version_id,
-        'rows': items,
+        'rows': result_rows,
         'summary': summary,
-        'missing_materials': missing_materials_list(items),
+        'missing_materials': missing_materials_list(active_items),
         'warnings': warnings,
     }
 

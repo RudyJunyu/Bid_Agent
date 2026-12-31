@@ -693,8 +693,6 @@ $("extractRequirements").addEventListener("click", async () => {
   try {
     const body = {
       use_llm: Boolean($("useLlmRefine").checked),
-      llm_vendor: "siliconflow",
-      llm_model: "DeepSeek V4.1 Flash",
     };
     if (state.result?.jobId && state.result.document_version_id === versionId) body.job_id = state.result.jobId;
     if (body.use_llm) body.background = true;
@@ -1617,6 +1615,11 @@ function renderSectionBatchStatus() {
     if (result.failed && result.failed.length) {
       text += `（${result.failed.slice(0, 3).map((item) => `${item.title || item.section_id}：${item.error || "生成失败"}`).join("；")}）`;
     }
+    if (typeof result.generate_gate_passed === "boolean") {
+      text += result.generate_gate_passed
+        ? " · 章节生成闸门：已通过"
+        : " · 章节生成闸门：未通过（仍有章节正文无效或含待补充）";
+    }
   } else if (result && result.error) {
     text += ` · 结果读取失败：${result.error}`;
   }
@@ -1683,6 +1686,12 @@ function renderMatrix() {
     card.append(element("div", row.requirement_title || "要求", "matrix-title"));
     const meta = element("div", "", "matrix-meta");
     meta.append(element("span", categoryLabels[row.requirement_category] || row.requirement_category || "-", "badge"));
+    if (row.is_orphan) {
+      meta.append(element("span", "历史留痕（不计入汇总）", "badge"));
+    }
+    if (row.requirement_review_status === "rejected") {
+      meta.append(element("span", "要求已驳回", "state state-skipped"));
+    }
     meta.append(element("span", row.is_mandatory ? "强制" : "普通", "badge"));
     meta.append(element("span", matrixStatusLabels[row.response_status] || row.response_status, `state state-${row.response_status === "responded" || row.response_status === "drafted" ? "confirmed" : row.response_status === "waived" ? "skipped" : "draft"}`));
     meta.append(element("span", row.section_title ? `章节：${row.section_title}` : "未映射章节", "muted"));
@@ -1697,7 +1706,7 @@ function renderMatrix() {
     if (row.section_link_warning) {
       card.append(element("div", `⚠ ${row.section_link_warning}`, "muted"));
     }
-    if ((row.missing_materials || []).length) {
+    if (!row.is_orphan && (row.missing_materials || []).length) {
       card.append(element("div", `待补：${row.missing_materials.join("；")}`, "muted"));
     }
     if (canEdit()) {
@@ -2214,14 +2223,27 @@ $("findingFilter")?.addEventListener("change", () => {
 $("approveReview")?.addEventListener("click", async () => {
   const latest = state.reviewRuns[0];
   if (!latest) return notify("请先运行审查", true);
+  const notes = ($("reviewDecisionNotes")?.value || "").trim();
+  const openHigh = Number(state.reviewReadiness?.open_high_risk || 0);
+  let body = { approval_status: "approved", notes: notes || "工作台批准", force: false };
+  if (openHigh > 0) {
+    if (!state.user?.is_admin) {
+      return notify(`仍有 ${openHigh} 条高风险未闭环：仅管理员可强制批准，请先闭环或联系管理员`, true);
+    }
+    if (!window.confirm(`仍有 ${openHigh} 条高风险未闭环。强制批准会绕过常规风险闸门，是否继续？`)) return;
+    const reason = typeof window.prompt === "function"
+      ? window.prompt("请输入本次强制批准的具体理由（将记入审计日志）：", notes)
+      : null;
+    if (reason === null || !String(reason || "").trim()) {
+      return notify("已取消强制批准：必须填写具体理由，未调用批准接口", true);
+    }
+    body = { approval_status: "approved", notes: String(reason).trim(), force: true };
+  }
   $("approveReview").disabled = true;
   try {
-    const notes = ($("reviewDecisionNotes")?.value || "").trim();
-    const force = Boolean(state.reviewReadiness?.open_high_risk);
-    if (force && !notes) return notify("仍有高风险未闭环时，强制批准必须填写备注", true);
     const approved = await api.request(`/v1/review-runs/${latest.id}/approve`, {
       method: "POST",
-      body: { approval_status: "approved", notes: notes || "工作台批准", force },
+      body,
     });
     notify(approved.approval_status === "countersign" ? "已记录你的批准，还需要另一位成员会签" : "审查任务已批准");
     await loadPipeline(true);
@@ -2337,10 +2359,13 @@ $("runReview").addEventListener("click", async () => {
   if (!state.projectId) return;
   $("runReview").disabled = true;
   try {
+    const selectedBid = state.bidVersions.find((item) => item.id === state.selectedBidId);
     const body = {
       use_llm: Boolean($("useLlmReview").checked),
       bid_version_id: state.selectedBidId || null,
-      document_version_id: state.requirementsVersionId || state.result?.document_version_id || null,
+      document_version_id: state.selectedBidId
+        ? selectedBid?.document_version_id || undefined
+        : state.requirementsVersionId || state.result?.document_version_id || undefined,
     };
     const run = await api.request(`/v1/projects/${state.projectId}/review-runs`, { method: "POST", body });
     notify(`审查完成：${run.summary?.finding_count || 0} 条，风险 ${run.summary?.risk_level || "-"}`);
@@ -2352,13 +2377,14 @@ $("exportDocx").addEventListener("click", async () => {
   if (!state.projectId || !state.selectedBidId) return notify("请先生成并选用目录版本", true);
   const projectId = state.projectId;
   const bidVersionId = state.selectedBidId;
+  const selectedBid = state.bidVersions.find((item) => item.id === bidVersionId);
   $("exportDocx").disabled = true;
   try {
     const data = await api.request(`/v1/projects/${projectId}/export-jobs`, {
       method: "POST",
       body: {
         bid_version_id: bidVersionId,
-        document_version_id: state.requirementsVersionId || state.result?.document_version_id || null,
+        document_version_id: selectedBid?.document_version_id || undefined,
         request_id: requestKey(),
         force_skip_gate: Boolean($("forceExport").checked),
         notes: $("exportNotes").value.trim(),

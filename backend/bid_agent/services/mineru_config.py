@@ -119,19 +119,47 @@ def clear_runtime_override() -> dict[str, Any]:
 
 
 def test_connection() -> dict[str, Any]:
+    """Read-only token check that never creates tasks or consumes parse quota.
+
+    MinerU exposes no standalone health endpoint: GET /extract/task/<id> on a
+    non-existent probe id returns HTTP 200 with body ``code=-60012`` ("task not
+    found"), whereas invalid tokens return HTTP 401 (``msgCode=A0202``). Only
+    status_code==200 used to pass, surfacing a confusing raw "task not found"
+    body as success and ignoring business error envelopes. Distinguish explicit
+    auth failures (401/403, msgCode A02xx) and non-JSON/other business errors from
+    the authenticated not-found response.
+    """
     token = _token()
     if not token:
         return {'ok': False, 'detail': '未配置 MINERU_API_TOKEN'}
     try:
         response = requests.get(
-            'https://mineru.net/api/v4/extract/task/healthcheck',
+            'https://mineru.net/api/v4/extract/task/preset_connection_probe_nonexistent',
             headers={'Authorization': f'Bearer {token}'},
             timeout=min(30, _timeout()),
         )
-        return {
-            'ok': response.status_code == 200,
-            'status_code': response.status_code,
-            'detail': (response.text or '')[:300],
-        }
     except requests.RequestException as exc:
-        return {'ok': False, 'detail': str(exc)}
+        return {'ok': False, 'detail': str(exc)[:200]}
+    status = getattr(response, 'status_code', 0)
+    if status in (401, 403):
+        return {'ok': False, 'status_code': status, 'detail': 'MinerU 鉴权失败（令牌无效、过期或无权限）'}
+    if status != 200:
+        return {'ok': False, 'status_code': status, 'detail': f'MinerU 连接失败（HTTP {status}）'}
+    try:
+        payload = response.json()
+    except (ValueError, AttributeError):
+        return {'ok': False, 'status_code': status, 'detail': 'MinerU 返回了非 JSON 响应，无法确认鉴权状态'}
+    if not isinstance(payload, dict):
+        return {'ok': False, 'status_code': status, 'detail': 'MinerU 返回了非预期 JSON 结构'}
+    code = payload.get('code')
+    msg_code = str(payload.get('msgCode') or '').upper()
+    msg = str(payload.get('msg') or '').lower()
+    if msg_code in {'A0201', 'A0202', 'A0203'} or code in (401, 403):
+        return {'ok': False, 'status_code': status, 'detail': 'MinerU 鉴权失败（响应未通过认证）'}
+    if code == 0 or code == -60012 or (isinstance(code, int) and code < 0 and 'task not found' in msg):
+        return {
+            'ok': True,
+            'status_code': status,
+            'detail': '连接与鉴权成功（只读查询确认令牌有效，未创建任务、未消耗解析额度）',
+        }
+    return {'ok': False, 'status_code': status, 'detail': f'MinerU 返回异常响应（code={code}）'}

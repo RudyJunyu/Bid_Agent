@@ -85,7 +85,7 @@ def _load_context(bid_version_id: str, user: Principal) -> dict:
         items = requirement_repo.list_for_version(
             version_id, user, extractor_version=extractor,
         )
-    matrix_rows = responses.list_for_bid(bid_version_id, user)
+    matrix_rows = responses.list_for_bid(bid_version_id, user, include_orphans=False)
     linked_assets = assets.list_for_project(project_id, user, usable_only=False)
     usable_assets = [asset for asset in linked_assets if asset.get('usable')]
     expired_assets = [

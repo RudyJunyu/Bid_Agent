@@ -545,7 +545,6 @@ requests==2.34.2
     #   kubernetes
     #   rapidocr
     #   requests-oauthlib
-    #   serpapi
 requests-oauthlib==2.0.0
     # via kubernetes
 rich==15.0.0
@@ -574,8 +573,6 @@ scipy==1.17.1
 semchunk==3.2.5
     # via docling-core
 sentence-transformers==5.7.0
-    # via -r requirements/full.in
-serpapi==0.1.6
     # via -r requirements/full.in
 setuptools==84.2.1
     # via torch

@@ -111,4 +111,4 @@ PostgreSQL 与 Alembic 已经接入统一基础设施入口（详见 [B08](../im
 
 前端当前保留静态页面与原生 JS，不为重构名义引入新的打包框架。工作台按业务阶段展示单一面板，项目切换和异步请求使用代次保护，要求证据与编辑区按需展开；后续如继续拆分模块，应保持现有 API、权限和任务事件契约可回归。
 
-详细旧文件到新模块路径见 [module-mapping.json](module-mapping.json)。实施先后顺序和完成定义见 [完整实施方案](../project-completion-plan.md)。
+详细旧文件到新模块路径见 [module-mapping.json](module-mapping.json)。原 `infrastructure/search.py` 是未接入主业务的历史 SerpApi 脚本，已从代码、`requirements/full.in`／`full.lock` 与本映射中移除。LLM JSON 解析统一走 `infrastructure/json_repair.py`（字符串／转义感知括号栈、截断闭合与尾逗号确定性修复，所有候选先经 `json.loads` 严格验证）；流式错误事件返回脱敏后的异常摘要（`analysis_workflow._exception_traceback_tail` 隐藏密钥与服务器目录），完整脱敏堆栈只写服务端日志，仅当显式设置 `BID_DEBUG_ERRORS=true` 时附带不含目录与源码行的 `basename:line` 帧信息。实施先后顺序和完成定义见 [完整实施方案](../project-completion-plan.md)。

@@ -1,6 +1,6 @@
 """Extracted from the original API; public request contracts are retained."""
 from typing import Optional
-from bid_agent.infrastructure.database import DB_PATH, KNOWLEDGE_TYPES
+from bid_agent.infrastructure.database import KNOWLEDGE_TYPES
 from bid_agent.repositories.knowledge import delete_knowledge_entry, export_knowledge_store, import_knowledge_store, list_knowledge_entries, upsert_knowledge_entry
 from fastapi import APIRouter
 from bid_agent.services.analysis_workflow import (
@@ -62,7 +62,7 @@ def export_knowledge() -> dict:
         store = export_knowledge_store()
     except Exception as exc:
         _raise_api_error(exc)
-    return {"store": store, "db_path": str(DB_PATH)}
+    return {"store": store}
 
 
 @router.post("/knowledge/import", response_model=KnowledgeImportResponse)
@@ -72,4 +72,3 @@ def import_knowledge(request: KnowledgeImportRequest) -> KnowledgeImportResponse
     except Exception as exc:
         _raise_api_error(exc)
     return KnowledgeImportResponse(imported_count=count)
-

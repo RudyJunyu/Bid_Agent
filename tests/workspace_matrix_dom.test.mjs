@@ -133,7 +133,7 @@ const fakeDocument = {
 
 const storage = new Map();
 globalThis.document = fakeDocument;
-globalThis.window = { confirm: () => true };
+globalThis.window = { confirm: () => true, prompt: () => "" };
 globalThis.location = { origin: "http://workspace.test" };
 globalThis.localStorage = {
   getItem: (key) => storage.get(key) ?? null,
@@ -642,6 +642,114 @@ try {
   renderMatrix();
   assert.equal(textareas(cardFor("A3服务"))[1].value, "three");
   assert.ok(requests.length > beforeSwitch);
+
+  // 6) 工作台抽取 / 审查 / 导出 / 强制批准的版本一致性与显式确认。
+  const prevProjectId = state.projectId;
+  const prevBidId = state.selectedBidId;
+  const prevBidVersions = state.bidVersions;
+  const prevReqVersionId = state.requirementsVersionId;
+  const prevResult = state.result;
+  const prevReviewRuns = state.reviewRuns;
+  const prevReviewReadiness = state.reviewReadiness;
+  const prevUser = state.user;
+
+  handler = (pathname, method, body) => {
+    if (pathname === "/v1/document-versions/DV_REQ/requirements/extract") {
+      return { items: [], use_llm: Boolean(body.use_llm), extractor_version: "b07-rule-test" };
+    }
+    if (pathname === "/v1/projects/PROJ_X/review-runs") {
+      return { id: "RUN_X", summary: { finding_count: 0, risk_level: "low" }, ...body };
+    }
+    if (pathname === "/v1/projects/PROJ_X/export-jobs") {
+      return { job: { id: "EXPJOB_X", status: "queued" } };
+    }
+    if (pathname === "/v1/review-runs/RUN_1/approve") {
+      return { id: "RUN_1", approval_status: "approved" };
+    }
+    if (pathname.startsWith("/v1/")) return {};
+    throw new Error(`未预期的请求 ${method} ${pathname}`);
+  };
+
+  const resetBidState = () => {
+    state.projectId = "PROJ_X";
+    state.selectedBidId = "BID_X";
+    state.bidVersions = [{ id: "BID_X", title: "标书X", document_version_id: "DV_BID_X" }];
+  };
+  const resetReviewState = (openHigh) => {
+    state.projectId = "PROJ_X";
+    state.reviewRuns = [{ id: "RUN_1" }];
+    state.reviewReadiness = { open_high_risk: openHigh };
+  };
+
+  resetBidState();
+  state.requirementsVersionId = "DV_REQ";
+  await byId("extractRequirements").click();
+  const extractReq = requests.filter((item) => item.method === "POST" && item.pathname === "/v1/document-versions/DV_REQ/requirements/extract").at(-1);
+  assert.ok(extractReq, "extractRequirements 应发出请求");
+  assert.equal("llm_vendor" in extractReq.body, false, "抽取请求不应硬编码 llm_vendor");
+  assert.equal("llm_model" in extractReq.body, false, "抽取请求不应硬编码 llm_model");
+
+  resetBidState();
+  await byId("runReview").click();
+  const reviewReq = requests.filter((item) => item.method === "POST" && item.pathname === "/v1/projects/PROJ_X/review-runs").at(-1);
+  assert.ok(reviewReq, "runReview 应发出创建审查请求");
+  assert.equal(reviewReq.body.bid_version_id, "BID_X");
+  assert.equal(reviewReq.body.document_version_id, "DV_BID_X", "选中标书审查时必须使用标书绑定的文档版本");
+
+  resetBidState();
+  state.requirementsVersionId = "DV_OTHER";
+  await byId("exportDocx").click();
+  const exportReq = requests.filter((item) => item.method === "POST" && item.pathname === "/v1/projects/PROJ_X/export-jobs").at(-1);
+  assert.ok(exportReq, "exportDocx 应发出导出任务请求");
+  assert.equal(exportReq.body.bid_version_id, "BID_X");
+  assert.equal(exportReq.body.document_version_id, "DV_BID_X", "导出任务必须使用标书绑定文档版本而非 requirementsVersionId");
+
+  const approvePath = "/v1/review-runs/RUN_1/approve";
+  const approveCalls = () => requests.filter((item) => item.method === "POST" && item.pathname === approvePath);
+  const approveBaseline = approveCalls().length;
+
+  resetReviewState(0);
+  state.user = { username: "normal", is_admin: false };
+  await byId("approveReview").click();
+  assert.equal(approveCalls().length, approveBaseline + 1, `无高风险应批准，实际提示：${byId("notice").textContent}`);
+  assert.equal(approveCalls().at(-1).body.force, false, "无高风险时不应自动 force");
+
+  resetReviewState(2);
+  state.user = { username: "normal", is_admin: false };
+  byId("reviewDecisionNotes").value = "备注理由";
+  await byId("approveReview").click();
+  assert.equal(approveCalls().length, approveBaseline + 1, "非管理员遇高风险不得发起强制批准");
+  assert.match(byId("notice").textContent, /仅管理员可强制批准/);
+
+  state.user = { username: "admin", is_admin: true };
+  resetReviewState(2);
+  globalThis.window.confirm = () => false;
+  await byId("approveReview").click();
+  assert.equal(approveCalls().length, approveBaseline + 1, "管理员未确认风险时不得发起强制批准");
+
+  resetReviewState(2);
+  globalThis.window.confirm = () => true;
+  globalThis.window.prompt = () => "   ";
+  await byId("approveReview").click();
+  assert.equal(approveCalls().length, approveBaseline + 1, "强制批准理由为空白时不得调用接口");
+  assert.match(byId("notice").textContent, /必须填写具体理由/);
+
+  resetReviewState(2);
+  globalThis.window.prompt = () => "客户确认接受该偏离，附会议纪要编号预设-001";
+  await byId("approveReview").click();
+  assert.equal(approveCalls().length, approveBaseline + 2, `管理员确认并填写理由后应强制批准，实际提示：${byId("notice").textContent}`);
+  assert.equal(approveCalls().at(-1).body.force, true);
+  assert.equal(approveCalls().at(-1).body.notes, "客户确认接受该偏离，附会议纪要编号预设-001");
+
+  state.projectId = prevProjectId;
+  state.selectedBidId = prevBidId;
+  state.bidVersions = prevBidVersions;
+  state.requirementsVersionId = prevReqVersionId;
+  state.result = prevResult;
+  state.reviewRuns = prevReviewRuns;
+  state.reviewReadiness = prevReviewReadiness;
+  state.user = prevUser;
+
 
   console.log(JSON.stringify({ ok: true, patches: patchRequests().length }));
 } finally {

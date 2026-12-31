@@ -256,7 +256,7 @@ def _check_stars(conn, bid_id, user, *, document_id=None, requirement_id=None):
     items = requirements.list_for_version(version, user, extractor_version=extractor, conn=conn)
     if requirement_id:
         items = [item for item in items if item['id'] == requirement_id]
-    rows = responses.list_for_bid(bid_id, user, conn=conn) if bid_id else []
+    rows = responses.list_for_bid(bid_id, user, conn=conn, include_orphans=False) if bid_id else []
     require_star_responses(items, rows)
     require_formal_response_bodies(items, rows)
 

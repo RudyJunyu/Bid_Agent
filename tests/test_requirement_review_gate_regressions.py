@@ -16,7 +16,7 @@ from bid_agent.core.identity import Principal
 from bid_agent.core.waivers import is_non_waivable_clause, validate_waiver
 from bid_agent.repositories import jobs, requirements as requirement_repo, responses as response_repo, reviews, stages
 from bid_agent.repositories.platform import ConflictError, transaction
-from bid_agent.services import evidence_search, operator_settings, response_matrix, stage_gates
+from bid_agent.services import operator_settings, response_matrix
 from bid_agent.services.requirement_extract import extract_requirements_from_parsed
 
 def _ensure_user(user_id: str, username: str, is_admin: bool = True) -> Principal:
@@ -593,15 +593,52 @@ def test_heading_noise_filter_skips_pure_container_but_keeps_scoring_heading():
 def test_matrix_include_orphans_false_excludes_rejected_while_default_keeps_trace(client):
     _pid, _vid, bid_id, rows = _seed_bid_with_matrix(client)
     target = next(r for r in rows if r['requirement_category'] == 'commercial')
+    # Give the matrix row manual content BEFORE rejecting its parent requirement
+    # so replace_matrix's manual-history preservation rule applies.
+    manual_note = '人工留痕：内部培训承诺说明，驳回提取要求后仍需审计可查'
+    patched = client.patch(f'/v1/requirement-responses/{target["id"]}', json={'notes': manual_note})
+    assert patched.status_code == 200
     assert client.post(
         f'/v1/requirements/{target["requirement_item_id"]}/review',
         json={'review_status': 'rejected'},
     ).status_code == 200
     rebuilt = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
     assert rebuilt.status_code == 200
-    # Default matrix response keeps historical manual rows traceable...
-    default_ids = {r['requirement_item_id'] for r in rebuilt.json()['rows']}
-    # ...unless filtered explicitly for active-only views.
+
+    # Default matrix rows keep historical manual rows traceable (is_orphan=True),
+    # while summary/missing_materials only reflect active rows.
+    default_data = rebuilt.json()
+    trace_rows = {r['requirement_item_id']: r for r in default_data['rows']}
+    assert target['requirement_item_id'] in trace_rows
+    assert trace_rows[target['requirement_item_id']]['is_orphan'] is True
+    assert trace_rows[target['requirement_item_id']]['notes'] == manual_note
+    assert target['requirement_item_id'] not in {m['requirement_item_id'] for m in default_data['missing_materials']}
+    from bid_agent.services.score_coverage import is_active_for_generation
+    assert is_active_for_generation(trace_rows[target['requirement_item_id']]) is False
+
+    # Active-only repository filter and ?include_orphans=false exclude trace rows.
     active_ids = {r['requirement_item_id'] for r in response_repo.list_for_bid(bid_id, LOCAL_ADMIN, include_orphans=False)}
     assert target['requirement_item_id'] not in active_ids
-    _ = default_ids, stage_gates, evidence_search, reviews
+    active_view = client.get(f'/v1/bid-versions/{bid_id}/response-matrix', params={'include_orphans': 'false'})
+    assert active_view.status_code == 200
+    active_data = active_view.json()
+    assert target['requirement_item_id'] not in {r['requirement_item_id'] for r in active_data['rows']}
+    assert all(r['is_orphan'] is False for r in active_data['rows'])
+    assert active_data['summary'] == default_data['summary']
+    assert active_data['summary']['total'] == len(active_data['rows'])
+    assert active_data['missing_materials'] == default_data['missing_materials']
+
+
+def test_matrix_rebuild_drops_stale_pure_auto_row(client):
+    _pid, _vid, bid_id, rows = _seed_bid_with_matrix(client)
+    target = rows[0]
+    assert client.post(
+        f'/v1/requirements/{target["requirement_item_id"]}/review',
+        json={'review_status': 'rejected'},
+    ).status_code == 200
+    rebuilt = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
+    assert rebuilt.status_code == 200
+    ids = {r['requirement_item_id'] for r in rebuilt.json()['rows']}
+    assert target['requirement_item_id'] not in ids
+    trace = client.get(f'/v1/bid-versions/{bid_id}/response-matrix', params={'include_orphans': 'true'}).json()
+    assert target['requirement_item_id'] not in {r['requirement_item_id'] for r in trace['rows']}

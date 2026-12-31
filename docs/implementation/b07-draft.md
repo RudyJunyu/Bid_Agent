@@ -1,6 +1,6 @@
 # B07 草稿：结构化要求与证据 ID
 
-版本：草稿；日期：2026-11-03，后台任务补充于 2026-12-14。规则优先六类抽取、人工确认与工作台清单已具备；可选 **LLM 精抽**（硅基流动）用于补全／纠正低置信字段，仍强制证据可定位。
+版本：草稿；日期：2026-11-03，后台任务补充于 2026-12-14。规则优先六类抽取、人工确认与工作台清单已具备；可选 **LLM 精抽**（默认按服务端 `LLM_BASE_URL`／`LLM_MODEL_ID` 模型配置）用于补全／纠正低置信字段，仍强制证据可定位。
 
 第五轮补充：离线评测优先使用本条款唯一的 evidence-bind，存在绑定时不借用其他区块；旧标题按生成器的 48 字截断规则定位，重复标题保留歧义。旧版本 evidence-asset 与现行版本冲突时，摘要不能恢复该证据。适用范围、量化条件及材料覆盖仍须人工核实，详见[第五轮报告](../evaluation/2026-12-20-round5-offline-acceptance.md)。
 
@@ -40,7 +40,7 @@ Content-Type: application/json
 }
 ```
 
-`use_llm=false`（默认）只跑规则。精抽需 `.env` 中硅基流动的 `LLM_API_KEY`；模型默认硅基流动上的 DeepSeek V4.1 Flash（`deepseek-ai/DeepSeek-V4.1-Flash`），地址 `https://api.siliconflow.cn/v1`。2026-12-14 起，`use_llm=true` 返回数据库任务的 `queued/running` 状态和任务 ID，同一版本的活动精抽会复用；页面通过统一任务事件跟踪，完成后刷新要求清单。
+`use_llm=false`（默认）只跑规则。精抽需配置 `LLM_API_KEY`（或厂商专用 Key）；默认模型取服务端 `LLM_MODEL_ID`（模板默认硅基流动 `deepseek-ai/DeepSeek-V4.1-Flash`），地址取 `LLM_BASE_URL`（模板默认 `https://api.siliconflow.cn/v1`），工作台不再写死 `llm_vendor`／`llm_model`。2026-12-14 起，`use_llm=true` 返回数据库任务的 `queued/running` 状态和任务 ID，同一版本的活动精抽会复用；页面通过统一任务事件跟踪，完成后刷新要求清单。
 
 2026-12-31 LLM 客户端与预筛契约补充：
 - `think`／`think_json`／`athink`／`athink_json`／`astream` 全部支持 `LLM_FALLBACK_MODELS` 备用模型降级，且只对瞬时连接/超时/429/5xx、响应格式（`response_format`）不支持，以及模型不存在/私有/未开通类 400 错误降级；401/403 鉴权错误与普通参数 400 直接抛出。流式仅在连接建立阶段降级，流中途不换模型。
@@ -82,13 +82,13 @@ Content-Type: application/json
 | `b07-hybrid-v1`（硅基流动 Qwen3-8B，约 84s） | **9/9（100%）**，证据 100% | 4/4 | 3/3 | 与规则同档召回；条款候选有增补但仍与规则池合并约 137 条 |
 
 快照：[golden recall](../samples/golden/01-anyang-zhengwu-yunwei.recall.json)、[hybrid recall](../samples/golden/01-anyang-zhengwu-yunwei.hybrid.recall.json)。  
-评测：`python scripts/eval_requirement_recall.py --golden docs/samples/golden/01-anyang-zhengwu-yunwei.json --base-url http://127.0.0.1:8080 --version-id <dv_id>`。
+评测：`python scripts/eval_requirement_recall.py --golden docs/samples/golden/01-anyang-zhengwu-yunwei.json --base-url http://127.0.0.1:8080 --version-id <dv_id>`。自 2026-12-31 起，`score_clauses`（资格／废标条款召回）改为一对一匹配（按 `items` 原始下标 `used` 去重，支持可选 `must_contain_all` 全部命中约束，候选按命中 `must_contain_any` 词数与证据完备度择优，返回 `one_to_one: true`）；未显式声明 `categories` 的 spec 只在默认类别池检索，显式 `categories` 仍跨声明池匹配。上方 2026-11-03 表格与历史基线报告保留当时口径不改。
 
 ## 6. 工作台（2026-12-14）
 
 文档工作台将「要求清单」作为独立阶段；从文档版本或成功解析结果进入后加载最近抽取器草稿：
 
-- 「抽取／刷新」；可勾选「LLM 精抽（硅基流动）」；异步精抽在任务中心显示进度
+- 「抽取／刷新」；可勾选「LLM 精抽（默认服务端模型）」（缺省按服务端 `LLM_BASE_URL`／`LLM_MODEL_ID` 解析）；异步精抽在任务中心显示进度与失败原因
 - 分类筛选；证据与编辑区默认收起，展开后可改 `normalized_value` 并确认／驳回／恢复草稿
 - 「跳到原文」切换到解析结果阶段，按 `section_index`／路径／摘录定位章节并高亮
 

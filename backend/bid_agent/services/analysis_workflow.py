@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import re
 import traceback
 from typing import List, Optional
 from fastapi import HTTPException
@@ -61,9 +62,59 @@ def _stream_event(event_type: str, **payload: object) -> str:
     return json.dumps({"type": event_type, **payload}, ensure_ascii=False) + "\n"
 
 
+def _redact_error_text(text: str) -> str:
+    """Redact configured secret values and URL userinfo from error text."""
+    value = str(text or '')
+    for key, secret in list(os.environ.items()):
+        upper = key.upper()
+        if secret and len(secret) >= 8 and any(token in upper for token in ('_KEY', '_TOKEN', '_PASSWORD', '_SECRET')):
+            value = value.replace(secret, '[redacted]')
+    return re.sub(r'([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@', r'\1[redacted]@', value)
+
+
+def _strip_server_paths(text: str) -> str:
+    """Replace filesystem directory prefixes while keeping non-URL basenames safe."""
+    from pathlib import Path as _Path
+
+    from bid_agent.core import settings as _settings
+
+    value = _redact_error_text(text)
+    roots = {
+        str(_Path(__file__).resolve().parents[3]),
+        str(_Path(__file__).resolve().parents[2]),
+        os.getcwd(),
+        str(getattr(_settings, 'STORAGE_DIR', '') or ''),
+        str(getattr(_settings, 'DB_PATH', '') or ''),
+    }
+    for root in sorted((r for r in roots if r and len(r) >= 4), key=len, reverse=True):
+        for variant in {root, root.replace('\\', '/')}:
+            value = value.replace(variant, '<root>')
+    value = re.sub(r'(?i)\b[A-Z]:\\[^\s"\'<>|，。；、]+', '<path>', value)
+    value = re.sub(r'(?<![\w/.])/(?:app|opt|home|Users|var|tmp|mnt|root|etc)(?:/[^\s"\'<>，。；、）)\]]*)+', '<path>', value)
+    return value
+
+
 def _exception_traceback_tail(exc: Exception, limit: int = 8) -> str:
-    lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
-    return "".join(lines[-limit:]).strip()
+    """Log redacted full traceback server-side and return a path/secret-safe client summary.
+
+    Clients never receive absolute server paths or secret values, even when
+    ``BID_DEBUG_ERRORS=true`` (which only appends ``filename:line in func`` frames).
+    """
+    from bid_agent.core.settings import env_bool
+
+    full_trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    logger.error('Stream analysis exception (%s):\n%s', type(exc).__name__, _redact_error_text(full_trace))
+    message = _strip_server_paths(str(exc) or type(exc).__name__)[:600]
+    summary = f'{type(exc).__name__}: {message}'
+    if env_bool('BID_DEBUG_ERRORS'):
+        frames = traceback.extract_tb(exc.__traceback__)[-max(1, limit):]
+        frame_text = ' | '.join(
+            f'{os.path.basename(frame.filename.replace(chr(92), "/"))}:{frame.lineno} in {frame.name}'
+            for frame in frames
+        )
+        if frame_text:
+            summary = f'{summary}\n{frame_text}'
+    return summary
 
 
 def _build_analysis_jobs(
@@ -550,4 +601,3 @@ def _sections_to_markdown_for_review(sections: List[BidDocumentSection]) -> str:
         for section in sections
         if section.markdown or section.content
     )
-

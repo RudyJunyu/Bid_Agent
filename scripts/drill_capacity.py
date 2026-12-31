@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""B16 draft: lightweight capacity probe against a running API.
+"""B16 draft: lightweight health-endpoint probe against a running API.
 
-Does not stress-test production. Records latency samples for /healthz and /api/ready.
+Scope boundary: sends sequential GET requests ONLY to /healthz and /api/ready and
+reports p50/p95/max latency. It is not a concurrent load benchmark, does not touch
+jobs, parsing queues or LLM calls and cannot validate production capacity targets.
 """
 from __future__ import annotations
 
@@ -49,15 +51,16 @@ def main() -> int:
     parser.add_argument('--timeout', type=float, default=5.0)
     args = parser.parse_args()
     base = args.base_url.rstrip('/')
+    rounds = max(1, int(args.rounds))
     targets = {
         'healthz': f'{base}/healthz',
         'ready': f'{base}/api/ready',
     }
-    report = {'base_url': base, 'rounds': args.rounds, 'targets': {}, 'ok': True}
+    report = {'base_url': base, 'rounds': rounds, 'targets': {}, 'ok': True}
     for name, url in targets.items():
         latencies = []
         statuses = []
-        for _ in range(max(1, args.rounds)):
+        for _ in range(rounds):
             status, elapsed, _detail = timed_get(url, args.timeout)
             statuses.append(status)
             latencies.append(elapsed)

@@ -17,7 +17,6 @@
   "llm_client": "bid_agent.infrastructure.llm_client",
   "llm_model_config": "bid_agent.core.model_config",
   "MinerU_pdf_parse_tool": "bid_agent.infrastructure.mineru",
-  "SerpApi_search_tool": "bid_agent.infrastructure.search",
   "plan_and_solve_agent": "bid_agent.agents.plan_and_solve",
   "run_plan_and_solve": "bid_agent.cli"
 }

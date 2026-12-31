@@ -158,46 +158,6 @@ def build_project_overview_messages_from_sections(
     return build_project_overview_messages(file_content)
 
 
-def build_technical_scoring_messages(file_content: str) -> List[Dict[str, str]]:
-    """Build chat messages for extracting technical requirements."""
-    return [
-        {"role": "system", "content": _with_common_rules(TECHNICAL_SCORING_SYSTEM_PROMPT)},
-        {
-            "role": "user",
-            "content": TECHNICAL_SCORING_USER_PROMPT_TEMPLATE.format(
-                file_content=file_content.strip()
-            ),
-        },
-    ]
-
-
-def build_technical_scoring_messages_from_sections(
-    sections: Iterable[Any],
-) -> List[Dict[str, str]]:
-    """Build technical requirement messages from parsed sections."""
-    file_content = sections_to_file_content(sections)
-    return build_technical_scoring_messages(file_content)
-
-
-def build_qualification_compliance_messages(file_content: str) -> List[Dict[str, str]]:
-    """Build messages for extracting qualification/compliance requirements."""
-    return [
-        {"role": "system", "content": _with_common_rules(QUALIFICATION_COMPLIANCE_SYSTEM_PROMPT)},
-        {
-            "role": "user",
-            "content": QUALIFICATION_COMPLIANCE_USER_PROMPT_TEMPLATE.format(
-                file_content=file_content.strip()
-            ),
-        },
-    ]
-
-
-def build_qualification_compliance_messages_from_sections(
-    sections: Iterable[Any],
-) -> List[Dict[str, str]]:
-    """Build qualification/compliance review messages from parsed sections."""
-    file_content = sections_to_file_content(sections)
-    return build_qualification_compliance_messages(file_content)
 
 
 def build_price_scoring_messages(file_content: str) -> List[Dict[str, str]]:
@@ -435,46 +395,6 @@ BUSINESS_SCORING_USER_PROMPT_TEMPLATE_V2 = """请分析以下招标文件内容�
 {file_content}"""
 
 
-def build_business_content_messages(file_content: str) -> List[Dict[str, str]]:
-    """Build messages for extracting business content."""
-    return [
-        {"role": "system", "content": _with_common_rules(BUSINESS_CONTENT_SYSTEM_PROMPT_V2)},
-        {
-            "role": "user",
-            "content": BUSINESS_CONTENT_USER_PROMPT_TEMPLATE_V2.format(
-                file_content=file_content.strip()
-            ),
-        },
-    ]
-
-
-def build_business_content_messages_from_sections(
-    sections: Iterable[Any],
-) -> List[Dict[str, str]]:
-    """Build business content messages from parsed sections."""
-    file_content = sections_to_file_content(sections)
-    return build_business_content_messages(file_content)
-
-
-def build_business_scoring_messages(file_content: str) -> List[Dict[str, str]]:
-    """Build messages for extracting business and technical scoring."""
-    return [
-        {"role": "system", "content": _with_common_rules(BUSINESS_SCORING_SYSTEM_PROMPT_V2)},
-        {
-            "role": "user",
-            "content": BUSINESS_SCORING_USER_PROMPT_TEMPLATE_V2.format(
-                file_content=file_content.strip()
-            ),
-        },
-    ]
-
-
-def build_business_scoring_messages_from_sections(
-    sections: Iterable[Any],
-) -> List[Dict[str, str]]:
-    """Build scoring messages from parsed sections."""
-    file_content = sections_to_scoring_context(sections)
-    return build_business_scoring_messages(file_content)
 
 
 SCORING_CONTEXT_KEYWORDS = (

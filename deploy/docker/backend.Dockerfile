@@ -20,12 +20,13 @@ USER bid
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"
-CMD ["python", "-m", "uvicorn", "bid_agent.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+CMD ["python", "-m", "bid_agent.api_server"]
 
 FROM base AS full
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 libgl1 libgomp1 tesseract-ocr tesseract-ocr-chi-sim \
+    libreoffice-writer fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*
 COPY requirements/full.lock /tmp/full.lock
 RUN --mount=type=cache,target=/root/.cache/pip pip install --timeout 120 --retries 5 -r /tmp/full.lock

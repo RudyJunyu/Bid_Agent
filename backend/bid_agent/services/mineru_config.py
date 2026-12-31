@@ -1,8 +1,9 @@
-"""MinerU integration status: read/mask/test; runtime override without writing .env."""
+"""MinerU integration status: read/mask/test; persisted override without writing .env."""
 from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 from typing import Any
 
@@ -35,9 +36,29 @@ def _stored() -> dict[str, str]:
 def _persist(values: dict[str, str]) -> None:
     path = _path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix('.json.tmp')
-    temporary.write_text(json.dumps(values, ensure_ascii=False, indent=2), encoding='utf-8')
-    temporary.replace(path)
+    tmp_name: str | None = None
+    with _LOCK:
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode='w', encoding='utf-8', dir=str(path.parent),
+                prefix=f'.{path.name}.', suffix='.tmp', delete=False,
+            ) as handle:
+                tmp_name = handle.name
+                json.dump(values, handle, ensure_ascii=False, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_name, path)
+            tmp_name = None
+        finally:
+            if tmp_name and os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
 
 def _token() -> str:

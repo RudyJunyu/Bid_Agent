@@ -1,5 +1,5 @@
-"""External integration status APIs (MinerU). Does not write .env files."""
-from fastapi import APIRouter, Depends
+"""External integration status APIs (MinerU). Writes data-dir overrides, never .env."""
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from bid_agent.core.identity import Principal
@@ -23,20 +23,21 @@ def mineru_status(user: Principal = Depends(current_user)):
 @router.put('/mineru')
 def mineru_override(body: MinerUOverride, user: Principal = Depends(current_user)):
     if not user.is_admin:
-        from fastapi import HTTPException
-        raise HTTPException(403, '仅管理员可设置进程内 MinerU 覆盖')
+        raise HTTPException(403, '仅管理员可设置 MinerU 持久化覆盖（写入数据目录，重启后仍生效）')
     return mineru_config.set_runtime_override(token=body.token, timeout=body.timeout)
 
 
 @router.delete('/mineru')
 def mineru_clear(user: Principal = Depends(current_user)):
     if not user.is_admin:
-        from fastapi import HTTPException
-        raise HTTPException(403, '仅管理员可清除进程内 MinerU 覆盖')
+        raise HTTPException(403, '仅管理员可清除 MinerU 持久化覆盖')
     return mineru_config.clear_runtime_override()
 
 
 @router.post('/mineru/test')
 def mineru_test(user: Principal = Depends(current_user)):
-    _ = user
+    # Triggers an outbound HTTPS call carrying the real MINERU token and consumes
+    # remote quota: restrict to administrators, never viewers.
+    if not user.is_admin:
+        raise HTTPException(403, '仅管理员可测试 MinerU 连接')
     return mineru_config.test_connection()

@@ -10,6 +10,8 @@ x-application: &application
     CHROMA_PERSIST_DIR: /app/storage/chroma
     HF_HOME: /app/.cache/huggingface
     BID_ROOT_PATH: /api
+    # Trust X-Forwarded-For from Nginx inside Docker private networks (api is not published to host).
+    BID_FORWARDED_ALLOW_IPS: ${BID_FORWARDED_ALLOW_IPS:-127.0.0.1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
   volumes:
     - bid-data:/app/storage
     - model-cache:/app/.cache

@@ -77,6 +77,16 @@ def provision_runtime(runtime_url: str, migration_url: str | None = None):
                 sql.Identifier('public', table), sql.Identifier(runtime.username),
             ))
         raw.execute(sql.SQL('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}').format(sql.Identifier(runtime.username)))
+        # Future Alembic migrations run as the migration owner must not strand runtime DML
+        # privileges; cover objects created after this provisioning automatically.
+        raw.execute(sql.SQL(
+            'ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA public '
+            'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {}'
+        ).format(sql.Identifier(owner.url.username), sql.Identifier(runtime.username)))
+        raw.execute(sql.SQL(
+            'ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA public '
+            'GRANT USAGE, SELECT ON SEQUENCES TO {}'
+        ).format(sql.Identifier(owner.url.username), sql.Identifier(runtime.username)))
 
 
 def main():

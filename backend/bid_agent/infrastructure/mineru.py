@@ -275,14 +275,35 @@ DOWNLOAD_BACKOFF_SECONDS = 1.0
 DOWNLOAD_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 
+class ArchiveSafetyError(ValueError):
+    """Raised when a MinerU result archive violates size or path safety limits (never retried)."""
+
+
+def _archive_limit_bytes(env_name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(env_name, '').strip() or default))
+    except ValueError:
+        return default
+
+
+def _max_zip_download_bytes() -> int:
+    return _archive_limit_bytes('BID_MINERU_MAX_ZIP_BYTES', 200 * 1024 * 1024)
+
+
 def _download_bytes(full_zip_url: str) -> bytes:
     """Download the MinerU result archive, retrying transient network and 5xx errors."""
     last_error: Optional[Exception] = None
+    max_bytes = _max_zip_download_bytes()
     for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
         try:
             response = requests.get(full_zip_url, timeout=_request_timeout())
             if response.status_code == 200:
-                return response.content
+                data = response.content
+                if len(data) > max_bytes:
+                    raise ArchiveSafetyError(
+                        f"MinerU 结果压缩包超过下载大小限制（{len(data)} > {max_bytes} 字节）"
+                    )
+                return data
             if response.status_code not in DOWNLOAD_RETRYABLE_STATUS:
                 raise RuntimeError(
                     f"MinerU result download failed: status={response.status_code}, "
@@ -301,37 +322,119 @@ def _download_bytes(full_zip_url: str) -> bytes:
     ) from last_error
 
 
+def _safe_zip_relative_path(info: zipfile.ZipInfo) -> Path | None:
+    import stat
+
+    raw = str(info.filename or '')
+    if '\x00' in raw:
+        raise ArchiveSafetyError('MinerU 压缩包包含含空字符的异常文件名')
+    name = raw.replace('\\', '/')
+    if name.startswith('/') or re.match(r'^[A-Za-z]:', name):
+        raise ArchiveSafetyError(f'MinerU 压缩包包含绝对路径条目：{raw}')
+    parts = [part for part in name.split('/') if part]
+    if any(part in ('..', '.') for part in parts):
+        raise ArchiveSafetyError(f'MinerU 压缩包包含路径穿越条目：{raw}')
+    if info.flag_bits & 0x1:
+        raise ArchiveSafetyError('MinerU 压缩包包含加密条目，已拒绝解压')
+    mode = (info.external_attr >> 16) & 0xFFFF
+    if stat.S_ISLNK(mode):
+        raise ArchiveSafetyError(f'MinerU 压缩包包含符号链接条目：{raw}')
+    if info.is_dir() or raw.endswith('/'):
+        return None
+    if not parts:
+        raise ArchiveSafetyError(f'MinerU 压缩包包含非法文件路径：{raw}')
+    return Path(*parts)
+
+
+def _extract_zip_safely(archive: zipfile.ZipFile, target_dir: Path, zip_path: Path) -> None:
+    """Validate every member first, then stream-extract under target_dir with byte caps."""
+    members_limit = _archive_limit_bytes('BID_MINERU_MAX_ZIP_MEMBERS', 20000)
+    expanded_limit = _archive_limit_bytes('BID_MINERU_MAX_ZIP_EXPANDED_BYTES', 2 * 1024 ** 3)
+    member_limit = min(expanded_limit, _archive_limit_bytes('BID_MINERU_MAX_ZIP_MEMBER_BYTES', 512 * 1024 ** 2))
+    infos = archive.infolist()
+    if len(infos) > members_limit:
+        raise ArchiveSafetyError(f'MinerU 压缩包条目数超过限制（{len(infos)} > {members_limit}）')
+    targets: list[tuple[zipfile.ZipInfo, Path]] = []
+    declared_total = 0
+    zip_real = zip_path.resolve()
+    root_real = target_dir.resolve()
+    for info in infos:
+        rel_path = _safe_zip_relative_path(info)
+        if rel_path is None:
+            continue
+        declared_total += int(info.file_size or 0)
+        if info.file_size > member_limit or declared_total > expanded_limit:
+            raise ArchiveSafetyError('MinerU 压缩包声明解压体积超过安全上限（疑似压缩炸弹）')
+        dest = (root_real / rel_path).resolve()
+        if not dest.is_relative_to(root_real):
+            raise ArchiveSafetyError(f'MinerU 压缩包条目解压后越界：{info.filename}')
+        if dest == zip_real:
+            # Never overwrite the archive we are currently reading on Windows.
+            continue
+        targets.append((info, dest))
+
+    import shutil
+
+    written_total = 0
+    preexisting = {dest for _, dest in targets if dest.exists()}
+    written_dests: list[Path] = []
+    try:
+        for info, dest in targets:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            member_written = 0
+            with archive.open(info) as source, dest.open('wb') as output:
+                while True:
+                    chunk = source.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    member_written += len(chunk)
+                    written_total += len(chunk)
+                    if member_written > member_limit or written_total > expanded_limit:
+                        raise ArchiveSafetyError('MinerU 压缩包实际解压体积超过安全上限（疑似压缩炸弹）')
+                    output.write(chunk)
+            if dest not in preexisting:
+                written_dests.append(dest)
+    except BaseException:
+        for created_path in written_dests:
+            created_path.unlink(missing_ok=True)
+        raise
+
+
+def _extract_archive_and_read(
+    content: bytes,
+    target_dir: Path,
+    page_number_offset: int,
+) -> str:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = target_dir / 'mineru_result.zip'
+    zip_path.write_bytes(content)
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            _extract_zip_safely(archive, target_dir, zip_path)
+            return _read_markdown_with_page_markers(
+                archive,
+                target_dir,
+                page_number_offset=page_number_offset,
+            )
+    except zipfile.BadZipFile as exc:
+        raise ArchiveSafetyError('MinerU 结果压缩包不是有效的 ZIP 文件') from exc
+
+
 def _download_markdown_from_zip(
     full_zip_url: str,
     output_dir: Optional[str],
     page_number_offset: int = 0,
 ) -> str:
     content = _download_bytes(full_zip_url)
-
+    if len(content) > _max_zip_download_bytes():
+        raise ArchiveSafetyError('MinerU 结果压缩包超过下载大小限制')
     if output_dir:
         target_dir = Path(output_dir).expanduser().resolve()
-        target_dir.mkdir(parents=True, exist_ok=True)
-        zip_path = target_dir / "mineru_result.zip"
-        zip_path.write_bytes(content)
-        with zipfile.ZipFile(zip_path) as archive:
-            archive.extractall(target_dir)
-            return _read_markdown_with_page_markers(
-                archive,
-                target_dir,
-                page_number_offset=page_number_offset,
-            )
-
+        return _extract_archive_and_read(content, target_dir, page_number_offset)
     with TemporaryDirectory() as temp_dir:
-        target_dir = Path(temp_dir)
-        zip_path = target_dir / "mineru_result.zip"
-        zip_path.write_bytes(content)
-        with zipfile.ZipFile(zip_path) as archive:
-            archive.extractall(target_dir)
-            return _read_markdown_with_page_markers(
-                archive,
-                target_dir,
-                page_number_offset=page_number_offset,
-            )
+        return _extract_archive_and_read(
+            content, Path(temp_dir).resolve(), page_number_offset,
+        )
 
 
 _MARKDOWN_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S")

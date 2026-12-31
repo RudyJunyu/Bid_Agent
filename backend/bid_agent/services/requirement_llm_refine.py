@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from bid_agent.core.model_config import infer_llm_vendor, resolve_llm_base_url, resolve_llm_selection
+from bid_agent.infrastructure.llm_client import is_auth_error, is_transient_llm_error, is_response_format_error
 from bid_agent.infrastructure.llm_client import LLM_Invoke
 from bid_agent.parsing.document_parser import BidDocumentSection
 from bid_agent.repositories.platform import new_id, now
@@ -158,10 +159,19 @@ def refine_requirements_with_llm(
     ]
 
     # Prefer plain chat JSON: SiliconFlow json_schema is slow/unreliable on some models.
-    try:
-        raw = llm.think(messages, temperature=0, stream=False)
-    except Exception:
+    # Never hide 401/403 or generic 400 behind a second call format; retry think_json only for
+    # transient upstream failures, response_format/schema capability issues, or minimal doubles.
+    if not hasattr(llm, 'think'):
         raw = llm.think_json(messages, schema=REFINE_SCHEMA, temperature=0)
+    else:
+        try:
+            raw = llm.think(messages, temperature=0, stream=False)
+        except Exception as exc:
+            if is_auth_error(exc) or not (
+                is_transient_llm_error(exc) or is_response_format_error(exc) or isinstance(exc, AttributeError)
+            ):
+                raise
+            raw = llm.think_json(messages, schema=REFINE_SCHEMA, temperature=0)
     payload = _parse_json_object(raw)
     llm_items = _payload_to_items(
         payload,

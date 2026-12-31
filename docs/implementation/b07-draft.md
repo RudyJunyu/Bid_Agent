@@ -42,6 +42,12 @@ Content-Type: application/json
 
 `use_llm=false`（默认）只跑规则。精抽需 `.env` 中硅基流动的 `LLM_API_KEY`；模型默认硅基流动上的 DeepSeek V4.1 Flash（`deepseek-ai/DeepSeek-V4.1-Flash`），地址 `https://api.siliconflow.cn/v1`。2026-12-14 起，`use_llm=true` 返回数据库任务的 `queued/running` 状态和任务 ID，同一版本的活动精抽会复用；页面通过统一任务事件跟踪，完成后刷新要求清单。
 
+2026-12-31 LLM 客户端与预筛契约补充：
+- `think`／`think_json`／`athink`／`athink_json`／`astream` 全部支持 `LLM_FALLBACK_MODELS` 备用模型降级，且只对瞬时连接/超时/429/5xx、响应格式（`response_format`）不支持，以及模型不存在/私有/未开通类 400 错误降级；401/403 鉴权错误与普通参数 400 直接抛出。流式仅在连接建立阶段降级，流中途不换模型。
+- 流式请求携带 `stream_options={"include_usage": true}`（服务端不支持时同模型去掉该参数重试一次），只记录最后一个非空 usage 块并按一次调用记账（兼容 `choices=[]` 仅 usage 尾块，多 chunk 累计 usage 不重复累加）。内容日志仅写 logger，默认不打印正文到 stdout（`LLM_LOG_CONTENT=true` 开启）。
+- 厂商 API Key 按 `LLM_<VENDOR>_API_KEY` → `<VENDOR>_API_KEY` → `LLM_API_KEY` 顺序解析（`core/model_config.resolve_llm_api_key`）。资格预筛模型经 `resolve_prefilter_model` 校验与厂商匹配，不再把硅基流动的 `Qwen/...` 模型发给 DeepSeek 等其它厂商端点；预筛失败返回 `[]` 兼容旧调用，同时写 warning 日志、回调 `on_error` 并在分析结果 `qualification_prefilter_error` 与流式 `status` 事件中显式提示。
+- `analysis_workflow` 结构化任务与 `requirement_llm_refine` 仅在确认格式不支持/瞬时错误/方法缺失时回退 plain JSON 或 `think`，401/403 与非格式 4xx 立即失败，不再盲目多打一次请求。
+
 ```http
 GET /api/v1/document-versions/{version_id}/requirements?category=overview
 GET /api/v1/document-versions/{version_id}/requirements?extractor_version=all

@@ -7,7 +7,7 @@ from bid_agent.repositories import bids, jobs, responses, stages
 from bid_agent.repositories.platform import ConflictError
 from bid_agent.services import evidence_section
 from bid_agent.services.job_runtime import heartbeat, principal
-from bid_agent.services.parse_jobs import safe_error
+from bid_agent.services.parse_jobs import is_transient_error, safe_error
 from bid_agent.core.body_validity import has_substantive_content as _substantive_body
 
 KIND = 'section_generation'
@@ -310,7 +310,11 @@ def execute_job(job_id: str, lease_token: str) -> bool:
     if not owned or owned['status'] != 'running':
         return False
     options = json.loads(owned['options_json'])
-    user = principal(owned['created_by'])
+    try:
+        user = principal(owned['created_by'])
+    except Exception as exc:  # noqa: BLE001 - disabled owner or corrupt settings must not leave running job
+        jobs.fail(job_id, lease_token, 'job_principal_unavailable', safe_error(exc), is_transient_error(exc))
+        return False
     targets = options.get('targets') or []
     skipped = list(options.get('skipped') or [])
     generated: list[dict] = []

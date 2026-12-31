@@ -1,5 +1,6 @@
 """Extracted from the original API; public request contracts are retained."""
 import json
+import logging
 import os
 import traceback
 from typing import List, Optional
@@ -10,8 +11,10 @@ from bid_agent.analysis.qualification_prefilter import merge_qualification_prefi
 from bid_agent.rag.section_retriever import retrieve_sections_for_analysis
 from bid_agent.analysis.rule_extractor import build_rule_global_context, needs_llm_global_completion, rule_project_overview_markdown
 from bid_agent.analysis.structured_extraction import build_structured_messages, parse_structured_json, schema_for_field, structured_output_enabled, structured_to_markdown
-from bid_agent.infrastructure.llm_client import LLM_Invoke
-from bid_agent.core.model_config import resolve_llm_selection, resolve_llm_base_url
+from bid_agent.infrastructure.llm_client import LLM_Invoke, is_auth_error, should_fallback_plain_json
+from bid_agent.core.model_config import resolve_llm_selection, resolve_llm_base_url, resolve_llm_api_key, resolve_prefilter_model
+
+logger = logging.getLogger(__name__)
 
 def _raise_api_error(exc: Exception) -> None:
     from bid_agent.repositories.platform import ConflictError, ForbiddenError, NotFoundError
@@ -311,12 +314,24 @@ async def _run_structured_job_async(
     messages: list,
     schema: dict,
 ) -> tuple[str, dict]:
+    raw = None
+    used_plain_fallback = False
     try:
         raw = await llm.athink_json(messages, schema=schema)
-    except Exception:
+    except Exception as exc:
+        # Auth (401/403) and non-format 4xx errors must surface immediately, never be retried blindly.
+        if is_auth_error(exc) or not should_fallback_plain_json(exc):
+            raise
+        logger.warning('LLM json_schema call failed for %s (%s); trying plain JSON prompt', field, type(exc).__name__)
         strict_messages = _messages_with_json_only_instruction(messages)
         raw = await llm.athink(strict_messages, stream=False)
+        used_plain_fallback = True
     data = parse_structured_json(raw)
+    # If json_schema succeeded over HTTP but produced unparseable/empty structured rows, try plain prompt once.
+    if not data and not used_plain_fallback:
+        strict_messages = _messages_with_json_only_instruction(messages)
+        raw = await llm.athink(strict_messages, stream=False)
+        data = parse_structured_json(raw)
     markdown = structured_to_markdown(field, data)
     if not markdown:
         raise ValueError(f"{field} structured JSON parse failed")
@@ -408,30 +423,65 @@ async def _build_global_context_async(
         ) or ""
         project_overview = build_project_overview_text_from_global_context(global_context)
         return global_context, project_overview
-    except Exception:
+    except Exception as exc:
+        if is_auth_error(exc):
+            # Keep rule-based graceful degradation for overview, but surface auth errors in logs loudly.
+            logger.error('LLM auth error while building global context; falling back to rule context: %s', type(exc).__name__)
+        else:
+            logger.warning('LLM global context failed (%s); using deterministic rule context', type(exc).__name__)
         return rule_context, rule_project_overview_markdown(rule_context)
 
 
-def _build_lightweight_prefilter_llm(llm_vendor: str) -> LLM_Invoke:
-    model = os.getenv("BID_QUAL_PREFILTER_MODEL_ID") or "Qwen/Qwen3-8B"
-    base_url = os.getenv("BID_QUAL_PREFILTER_BASE_URL") or resolve_llm_base_url(llm_vendor)
+def _build_lightweight_prefilter_llm(llm_vendor: str, llm_model: str | None = None) -> LLM_Invoke:
+    base_url = os.getenv("BID_QUAL_PREFILTER_BASE_URL", "").strip()
+    if not base_url:
+        try:
+            base_url = resolve_llm_base_url(llm_vendor) if llm_vendor else os.getenv("LLM_BASE_URL", "")
+        except ValueError:
+            base_url = os.getenv("LLM_BASE_URL", "")
+    model = resolve_prefilter_model(
+        llm_vendor or None,
+        os.getenv("BID_QUAL_PREFILTER_MODEL_ID"),
+        llm_model,
+    )
+    # If custom base_url override was given, don't force vendor model list constraints on explicit env model.
+    explicit_model = os.getenv("BID_QUAL_PREFILTER_MODEL_ID", "").strip()
+    if explicit_model and os.getenv("BID_QUAL_PREFILTER_BASE_URL", "").strip():
+        model = explicit_model
+    api_key = (
+        os.getenv("BID_QUAL_PREFILTER_API_KEY", "").strip()
+        or resolve_llm_api_key(vendor=llm_vendor if llm_vendor else None, base_url=base_url)
+    )
     timeout = int(os.getenv("BID_QUAL_PREFILTER_TIMEOUT", os.getenv("LLM_TIMEOUT", "120")))
-    return LLM_Invoke(model=model, base_url=base_url, timeout=timeout)
-
+    return LLM_Invoke(model=model, api_key=api_key, base_url=base_url, timeout=timeout)
 
 
 async def _run_qualification_prefilter_async(
     sections: List[BidDocumentSection],
     llm_vendor: str,
+    llm_model: str | None = None,
+    on_error=None,
 ) -> list[BidDocumentSection]:
+    """LLM prefilter is an additive recall aid; failures degrade to rule retrieval.
+
+    Failures are never silent: logged as warning and reported through ``on_error`` (surfaced
+    as ``qualification_prefilter_error`` and a status event by ``analysis_engine``).
+    """
     if not qualification_prefilter_enabled():
         return []
     try:
         return await prefilter_qualification_sections(
             sections,
-            _build_lightweight_prefilter_llm(llm_vendor),
+            _build_lightweight_prefilter_llm(llm_vendor, llm_model),
         )
-    except Exception:
+    except Exception as exc:
+        message = f'轻量模型预筛未生效（{type(exc).__name__}），已回退规则召回；不影响后续抽取'
+        logger.warning('Qualification LLM prefilter failed; falling back to rule retrieval: %s', type(exc).__name__)
+        if on_error is not None:
+            try:
+                on_error(message)
+            except Exception:
+                logger.debug('prefilter on_error callback failed', exc_info=True)
         return []
 
 

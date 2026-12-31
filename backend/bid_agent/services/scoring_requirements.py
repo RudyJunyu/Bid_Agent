@@ -28,7 +28,7 @@ def load_parsed_blocks(document_version_id: str | None, user) -> list[dict]:
     if not document_version_id:
         return []
     try:
-        job = jobs.latest_version_job(document_version_id, user, kind='parse')
+        job = jobs.latest_version_job(document_version_id, user, kind='parse', status='succeeded')
         if not job or job.get('status') != 'succeeded':
             return []
         parsed = jobs.get_result(job['id'], user)

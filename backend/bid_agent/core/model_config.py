@@ -90,6 +90,82 @@ def infer_llm_vendor(base_url: str | None = None) -> str | None:
     return None
 
 
+def resolve_llm_api_key(vendor: str | None = None, base_url: str | None = None) -> str:
+    """Resolve API key for a vendor/base_url.
+
+    Vendor-specific environment variables (``LLM_DEEPSEEK_API_KEY`` / ``DEEPSEEK_API_KEY``,
+    ``LLM_SILICONFLOW_API_KEY`` / ``SILICONFLOW_API_KEY``) take precedence when targeting that
+    vendor's endpoint; ``LLM_API_KEY`` is the shared fallback. Never mixes vendor keys silently
+    when a vendor-specific key is configured.
+    """
+    url = str(base_url if base_url is not None else os.getenv('LLM_BASE_URL', '')).lower()
+    resolved_vendor = vendor
+    if not resolved_vendor:
+        if 'siliconflow' in url:
+            resolved_vendor = 'siliconflow'
+        elif 'deepseek.com' in url:
+            resolved_vendor = 'deepseek'
+    candidates: list[str] = []
+    if resolved_vendor in LLM_VENDOR_OPTIONS:
+        candidates.extend([
+            f'LLM_{resolved_vendor.upper()}_API_KEY',
+            f'{resolved_vendor.upper()}_API_KEY',
+        ])
+    candidates.append('LLM_API_KEY')
+    for name in candidates:
+        value = os.getenv(name, '').strip()
+        if value:
+            return value
+    return ''
+
+
+def model_belongs_to_vendor(vendor: str, model: str) -> bool:
+    options = _VENDOR_MODELS.get(vendor)
+    if not options or not model:
+        return False
+    if model in options or model in options.values():
+        return True
+    model_l = model.lower()
+    if vendor == 'deepseek':
+        return 'deepseek' in model_l and '/' not in model
+    if vendor == 'siliconflow':
+        return '/' in model
+    return False
+
+
+def resolve_prefilter_model(
+    vendor: str | None,
+    configured_model: str | None = None,
+    requested_model: str | None = None,
+) -> str:
+    """Pick a prefilter model that matches the target vendor's endpoint.
+
+    Prevents pairing a SiliconFlow model id like ``Qwen/Qwen3-8B`` with a DeepSeek official
+    base_url (guaranteed 404), while honoring explicit ``BID_QUAL_PREFILTER_MODEL_ID``.
+    """
+    configured = (configured_model or '').strip()
+    if vendor not in _VENDOR_MODELS:
+        return (
+            configured
+            or requested_model
+            or os.getenv('LLM_MODEL_ID', '').strip()
+            or 'Qwen/Qwen3-8B'
+        )
+    if configured and model_belongs_to_vendor(vendor, configured):
+        options = _VENDOR_MODELS[vendor]
+        return options.get(configured, configured)
+    if requested_model:
+        try:
+            return resolve_llm_model(vendor, requested_model)
+        except ValueError:
+            if model_belongs_to_vendor(vendor, requested_model):
+                return requested_model
+    env_model = os.getenv('LLM_MODEL_ID', '').strip()
+    if env_model and model_belongs_to_vendor(vendor, env_model):
+        return env_model
+    return next(iter(_VENDOR_MODELS[vendor].values()))
+
+
 def default_llm_choice() -> tuple[str | None, str]:
     """Return ``(vendor_or_None, display_or_model_id)`` from environment config."""
     vendor = infer_llm_vendor()

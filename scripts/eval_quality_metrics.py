@@ -2359,6 +2359,8 @@ def evaluate_sample(
                     'FROM enterprise_assets a',
                 )
             ]
+        from bid_agent.repositories.assets import query_dark_identity_extra
+        extra_rows = query_dark_identity_extra(conn)
         linked_asset_ids = {str(asset.get('id')) for asset in asset_rows}
         latest_version_by_asset: dict[str, dict[str, Any]] = {}
         stale_version_by_asset: dict[str, list[dict[str, Any]]] = {}
@@ -2636,16 +2638,13 @@ def evaluate_sample(
         },
     )
 
-    terms: list[str] = []
-    for value in [bidder_name, *(identity_terms or [])]:
+    from bid_agent.services.bid_export import build_dark_identity_terms
+
+    terms = build_dark_identity_terms(bidder_name, asset_rows, asset_rows, extra_rows)
+    for value in identity_terms or []:
         text = str(value or '').strip()
         if len(text) >= 2 and text not in terms:
             terms.append(text)
-    for asset in asset_rows:
-        for field in ('subject_name', 'certificate_no'):
-            text = str(asset.get(field) or '').strip()
-            if len(text) >= 2 and text not in terms:
-                terms.append(text)
 
     export_metrics: dict[str, dict[str, Any]] = {}
     dark_leaks = 0

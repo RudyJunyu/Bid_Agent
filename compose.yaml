@@ -50,7 +50,7 @@ services:
       api:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import tempfile,time; from pathlib import Path; assert time.time()-Path(tempfile.gettempdir(),'worker-heartbeat').stat().st_mtime < 90"]
+      test: ["CMD", "python", "-c", "import glob,os,time,tempfile; paths=glob.glob(os.path.join(tempfile.gettempdir(),'worker-heartbeat*')); assert any(time.time()-os.path.getmtime(p)<90 for p in paths)"]
       interval: 30s
       timeout: 10s
       start_period: 40s

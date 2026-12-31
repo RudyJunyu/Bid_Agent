@@ -33,7 +33,7 @@ migrate 使用 schema owner 执行升级并创建／授权应用角色。API／W
 
 overlay 强制开启应用登录；公网须先配置 HTTPS，再使用 Secure Cookie。本机隔离演练可显式设 `BID_COOKIE_SECURE=false`。数据库不发布宿主机端口，镜像固定为已验证的 PostgreSQL 17 摘要。
 
-外部托管库可直接配置一致的 DATABASE_URL，由运维使用 owner URL 执行 `python -m bid_agent.infrastructure.db_migrations upgrade`；设置 `BID_RUNTIME_DATABASE_URL` 可同时授权应用账号。应用启动前须完成 migration。Compose 备份脚本仅支持同 Compose 的 postgres；外部库须使用对应的一致性备份流程。
+外部托管库可直接配置一致的 DATABASE_URL，由运维使用 owner URL 执行 `python -m bid_agent.infrastructure.db_migrations upgrade`；设置 `BID_RUNTIME_DATABASE_URL` 可同时授权应用账号（`provision_runtime` 除当前表／序列授权外，还对迁移 owner 配置 `public` schema 的 `ALTER DEFAULT PRIVILEGES`，后续 Alembic 新建表的 SELECT/INSERT/UPDATE/DELETE 与序列 USAGE/SELECT 自动授予应用账号；`alembic_version`／`platform_migrations` 仍只授 SELECT）。应用启动前须完成 migration。Compose 备份脚本仅支持同 Compose 的 postgres；外部库须使用对应的一致性备份流程。
 
 ## 3. 全新空环境
 

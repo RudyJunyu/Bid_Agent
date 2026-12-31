@@ -216,6 +216,7 @@ def export_templates(user: Principal = Depends(current_user)):
 def upload_export_template(
     file: UploadFile = File(...),
     label: str = Form(default='', max_length=80),
+    dark_bid: bool = Form(default=False),
     user: Principal = Depends(current_user),
 ):
     if not user.is_admin:
@@ -235,6 +236,7 @@ def upload_export_template(
         label=label or Path(file.filename or '自定义模板').stem,
         object_key=stored['object_key'],
         file_name=stored['file_name'],
+        dark_bid=dark_bid,
     )
     return {'template': template}
 

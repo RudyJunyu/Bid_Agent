@@ -532,7 +532,7 @@ def _assert_no_internal_markup_residue(doc: Any) -> None:
 
 
 def _configure_heading_numbering(doc: Any) -> None:
-    """Attach Word multilevel numbering (1 / 1.1 / 1.1.1) to Heading 1-3.
+    """Attach Word multilevel numbering (1 / 1.1 / ...) to Heading 1-6.
 
     Templates that already define heading numbering are left untouched.  The
     visible numbering lives in Word's numbering part; paragraph text (and thus
@@ -542,15 +542,19 @@ def _configure_heading_numbering(doc: Any) -> None:
     from docx.oxml.ns import qn
 
     styles: dict[int, Any] = {}
-    for level in (1, 2, 3):
+    style_ids: dict[int, str] = {}
+    for level in range(1, 7):
         style_name = f'Heading {level}'
         if style_name not in doc.styles:
-            return
+            continue
         style = doc.styles[style_name]
         ppr = style.element.pPr
         if ppr is not None and ppr.find(qn('w:numPr')) is not None:
             return
         styles[level] = style
+        style_ids[level] = style.style_id or f'Heading{level}'
+    if not styles:
+        return
     try:
         numbering = doc.part.numbering_part.element
     except Exception:  # noqa: BLE001 — template without numbering part
@@ -566,7 +570,9 @@ def _configure_heading_numbering(doc: Any) -> None:
     multi = OxmlElement('w:multiLevelType')
     multi.set(qn('w:val'), 'multilevel')
     abstract.append(multi)
-    for ilvl in range(3):
+    for ilvl in range(6):
+        if ilvl + 1 not in styles:
+            continue
         lvl = OxmlElement('w:lvl')
         lvl.set(qn('w:ilvl'), str(ilvl))
         start = OxmlElement('w:start')
@@ -576,7 +582,7 @@ def _configure_heading_numbering(doc: Any) -> None:
         fmt.set(qn('w:val'), 'decimal')
         lvl.append(fmt)
         pstyle = OxmlElement('w:pStyle')
-        pstyle.set(qn('w:val'), f'Heading{ilvl + 1}')
+        pstyle.set(qn('w:val'), style_ids[ilvl + 1])
         lvl.append(pstyle)
         level_text = OxmlElement('w:lvlText')
         level_text.set(qn('w:val'), '.'.join(f'%{index + 1}' for index in range(ilvl + 1)))
@@ -682,6 +688,13 @@ def build_bid_docx(
     if source_key:
         from bid_agent.infrastructure.object_store import object_store
         doc = Document(str(object_store.path(source_key)))
+        if not template.get('keep_template_body'):
+            # Shell templates contribute page setup, styles, numbering and headers/footers,
+            # not their sample body text (which would otherwise precede the exported cover).
+            body_element = doc.element.body
+            for child in list(body_element):
+                if child.tag != qn('w:sectPr'):
+                    body_element.remove(child)
     else:
         doc = Document()
     for section in doc.sections:
@@ -700,13 +713,13 @@ def build_bid_docx(
     pf = normal.paragraph_format
     pf.line_spacing_rule = WD_LINE_SPACING.ONE_POINT_FIVE
 
-    for level in range(1, 4):
+    for level in range(1, 7):
         style_name = f'Heading {level}'
         if style_name in doc.styles:
             style = doc.styles[style_name]
             style.font.bold = True
             style.font.color.rgb = RGBColor(0, 0, 0)
-            style.font.size = Pt(16 - level)
+            style.font.size = Pt(max(11, 16 - level))
             style.font.name = '黑体'
             if style.element.rPr is not None and style.element.rPr.rFonts is not None:
                 style.element.rPr.rFonts.set(qn('w:eastAsia'), '黑体')
@@ -1120,7 +1133,7 @@ def _add_toc_field(doc: Any) -> None:
     begin.set(qn('w:fldCharType'), 'begin')
     instr = OxmlElement('w:instrText')
     instr.set(qn('xml:space'), 'preserve')
-    instr.text = ' TOC \\o "1-3" \\h \\z \\u '
+    instr.text = ' TOC \\o "1-4" \\h \\z \\u '
     separate = OxmlElement('w:fldChar')
     separate.set(qn('w:fldCharType'), 'separate')
     placeholder = OxmlElement('w:t')

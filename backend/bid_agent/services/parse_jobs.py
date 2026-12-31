@@ -17,6 +17,27 @@ def safe_error(exc: Exception) -> str:
     return message[:1000]
 
 
+def is_transient_error(exc: Exception) -> bool:
+    """Classify transient infrastructure/upstream errors eligible for automatic retry."""
+    if isinstance(exc, (ValueError, PermissionError)):
+        return False
+    status_code = getattr(exc, 'status_code', None)
+    if status_code is None:
+        response = getattr(exc, 'response', None)
+        status_code = getattr(response, 'status_code', None)
+    if status_code in (401, 403):
+        return False
+    if isinstance(status_code, int) and status_code in (408, 425, 429, 500, 502, 503, 504):
+        return True
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    lowered = (str(exc) or '').lower()
+    return any(text in lowered for text in (
+        'timed out', 'timeout', '429', '502', '503', '504', 'connection error',
+        'connection reset', 'eof occurred', 'service unavailable',
+    ))
+
+
 def execute_parse_job(job_id: str, *, lease_token: str | None = None) -> bool:
     job = jobs.owned_job(job_id, lease_token) if lease_token else jobs.claim_job(job_id)
     if not job:
@@ -44,9 +65,7 @@ def execute_parse_job(job_id: str, *, lease_token: str | None = None) -> bool:
         return jobs.complete(job_id, token, result.model_dump(mode='json'))
     except Exception as exc:
         message = safe_error(exc)
-        lowered = message.lower()
-        transient = isinstance(exc, (TimeoutError, ConnectionError)) or any(
-            text in lowered for text in ('timed out', 'timeout', '429', '502', '503', '504', 'connection error'))
+        transient = is_transient_error(exc)
         jobs.fail(job_id, token, 'upstream_unavailable' if transient else 'parse_failed', message, transient)
         return False
     finally:

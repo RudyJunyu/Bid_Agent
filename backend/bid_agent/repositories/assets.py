@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 BUSINESS_TZ = ZoneInfo('Asia/Shanghai')
 
 from bid_agent.core.identity import Principal
+from bid_agent.infrastructure.db_connection import table_exists
 from bid_agent.repositories.platform import ForbiddenError, NotFoundError, new_id, now, transaction
 from bid_agent.repositories.workspace import check_access
 
@@ -197,14 +198,27 @@ def update_asset(
     return get_asset(asset_id, user)
 
 
+def _asset_needs_expiry_refresh(row) -> bool:
+    if not _expiry_marks_expired(row['expires_on']):
+        return False
+    expected = _project_status(row['review_status'], bool(row['enabled']), 'expired', row['expires_on'])
+    return row['validity_status'] != 'expired' or row['status'] != expected
+
+
 def get_asset(asset_id: str, user: Principal) -> dict:
     ensure_member(user)
-    with transaction(immediate=True) as conn:
+    with transaction() as conn:
+        initial = conn.execute('SELECT * FROM enterprise_assets WHERE id=?', (asset_id,)).fetchone()
+    if not initial:
+        raise NotFoundError('企业资产不存在')
+    if _asset_needs_expiry_refresh(initial):
+        # Short write transaction ONLY when this asset actually crosses its expiry boundary.
+        with transaction(immediate=True) as wconn:
+            _refresh_expired(wconn, initial)
+    with transaction() as conn:
         row = conn.execute('SELECT * FROM enterprise_assets WHERE id=?', (asset_id,)).fetchone()
         if not row:
             raise NotFoundError('企业资产不存在')
-        _refresh_expired(conn, row)
-        row = conn.execute('SELECT * FROM enterprise_assets WHERE id=?', (asset_id,)).fetchone()
         versions = [
             _decorate_version(conn, dict(item))
             for item in conn.execute(
@@ -232,8 +246,26 @@ def list_assets(
     limit: int = 200,
 ) -> list[dict]:
     ensure_member(user)
-    with transaction(immediate=True) as conn:
-        _refresh_all_expired(conn, organization_key)
+    expected_case = (
+        "CASE WHEN review_status='draft' THEN 'draft' "
+        "WHEN review_status='pending_review' THEN 'pending_review' "
+        "WHEN enabled=0 THEN 'disabled' "
+        "WHEN validity_status='expired' THEN 'expired' ELSE 'active' END"
+    )
+    today = _business_today().isoformat()
+    with transaction() as conn:
+        pending_refresh = conn.execute(
+            f'''SELECT 1 FROM enterprise_assets WHERE organization_key=? AND (
+                (validity_status!='expired' AND expires_on IS NOT NULL AND TRIM(expires_on)!='' AND expires_on < ?)
+                OR status != {expected_case}
+            ) LIMIT 1''',
+            (organization_key, today),
+        ).fetchone()
+    if pending_refresh:
+        # Refresh only when at least one row is stale, so read-only list calls take no global write lock.
+        with transaction(immediate=True) as wconn:
+            _refresh_all_expired(wconn, organization_key)
+    with transaction() as conn:
         clauses = ['organization_key=?']
         params: list[object] = [organization_key]
         if category:
@@ -293,6 +325,81 @@ def list_identity_fields(user: Principal) -> list[dict]:
         }
         for row in rows
     ]
+
+
+DARK_EXTRA_FIELD_KEYS = (
+    'person_name', 'holder', 'legal_representative', 'contact_person',
+    'contact_phone', 'phone', 'mobile', 'address', 'registered_address',
+    'id_number', 'id_card', 'credit_code',
+)
+_METADATA_IDENTITY_KEYS = (
+    'legal_representative', 'contact_person', 'contact_phone', 'phone',
+    'mobile', 'address', 'registered_address',
+)
+
+
+def query_dark_identity_extra(conn) -> list[dict]:
+    """Collect non-certificate identity values (persons, contacts, addresses, legacy company rows).
+
+    Used by dark-bid export and the offline quality evaluator on a shared connection.
+    Rejected parsed fields are excluded; fail-closed errors propagate to the caller.
+    """
+    extra: list[dict] = []
+    placeholders = ', '.join('?' for _ in DARK_EXTRA_FIELD_KEYS)
+    if table_exists(conn, 'enterprise_asset_fields'):
+        rows = conn.execute(
+            f'''SELECT field_key, value FROM enterprise_asset_fields
+                WHERE status != 'rejected' AND field_key IN ({placeholders})
+                  AND TRIM(COALESCE(value, '')) != '' ''',
+            tuple(DARK_EXTRA_FIELD_KEYS),
+        ).fetchall()
+        for row in rows:
+            extra.append({'kind': row['field_key'], 'value': row['value']})
+    if table_exists(conn, 'enterprise_assets'):
+        meta_rows = conn.execute(
+            """SELECT metadata_json FROM enterprise_assets
+                WHERE metadata_json IS NOT NULL AND TRIM(metadata_json) NOT IN ('', '{}')"""
+        ).fetchall()
+        for row in meta_rows:
+            try:
+                metadata = json.loads(row['metadata_json'] or '{}')
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(metadata, dict):
+                continue
+            for key in _METADATA_IDENTITY_KEYS:
+                if metadata.get(key):
+                    extra.append({'kind': key, 'value': metadata[key]})
+    if table_exists(conn, 'companies'):
+        company_columns = (
+            'company_name', 'short_name', 'credit_code', 'legal_representative',
+            'address', 'contact_person', 'contact_phone',
+        )
+        for row in conn.execute(
+            f'SELECT {", ".join(company_columns)} FROM companies'
+        ).fetchall():
+            for key in company_columns:
+                if row[key]:
+                    extra.append({'kind': key, 'value': row[key]})
+    if table_exists(conn, 'company_qualifications'):
+        for row in conn.execute(
+            """SELECT certificate_no FROM company_qualifications
+                WHERE TRIM(COALESCE(certificate_no, '')) != ''"""
+        ).fetchall():
+            extra.append({'kind': 'certificate_no', 'value': row['certificate_no']})
+    if table_exists(conn, 'company_personnel'):
+        for row in conn.execute(
+            """SELECT name FROM company_personnel
+                WHERE TRIM(COALESCE(name, '')) != ''"""
+        ).fetchall():
+            extra.append({'kind': 'person_name', 'value': row['name']})
+    return extra
+
+
+def list_dark_identity_extra(user: Principal) -> list[dict]:
+    ensure_member(user)
+    with transaction() as conn:
+        return query_dark_identity_extra(conn)
 
 
 def add_version(

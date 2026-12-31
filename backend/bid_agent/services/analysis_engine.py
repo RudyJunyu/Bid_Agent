@@ -75,8 +75,21 @@ async def stream_analysis(
             field="qualification_compliance_requirements",
             message="正在用轻量模型逐章预筛疑似资格审查和废标段落...",
         )
-        qualification_hits = await _run_qualification_prefilter_async(sections=sections, llm_vendor=llm_vendor)
+        prefilter_errors: list[str] = []
+        qualification_hits = await _run_qualification_prefilter_async(
+            sections=sections,
+            llm_vendor=llm_vendor,
+            llm_model=llm_model,
+            on_error=prefilter_errors.append,
+        )
         results["qualification_prefilter_count"] = len(qualification_hits)
+        results["qualification_prefilter_error"] = prefilter_errors[0] if prefilter_errors else ""
+        if prefilter_errors:
+            yield _stream_event(
+                "status",
+                field="qualification_compliance_requirements",
+                message=prefilter_errors[0],
+            )
         if qualification_hits:
             yield _stream_event(
                 "status",

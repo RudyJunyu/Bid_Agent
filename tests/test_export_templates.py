@@ -668,6 +668,7 @@ def test_dark_identity_terms_include_expired_and_unlinked_assets(monkeypatch):
             {'subject_name': '停用公司', 'certificate_no': 'OLD-001'},
         ],
     )
+    monkeypatch.setattr(bid_export.asset_repo, 'list_dark_identity_extra', lambda user: [])
     terms = bid_export._collect_dark_identity_terms('p1', user, '投标公司')
     assert terms == ['投标公司', '停用公司', 'OLD-001', '历史公司']
 

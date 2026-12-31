@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import re
 
 from bid_agent.core.identity import Principal
 from bid_agent.core.waivers import (
@@ -97,12 +98,61 @@ def validate_export(
     return bid
 
 
-def _collect_dark_identity_terms(project_id: str, user: Principal, bidder_name: str) -> list[str]:
-    """Gather bidder and asset identity terms hidden by dark-bid templates.
+_GENERIC_IDENTITY_LABELS = {
+    '项目经理', '技术负责人', '质量负责人', '安全负责人', '法定代表人', '法人代表', '负责人',
+    '联系人', '委托代理人', '授权代表', '被授权人', '联系电话', '手机号码', '电话', '手机',
+    '联系地址', '注册地址', '通讯地址', '公司地址', '办公地址', '地址', '姓名', '人员姓名',
+    '单位名称', '公司名称', '持证主体', '持证单位', '身份证', '身份证号', '职务', '职称',
+    '集团', '有限公司', '有限责任公司', '股份有限公司', '公司', '单位', '无', '不适用', '详见附件',
+}
 
-    Includes disabled/expired project assets and the whole organization library:
-    historical chapters may still mention assets no longer usable or linked.
-    """
+_PERSON_KINDS = {'person_name', 'legal_representative', 'contact_person'}
+_PHONE_KINDS = {'contact_phone', 'phone', 'mobile'}
+_ADDRESS_KINDS = {'address', 'registered_address'}
+_CERT_KINDS = {'certificate_no', 'credit_code', 'id_number', 'id_card'}
+_COMPANY_KINDS = {'company_name', 'holder', 'short_name'}
+
+
+def _meaningful_extra_identity(kind: str, text: str) -> str | None:
+    cleaned = str(text or '').strip().strip('"\'“”').strip('，。,;；:： ')
+    if kind in _PERSON_KINDS:
+        cleaned = re.sub(r'[（(].*?[)）]', '', cleaned).strip()
+    compact_label = cleaned.replace(' ', '')
+    if not cleaned or compact_label in _GENERIC_IDENTITY_LABELS:
+        return None
+    if kind in _PERSON_KINDS:
+        if not (2 <= len(cleaned) <= 20):
+            return None
+        if any(token in cleaned for token in ('公司', '有限', '单位', '部门')) or any(ch.isdigit() for ch in cleaned):
+            return None
+    elif kind in _PHONE_KINDS:
+        digits = sum(ch.isdigit() for ch in cleaned)
+        if digits < 5 or len(cleaned) > 40:
+            return None
+    elif kind in _ADDRESS_KINDS:
+        if not (6 <= len(cleaned) <= 120) or cleaned.endswith('地址'):
+            return None
+    elif kind in _CERT_KINDS:
+        if not (4 <= len(cleaned) <= 60):
+            return None
+        if cleaned.isdigit() and len(cleaned) < 6:
+            return None
+    elif kind in _COMPANY_KINDS:
+        min_len = 4
+        if not (min_len <= len(cleaned) <= 80):
+            return None
+    elif len(cleaned) < 4:
+        return None
+    return cleaned
+
+
+def build_dark_identity_terms(
+    bidder_name: str,
+    project_assets: list[dict],
+    org_assets: list[dict],
+    extra_rows: list[dict] | tuple = (),
+) -> list[str]:
+    """Build the dark-bid forbidden-identity term list (pure, shared by export and offline eval)."""
     terms: list[str] = []
 
     def add(value) -> None:
@@ -111,17 +161,36 @@ def _collect_dark_identity_terms(project_id: str, user: Principal, bidder_name: 
             terms.append(text)
 
     add(bidder_name)
+    for asset in [*(project_assets or []), *(org_assets or [])]:
+        add(asset.get('subject_name'))
+        add(asset.get('certificate_no'))
+    for row in extra_rows or ():
+        value = _meaningful_extra_identity(str(row.get('kind') or ''), row.get('value'))
+        if not value:
+            continue
+        add(value)
+        if row.get('kind') in (_PHONE_KINDS | _CERT_KINDS):
+            compact = ''.join(ch for ch in value if ch.isalnum())
+            if compact != value and len(compact) >= 6:
+                add(compact)
+    return terms
+
+
+def _collect_dark_identity_terms(project_id: str, user: Principal, bidder_name: str) -> list[str]:
+    """Gather bidder and asset identity terms hidden by dark-bid templates.
+
+    Includes disabled/expired project assets and the whole organization library:
+    historical chapters may still mention assets no longer usable or linked.
+    """
     try:
         project_assets = asset_repo.list_for_project(project_id, user, usable_only=False)
         org_assets = asset_repo.list_identity_fields(user)
+        extra_rows = asset_repo.list_dark_identity_extra(user)
     except Exception as exc:  # noqa: BLE001 — fail closed for anonymous export
         raise ValueError(
             '暗标身份词收集失败，无法确认全部投标人及组织资产身份信息，已阻断暗标导出'
         ) from exc
-    for asset in [*project_assets, *org_assets]:
-        add(asset.get('subject_name'))
-        add(asset.get('certificate_no'))
-    return terms
+    return build_dark_identity_terms(bidder_name, project_assets, org_assets, extra_rows)
 
 
 def export_docx(
@@ -187,6 +256,22 @@ def export_docx(
         'pdf_requested': convert_pdf,
         'pdf_converter_available': libreoffice_available(),
     }
+    pdf_status = {'ok': False, 'reason': '未请求 PDF 转换'}
+    if convert_pdf:
+        # Convert before persisting artifacts: a requested PDF failure fails the whole
+        # export with no half-created artifact rows, and DOCX checklist stores pdf_status.
+        pdf_status = convert_docx_to_pdf(content)
+        checklist['pdf_status'] = {
+            'ok': bool(pdf_status.get('ok')),
+            'reason': pdf_status.get('reason'),
+        }
+        if not pdf_status.get('ok'):
+            reason = str(pdf_status.get('reason') or '转换器未返回 PDF')[:300]
+            raise ValueError(
+                f'PDF 转换失败，已阻断导出（未生成任何导出记录）：{reason}；'
+                '如只需 Word 文件，请取消勾选 PDF 转换后重试'
+            )
+
     stored = object_store.put(io.BytesIO(content), f'{bid_version_id}-{template["id"]}.docx')
     artifact = exports.create_artifact(
         project_id,
@@ -205,34 +290,27 @@ def export_docx(
     )
 
     pdf_artifact = None
-    pdf_status = {'ok': False, 'reason': '未请求 PDF 转换'}
-    if convert_pdf:
-        pdf_status = convert_docx_to_pdf(content)
-        if pdf_status.get('ok'):
-            pdf_stored = object_store.put(
-                io.BytesIO(pdf_status['pdf_bytes']),
-                f'{bid_version_id}-{template["id"]}.pdf',
-            )
-            pdf_artifact = exports.create_artifact(
-                project_id,
-                user,
-                bid_version_id=bid_version_id,
-                file_name=pdf_stored['file_name'],
-                object_key=pdf_stored['object_key'],
-                sha256=pdf_stored['sha256'],
-                size_bytes=pdf_stored['size_bytes'],
-                kind='pdf',
-                force_skip_gate=force_skip_gate,
-                notes=notes,
-                template_id=template['id'],
-                template_version=template['template_version'],
-                checklist={**checklist, 'source_artifact_id': artifact['id']},
-                parent_artifact_id=artifact['id'],
-            )
-        checklist['pdf_status'] = {
-            'ok': bool(pdf_status.get('ok')),
-            'reason': pdf_status.get('reason'),
-        }
+    if convert_pdf and pdf_status.get('ok'):
+        pdf_stored = object_store.put(
+            io.BytesIO(pdf_status['pdf_bytes']),
+            f'{bid_version_id}-{template["id"]}.pdf',
+        )
+        pdf_artifact = exports.create_artifact(
+            project_id,
+            user,
+            bid_version_id=bid_version_id,
+            file_name=pdf_stored['file_name'],
+            object_key=pdf_stored['object_key'],
+            sha256=pdf_stored['sha256'],
+            size_bytes=pdf_stored['size_bytes'],
+            kind='pdf',
+            force_skip_gate=force_skip_gate,
+            notes=notes,
+            template_id=template['id'],
+            template_version=template['template_version'],
+            checklist={**checklist, 'source_artifact_id': artifact['id']},
+            parent_artifact_id=artifact['id'],
+        )
 
     return {
         'artifact': artifact,

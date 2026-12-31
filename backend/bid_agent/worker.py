@@ -13,7 +13,17 @@ from bid_agent.repositories import jobs
 
 logger = logging.getLogger(__name__)
 HARD_TIMEOUT_SECONDS = 2000
-HEARTBEAT_PATH = Path(tempfile.gettempdir()) / 'worker-heartbeat'
+
+
+def default_heartbeat_path() -> Path:
+    """Per-process supervisor heartbeat file so multiple workers never unlink each other."""
+    configured = os.getenv('BID_WORKER_HEARTBEAT_PATH', '').strip()
+    if configured:
+        return Path(configured)
+    return Path(tempfile.gettempdir()) / f'worker-heartbeat-{os.getpid()}'
+
+
+HEARTBEAT_PATH = default_heartbeat_path()
 
 
 def spawn_attempt(job):
@@ -33,9 +43,9 @@ def stop_process(process):
 
 class Worker:
     def __init__(self, *, spawn=spawn_attempt, clock=time.monotonic, timeout=HARD_TIMEOUT_SECONDS,
-                 heartbeat_path=HEARTBEAT_PATH):
+                 heartbeat_path=None):
         self.spawn, self.clock, self.timeout = spawn, clock, timeout
-        self.heartbeat_path = heartbeat_path
+        self.heartbeat_path = Path(heartbeat_path) if heartbeat_path is not None else default_heartbeat_path()
         self.active = None
         self.deadline = 0
         self.next_heartbeat = 0
@@ -64,6 +74,10 @@ class Worker:
                 elif current >= self.next_heartbeat:
                     if not jobs.heartbeat(job['id'], job['lease_token']):
                         stop_process(process)
+                        # If lease is still owned (clock/DB hiccup rather than reclaimer), fail attempt now.
+                        if jobs.owned_job(job['id'], job['lease_token']):
+                            jobs.fail(job['id'], job['lease_token'], 'heartbeat_lost',
+                                      '租约心跳续期失败，已终止当前尝试', True)
                         self.active = None
                     self.next_heartbeat = current + 15
         jobs.recover_stale_jobs()
@@ -89,21 +103,34 @@ class Worker:
             self.heartbeat_path.unlink(missing_ok=True)
 
 
+def _watch_loop(job_id, token, *, max_failures=3, clock=time.monotonic, sleep=time.sleep,
+                exit_fn=os._exit, owned_lookup=None):
+    """Orphan/lease watchdog tolerating brief transient DB hiccups (default 3 consecutive failures)."""
+    lookup = owned_lookup or jobs.owned_job
+    deadline = clock() + HARD_TIMEOUT_SECONDS
+    failures = 0
+    while clock() < deadline:
+        sleep(15)
+        try:
+            owned = lookup(job_id, token)
+        except Exception as exc:  # noqa: BLE001 - tolerate brief DB outages / lock timeouts
+            failures += 1
+            logger.warning('Attempt watchdog ownership lookup failed (%s/%s): %s',
+                           failures, max_failures, type(exc).__name__)
+            if failures >= max_failures:
+                exit_fn(1)
+                return
+            continue
+        failures = 0
+        if not owned or owned.get('status') != 'running':
+            exit_fn(1)
+            return
+    exit_fn(1)
+
+
 def run_attempt(job_id, token):
     # Independent watchdog: an orphaned child cannot run forever after parent death.
-    def watch():
-        deadline = time.monotonic() + HARD_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            time.sleep(15)
-            try:
-                owned = jobs.owned_job(job_id, token)
-                if not owned or owned['status'] != 'running':
-                    os._exit(1)
-            except Exception:
-                os._exit(1)
-        os._exit(1)
-
-    threading.Thread(target=watch, daemon=True).start()
+    threading.Thread(target=_watch_loop, args=(job_id, token), daemon=True).start()
     from bid_agent.services.parse_jobs import execute_parse_job
 
     owned = jobs.owned_job(job_id, token)

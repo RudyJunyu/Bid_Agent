@@ -4,6 +4,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import tempfile
+import threading
+import time
 from datetime import datetime, timezone
 from email.utils import formatdate
 from pathlib import Path
@@ -16,6 +19,9 @@ from bid_agent.core.settings import MAX_UPLOAD_BYTES, STORAGE_DIR
 from bid_agent.infrastructure.object_store import LocalObjectStore
 
 _EMPTY = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+# Serialize in-process cache fill + replace so concurrent readers never open a target
+# mid-MoveFileEx (Windows raises transient PermissionError on both sides).
+_CACHE_FILL_LOCK = threading.RLock()
 
 
 class S3ConfigError(ValueError):
@@ -44,16 +50,44 @@ class S3ObjectStore:
     def path(self, key: str) -> Path:
         target = self.cache.path(key)
         expected = _key_digest(key)
-        if target.is_file() and _file_sha256(target) == expected:
+        if _cache_matches(target, expected):
             return target
-        payload = self._request('GET', key)
-        if hashlib.sha256(payload).hexdigest() != expected:
-            raise S3ConfigError('S3 对象内容与保存的 SHA-256 不一致')
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_name(f'.{target.name}.part')
-        temporary.write_bytes(payload)
-        os.replace(temporary, target)
-        return target
+        with _CACHE_FILL_LOCK:
+            if _cache_matches(target, expected):
+                return target
+            payload = self._request('GET', key)
+            if hashlib.sha256(payload).hexdigest() != expected:
+                raise S3ConfigError('S3 对象内容与保存的 SHA-256 不一致')
+            if _cache_matches(target, expected):
+                return target
+            target.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, temp_name = tempfile.mkstemp(
+                prefix=f'.{target.name}.', suffix='.part', dir=str(target.parent),
+            )
+            temporary = Path(temp_name)
+            try:
+                with os.fdopen(descriptor, 'wb') as handle:
+                    handle.write(payload)
+                for attempt in range(4):
+                    try:
+                        os.replace(temporary, target)
+                        break
+                    except PermissionError:
+                        if _cache_matches(target, expected):
+                            break
+                        if attempt == 3:
+                            raise
+                        time.sleep(0.02 * (attempt + 1))
+            finally:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for attempt in range(4):
+                if _cache_matches(target, expected):
+                    return target
+                time.sleep(0.02 * (attempt + 1))
+            return target
 
     def _request(self, method: str, key: str, body: bytes = b'', content_type: str = 'application/octet-stream') -> bytes:
         parts = urlsplit(self.endpoint)
@@ -110,6 +144,13 @@ def build_s3_store() -> S3ObjectStore:
 
 def _key_digest(key: str) -> str:
     return Path(key).stem
+
+
+def _cache_matches(target: Path, expected: str) -> bool:
+    try:
+        return target.is_file() and _file_sha256(target) == expected
+    except OSError:
+        return False
 
 
 def _file_sha256(path: Path) -> str:

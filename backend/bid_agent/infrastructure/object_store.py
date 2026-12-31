@@ -39,10 +39,12 @@ class LocalObjectStore:
         return path
 
     def put(self, stream: BinaryIO, filename: str) -> dict:
-        filename = Path(filename.replace('\\', '/')).name[:240]
-        suffix = Path(filename).suffix.lower()
+        raw_name = Path(filename.replace('\\', '/')).name
+        suffix = Path(raw_name).suffix.lower()
         if suffix not in MEDIA_TYPES:
             raise ValueError('支持 PDF、DOCX、PNG、JPEG、WEBP 和 HTML；旧 DOC 请先转换为 DOCX')
+        stem = Path(raw_name).stem[: max(1, 240 - len(suffix))] or 'upload'
+        filename = f'{stem}{suffix}'
         self.root.mkdir(parents=True, exist_ok=True)
         # NamedTemporaryFile stays under the same filesystem as the final atomic replace.
         descriptor, temporary = tempfile.mkstemp(prefix='.upload-', dir=self.root)
@@ -65,12 +67,34 @@ class LocalObjectStore:
             key = f'{digest[:2]}/{digest}{suffix}'
             target = self.path(key)
             target.parent.mkdir(parents=True, exist_ok=True)
-            # Identical content has the same key; concurrent writers cannot change its meaning.
-            os.replace(temporary_path, target)
+            # Identical content has the same key: reuse an already-complete object instead of
+            # replacing an open file on Windows; on a replace race, verify target hash.
+            if self._existing_matches(target, digest, size):
+                pass
+            else:
+                try:
+                    os.replace(temporary_path, target)
+                except PermissionError:
+                    if not self._existing_matches(target, digest, size):
+                        raise
             return {'file_name': filename, 'media_type': MEDIA_TYPES[suffix], 'object_key': key,
                     'sha256': digest, 'size_bytes': size}
         finally:
             temporary_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _existing_matches(target: Path, digest: str, size: int) -> bool:
+        try:
+            if not target.is_file() or target.stat().st_size != size:
+                return False
+            checksum = hashlib.sha256()
+            with target.open('rb') as stream:
+                while chunk := stream.read(1024 * 1024):
+                    checksum.update(chunk)
+            return checksum.hexdigest() == digest
+        except OSError:
+            # Windows transient rename lock from a concurrent atomic replace.
+            return False
 
     @staticmethod
     def _validate(path: Path, suffix: str) -> None:

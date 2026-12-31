@@ -4,6 +4,7 @@ import json
 from bid_agent.repositories import jobs
 from bid_agent.services import bid_export
 from bid_agent.services.job_runtime import heartbeat, principal
+from bid_agent.services.parse_jobs import is_transient_error, safe_error
 
 KIND = 'export'
 
@@ -53,17 +54,23 @@ def execute_job(job_id: str, lease_token: str) -> bool:
     if not owned or owned['status'] != 'running':
         return False
     options = json.loads(owned['options_json'])
-    user = principal(owned['created_by'])
-    with heartbeat(job_id, lease_token):
-        jobs.progress(job_id, lease_token, 15, 'export_docx')
-        result = bid_export.export_docx(
-            owned['project_id'],
-            user,
-            bid_version_id=options['bid_version_id'],
-            template_id=options['template_id'],
-            force_skip_gate=options['force_skip_gate'],
-            notes=options['notes'],
-            bidder_name=options['bidder_name'],
-            convert_pdf=options['convert_pdf'],
-        )
-    return jobs.complete(job_id, lease_token, result)
+    try:
+        user = principal(owned['created_by'])
+        with heartbeat(job_id, lease_token):
+            jobs.progress(job_id, lease_token, 15, 'export_docx')
+            result = bid_export.export_docx(
+                owned['project_id'],
+                user,
+                bid_version_id=options['bid_version_id'],
+                template_id=options['template_id'],
+                force_skip_gate=options['force_skip_gate'],
+                notes=options['notes'],
+                bidder_name=options['bidder_name'],
+                convert_pdf=options['convert_pdf'],
+            )
+        return jobs.complete(job_id, lease_token, result)
+    except Exception as exc:  # noqa: BLE001 - surface real gate/business reason instead of supervisor worker_lost
+        transient = is_transient_error(exc)
+        code = 'export_upstream_unavailable' if transient else 'export_failed'
+        jobs.fail(job_id, lease_token, code, safe_error(exc), transient)
+        return False

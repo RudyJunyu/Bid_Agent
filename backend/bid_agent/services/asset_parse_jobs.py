@@ -10,7 +10,7 @@ from bid_agent.schemas.documents import ParseOptions
 from bid_agent.services import asset_parsing as asset_parsing_service
 from bid_agent.services.document_parser import parse_version
 from bid_agent.services.job_runtime import heartbeat, principal
-from bid_agent.services.parse_jobs import safe_error
+from bid_agent.services.parse_jobs import is_transient_error, safe_error
 
 KIND = 'asset_parse'
 
@@ -162,5 +162,7 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                     pass
             return saved
     except Exception as exc:  # noqa: BLE001 — job-level failure, retryable only for transient errors
-        jobs.fail(job_id, lease_token, 'asset_parse_failed', safe_error(exc), False)
+        transient = is_transient_error(exc)
+        code = 'upstream_unavailable' if transient else 'asset_parse_failed'
+        jobs.fail(job_id, lease_token, code, safe_error(exc), transient)
         return False

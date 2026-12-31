@@ -558,7 +558,7 @@ def render_markdown_body(
         heading = _HEADING_RE.match(stripped)
         if heading:
             flush_plain()
-            level = min(3, len(heading.group(1)))
+            level = min(6, len(heading.group(1)))
             title = inline_plain_text(heading.group(2))
             if (
                 level == 1
@@ -570,7 +570,12 @@ def render_markdown_body(
                 i += 1
                 continue
             if title:
-                doc.add_heading(_clean_heading_title(title), level=level)
+                cleaned_title = _clean_heading_title(title)
+                try:
+                    doc.add_heading(cleaned_title, level=level)
+                except KeyError:
+                    # Custom shells missing a specific Heading N style fall back gracefully.
+                    doc.add_heading(cleaned_title, level=min(3, level))
                 paragraphs_added += 1
             i += 1
             continue

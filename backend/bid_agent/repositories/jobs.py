@@ -1,8 +1,7 @@
-"""Transactional job state, lease fencing and the historic outbox ledger."""
+"""Transactional job state and lease fencing; workers poll the jobs table (outbox_events is an audit ledger)."""
 import hashlib
 import json
 import time
-from datetime import datetime, timezone
 
 from bid_agent.repositories.platform import ConflictError, NotFoundError, new_id, now, transaction
 from bid_agent.repositories.workspace import check_access
@@ -300,6 +299,9 @@ def claim_job(job_id: str) -> dict | None:
         token = new_id('lease')
         conn.execute('''UPDATE jobs SET status='running',stage='starting',attempts=attempts+1,lease_token=?,
             lease_expires_at=?,updated_at=? WHERE id=?''', (token, time.time()+LEASE_SECONDS, now(), job_id))
+        conn.execute("""UPDATE outbox_events SET status='published',published_at=?,
+            lease_token=NULL,lease_expires_at=NULL WHERE job_id=? AND status IN ('pending','publishing')""",
+            (now(), job_id))
         _event(conn, job_id, 'running', status='running', attempt=row['attempts']+1)
         return dict(conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone())
 
@@ -401,38 +403,51 @@ def fail(job_id: str, token: str, code: str, message: str, retryable: bool) -> N
         retry = retryable and row['attempts'] < row['max_attempts']
         status = 'retry_wait' if retry else 'failed'
         available_at = time.time() + min(120, 5 * 2**min(row['attempts'], 5)) if retry else 0
+        # retryable column = an automatic retry is still scheduled; exhausted terminal failures set 0.
+        can_retry = 1 if retry else 0
         conn.execute('''UPDATE jobs SET status=?,stage=?,error_code=?,error_message=?,retryable=?,
             available_at=?,lease_token=NULL,lease_expires_at=NULL,updated_at=? WHERE id=?''',
-            (status, status, code, message[:1000], retryable, available_at, now(), job_id))
-        _event(conn, job_id, status, status=status, error_code=code, message=message[:1000], retryable=retryable)
+            (status, status, code, message[:1000], can_retry, available_at, now(), job_id))
+        _event(conn, job_id, status, status=status, error_code=code, message=message[:1000], retryable=bool(retry))
         if retry:
             _enqueue(conn, job_id, available_at)
 
 
 def recover_stale_jobs() -> int:
-    """Worker death and never-claimed work are recovered from database state alone."""
+    """Recover lease-expired running/cancelling jobs from database state alone.
+
+    Queued/retry_wait jobs are polled directly by ``claim_next_job``; workers do not rely on an
+    external outbox relay, so recovery never re-inserts redundant outbox rows for healthy queued
+    jobs. A read-only precheck avoids taking the PostgreSQL advisory write lock on idle ticks.
+    """
+    cutoff = time.time()
+    with transaction() as conn:
+        due = conn.execute(
+            "SELECT 1 FROM jobs WHERE status IN ('running','cancelling') AND lease_expires_at<? LIMIT 1",
+            (cutoff,),
+        ).fetchone()
+    if not due:
+        return 0
     recovered = 0
     with transaction(immediate=True) as conn:
         for row in conn.execute("SELECT * FROM jobs WHERE status IN ('running','cancelling') AND lease_expires_at<?", (time.time(),)).fetchall():
             if row['status'] == 'cancelling':
-                state = 'cancelled'
-            else:
-                state = 'queued' if row['attempts'] < row['max_attempts'] else 'failed'
+                conn.execute("""UPDATE jobs SET status='cancelled',stage='cancelled',lease_token=NULL,
+                    lease_expires_at=NULL,error_code=NULL,error_message=NULL,retryable=0,updated_at=? WHERE id=?""",
+                    (now(), row['id']))
+                conn.execute("UPDATE outbox_events SET status='cancelled' WHERE job_id=? AND status IN ('pending','publishing')",
+                             (row['id'],))
+                _event(conn, row['id'], 'cancelled', status='cancelled', reason='lease_expired_during_cancel')
+                recovered += 1
+                continue
+            state = 'queued' if row['attempts'] < row['max_attempts'] else 'failed'
+            message = '执行进程失去心跳，任务已恢复排队' if state == 'queued' else '执行进程失去心跳且已达最大尝试次数'
             conn.execute('''UPDATE jobs SET status=?,stage=?,lease_token=NULL,lease_expires_at=NULL,
-                error_code='worker_lost',error_message='解析进程失去心跳',retryable=1,updated_at=? WHERE id=?''',
-                (state, state, now(), row['id']))
+                error_code='worker_lost',error_message=?,retryable=?,updated_at=? WHERE id=?''',
+                (state, state, message, 1 if state == 'queued' else 0, now(), row['id']))
             if state == 'queued':
                 _enqueue(conn, row['id'])
             _event(conn, row['id'], 'recovered', status=state, reason='worker_lost')
-            recovered += 1
-        threshold = datetime.fromtimestamp(time.time()-120, timezone.utc).isoformat()
-        rows = conn.execute('''SELECT j.id FROM jobs j WHERE j.status IN ('queued','retry_wait') AND j.available_at<=?
-            AND j.updated_at<? AND NOT EXISTS(SELECT 1 FROM outbox_events o WHERE o.job_id=j.id AND o.status IN ('pending','publishing'))''',
-            (time.time(), threshold)).fetchall()
-        for row in rows:
-            _enqueue(conn, row['id'])
-            conn.execute('UPDATE jobs SET updated_at=? WHERE id=?', (now(), row['id']))
-            _event(conn, row['id'], 'redispatched', status='queued', reason='delivery_not_claimed')
             recovered += 1
     return recovered
 

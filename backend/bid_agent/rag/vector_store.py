@@ -405,8 +405,12 @@ def _search_project_chunks_fts(
     match_query = _fts_match_query(query)
     if not match_query:
         return []
-    init_database(DB_PATH)
+    import logging
     import sqlite3
+
+    from bid_agent.infrastructure.db_connection import transaction
+
+    init_database(DB_PATH)
 
     where = ["document_chunks_fts match ?"]
     params: list[Any] = [match_query]
@@ -429,14 +433,12 @@ def _search_project_chunks_fts(
         order by bm25_score asc
         limit ?
     """
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
     try:
-        rows = conn.execute(sql, params).fetchall()
-    except sqlite3.Error:
+        with transaction(DB_PATH) as conn:
+            rows = conn.execute(sql, params).fetchall()
+    except sqlite3.Error as exc:
+        logging.getLogger(__name__).warning('SQLite FTS5 检索失败，回退子串词法检索：%s', exc)
         return []
-    finally:
-        conn.close()
 
     output: list[dict[str, Any]] = []
     for index, row in enumerate(rows, start=1):

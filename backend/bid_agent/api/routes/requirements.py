@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 from bid_agent.core.identity import Principal
 from bid_agent.core.security import current_user
 from bid_agent.repositories import jobs, requirements as requirement_repo
-from bid_agent.repositories.platform import NotFoundError
+from bid_agent.repositories.platform import NotFoundError, reraise_domain_exception
 from bid_agent.repositories.workspace import get_version
 from bid_agent.schemas.requirements import RequirementReviewBody
 from bid_agent.services.requirement_extract import EXTRACTOR_VERSION, extract_and_store
@@ -17,14 +17,17 @@ router = APIRouter(prefix='/v1', tags=['requirements'])
 
 
 class ExtractBody(BaseModel):
-    job_id: str | None = Field(default=None, description='成功的解析任务 ID；缺省时使用该版本最近一次成功解析')
-    use_llm: bool = Field(default=False, description='规则抽取后是否用 LLM 精抽补全／纠正')
-    llm_vendor: str | None = Field(default='siliconflow', description='模型供应商；默认硅基流动')
+    job_id: str | None = Field(default=None, description='本版本已成功完成的解析任务 ID；缺省时取最近一次成功解析')
+    use_llm: bool = Field(default=False, description='规则抽取后是否用 LLM 精抽补全／纠正（统一后台执行）')
+    llm_vendor: str | None = Field(default=None, description='模型供应商；缺省按服务端 LLM_BASE_URL 自动推断')
     llm_model: str | None = Field(
-        default='DeepSeek V4.1 Flash',
-        description='前端展示名或供应商模型 ID；默认硅基流动上的 DeepSeek V4.1 Flash',
+        default=None,
+        description='前端展示名或供应商模型 ID；缺省按服务端 LLM_MODEL_ID／默认配置解析',
     )
-    background: bool = Field(default=False, description='精抽放后台执行并立即返回，再用状态接口查询')
+    background: bool = Field(
+        default=True,
+        description='兼容保留字段：use_llm=True 始终经后台任务执行，不存在同步 LLM 精抽分支',
+    )
 
 
 @router.post('/document-versions/{version_id}/requirements/extract')
@@ -38,7 +41,7 @@ def extract_requirements(
     project_id = version['project_id']
     payload = body or ExtractBody()
     job_id = payload.job_id or _latest_succeeded_job(project_id, version_id, user)
-    parsed = None if payload.use_llm else jobs.get_result(job_id, user)
+    _ensure_owned_parse_job(job_id, version_id, project_id, user)
     if payload.use_llm:
         from bid_agent.services import refine_jobs
         record = refine_jobs.start(
@@ -48,29 +51,26 @@ def extract_requirements(
         response.status_code = 202
         return {**record, 'use_llm': True}
     try:
+        parsed = jobs.get_result(job_id, user)
         items, extractor_version = extract_and_store(
             project_id,
             version_id,
             job_id,
             parsed,
             user,
-            use_llm=payload.use_llm,
+            use_llm=False,
             llm_vendor=payload.llm_vendor,
             llm_model=payload.llm_model,
         )
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
-    except Exception as exc:
-        message = str(exc)
-        if payload.use_llm and ('api' in message.lower() or 'key' in message.lower() or 'auth' in message.lower()):
-            raise HTTPException(502, f'LLM 精抽失败：{message}') from exc
-        raise
     counts = dict(Counter(item['category'] for item in items))
     return {
         'document_version_id': version_id,
         'job_id': job_id,
         'extractor_version': extractor_version,
-        'use_llm': payload.use_llm,
+        'use_llm': False,
         'llm_configured': llm_configured(),
         'counts': counts,
         'items': items,
@@ -121,8 +121,21 @@ def review_requirement(item_id: str, body: RequirementReviewBody, user: Principa
     return requirement_repo.update_review(item_id, body.review_status, body.normalized_value, user)
 
 
+def _ensure_owned_parse_job(job_id: str, version_id: str, project_id: str, user) -> None:
+    job = jobs.get_job(job_id, user)
+    if (
+        job.get('kind') != 'parse'
+        or job.get('document_version_id') != version_id
+        or job.get('project_id') != project_id
+    ):
+        raise HTTPException(400, 'job_id 不属于当前文档版本的解析任务')
+    if job.get('status') != 'succeeded':
+        raise HTTPException(409, f'解析任务尚未成功完成（当前状态：{job.get("status")}）')
+
+
 def _latest_succeeded_job(project_id: str, version_id: str, user) -> str:
-    for job in jobs.list_jobs(project_id, user, limit=200):
-        if job['document_version_id'] == version_id and job.get('kind') == 'parse' and job['status'] == 'succeeded':
-            return job['id']
+    del project_id
+    job = jobs.latest_version_job(version_id, user, kind='parse', status='succeeded')
+    if job:
+        return job['id']
     raise NotFoundError('该版本尚没有成功的解析任务，请先完成解析')

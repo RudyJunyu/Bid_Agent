@@ -275,13 +275,13 @@ def update_section(
         new_title = str(new_title).strip()
         body_changed = new_body != (section.get('body_markdown') or '')
         title_changed = new_title != (section.get('title') or '')
-        conn.execute(
-            '''UPDATE bid_sections
-               SET body_markdown=?, title=?, updated_at=?, updated_by=?
-               WHERE id=?''',
-            (new_body, new_title, timestamp, user.id, section_id),
-        )
         if body_changed or title_changed:
+            conn.execute(
+                '''UPDATE bid_sections
+                   SET body_markdown=?, title=?, updated_at=?, updated_by=?
+                   WHERE id=?''',
+                (new_body, new_title, timestamp, user.id, section_id),
+            )
             version = int(conn.execute(
                 'SELECT COALESCE(MAX(version),0)+1 FROM bid_section_versions WHERE section_id=?',
                 (section_id,),
@@ -318,13 +318,15 @@ def update_section(
                 reason=reason,
             )
             binding['approvals_revoked'] = len(revoked)
-            if revoked:
-                binding['check_reopened'] = reviews.reopen_check_stage(
-                    conn,
-                    project_id=section['project_id'],
-                    actor=user,
-                    notes=reason,
-                )
+            # Reopen the check gate even when there was no approved run left to
+            # revoke (e.g. a skipped gate or previously pending review): editing
+            # section text invalidates a green check light either way.
+            binding['check_reopened'] = reviews.reopen_check_stage(
+                conn,
+                project_id=section['project_id'],
+                actor=user,
+                notes=reason,
+            )
     return get_section(section_id, user), binding
 
 

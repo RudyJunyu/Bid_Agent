@@ -54,18 +54,20 @@ def start(
     if source['document_version_id'] != version_id or source['project_id'] != project_id:
         raise ValueError('解析任务与文档版本不匹配')
 
-    current = jobs.latest_version_job(version_id, user, kind=KIND)
-    if current and current['status'] in ACTIVE:
-        return _record(current, version_id)
-    if current and current['status'] in {'failed', 'cancelled'}:
-        return _record(jobs.retry_job(current['id'], user), version_id)
-
-    # The previous job ID permits explicit reruns while concurrent clicks share one key.
     options = {
         'parse_job_id': job_id,
         'llm_vendor': llm_vendor,
         'llm_model': llm_model,
     }
+    current = jobs.latest_version_job(version_id, user, kind=KIND)
+    if current and current['status'] in ACTIVE:
+        return _record(current, version_id)
+    if current and current['status'] in {'failed', 'cancelled'}:
+        # Retry must rebind to the newly requested parse_job_id/model options,
+        # otherwise the worker would refine the stale parse result again.
+        return _record(jobs.retry_job(current['id'], user, options=options), version_id)
+
+    # The previous job ID permits explicit reruns while concurrent clicks share one key.
     suffix = current['id'] if current else 'initial'
     job, _ = jobs.create_job(version_id, options, f'refine:{job_id}:{suffix}', user, kind=KIND)
     return _record(job, version_id)

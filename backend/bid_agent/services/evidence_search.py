@@ -1,4 +1,10 @@
-"""Project-scoped keyword evidence search with index versioning (B10 draft)."""
+"""Project-scoped keyword + hashed-token-vector evidence search (B10 draft).
+
+Read paths (`search`, `evaluate_recall`) never persist index versions or vector files:
+they serve from a matching ready index when available and otherwise score the
+current corpus in memory with explicit ``index_stale`` / ``index_status`` flags.
+Only ``rebuild_index`` (writer permission required) creates index versions.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -21,6 +27,8 @@ from bid_agent.services import asset_parsing as asset_parsing_service, vector_in
 
 
 def rebuild_index(project_id: str, user: Principal, *, notes: str = '') -> dict:
+    with transaction() as conn:
+        check_access(conn, project_id, user, write=True)
     corpus = _build_corpus(project_id, user)
     version = _record_index(project_id, user, corpus, notes or '工作台重建关键词与持久向量索引')
     return {'index_version': version, 'chunk_count': len(corpus['chunks']), 'vector_count': len(corpus['chunks'])}
@@ -41,9 +49,17 @@ def search(
     with transaction() as conn:
         check_access(conn, project_id, user)
     corpus = _build_corpus(project_id, user)
-    index = _ensure_current_index(project_id, user, corpus)
-    vectors = _index_vectors(index['id'], corpus['chunks'])
-    return _search_context(project_id, query=query, limit=limit, corpus=corpus, index=index, vectors=vectors)
+    index, index_stale = _resolve_read_only_index(project_id, user, corpus)
+    vectors = _vectors_for_search(index, index_stale, corpus['chunks'])
+    return _search_context(
+        project_id,
+        query=query,
+        limit=limit,
+        corpus=corpus,
+        index=index,
+        vectors=vectors,
+        index_stale=index_stale,
+    )
 
 
 def evaluate_recall(
@@ -56,15 +72,20 @@ def evaluate_recall(
     """Evaluate Recall@K against a list of {query, relevant_ids} cases."""
     if not cases:
         raise ValueError('评测集为空')
+    with transaction() as conn:
+        check_access(conn, project_id, user)
     corpus = _build_corpus(project_id, user)
-    index = _ensure_current_index(project_id, user, corpus)
-    vectors = _index_vectors(index['id'], corpus['chunks'])
+    index, index_stale = _resolve_read_only_index(project_id, user, corpus)
+    vectors = _vectors_for_search(index, index_stale, corpus['chunks'])
     results = []
     hit_count = 0
     for case in cases:
         query = case.get('query') or ''
         relevant = {str(item) for item in (case.get('relevant_ids') or [])}
-        payload = _search_context(project_id, query=query, limit=k, corpus=corpus, index=index, vectors=vectors)
+        payload = _search_context(
+            project_id, query=query, limit=k, corpus=corpus, index=index,
+            vectors=vectors, index_stale=index_stale,
+        )
         retrieved_ids = [str(item.get('id')) for item in payload['hits']]
         found = bool(relevant & set(retrieved_ids))
         hit_count += 1 if found else 0
@@ -81,6 +102,9 @@ def evaluate_recall(
         'case_count': total,
         'hits': hit_count,
         'recall_at_k': round(hit_count / total, 4) if total else 0.0,
+        'index_version_id': index['id'] if (index and not index_stale) else None,
+        'index_stale': index_stale,
+        'index_status': _index_status(index, index_stale),
         'cases': results,
     }
 
@@ -111,20 +135,39 @@ def _record_index(project_id: str, user: Principal, corpus: dict, notes: str) ->
     return version
 
 
-def _ensure_current_index(project_id: str, user: Principal, corpus: dict) -> dict:
+def _index_status(index: dict | None, index_stale: bool) -> str:
+    if not index:
+        return 'not_built'
+    return 'stale' if index_stale else 'ready'
+
+
+def _resolve_read_only_index(project_id: str, user: Principal, corpus: dict) -> tuple[dict | None, bool]:
+    """Read the latest ready index without writing DB rows or vector files."""
     index = indexes.latest_ready(project_id, user)
     digest = _corpus_digest(corpus['chunks'])
-    if not index or index.get('corpus_stats', {}).get('content_sha256') != digest:
-        return _record_index(project_id, user, corpus, '语料内容变化，自动更新关键词与持久向量索引')
-    return index
+    stale = not index or (index.get('corpus_stats') or {}).get('content_sha256') != digest
+    return index, stale
 
 
-def _index_vectors(index_id: str, chunks: list[dict]) -> dict[str, list[float]]:
-    records = vector_index.load(index_id)
-    if not records and chunks:
-        vector_index.save(index_id, chunks)
-        records = vector_index.load(index_id)
-    return {item['id']: item.get('vector') or [] for item in records}
+def _embed_chunk(chunk: dict) -> list[float]:
+    return vector_index.embed(f"{chunk.get('title') or ''}\n{str(chunk.get('text') or '')}")
+
+
+def _vectors_for_search(
+    index: dict | None,
+    index_stale: bool,
+    chunks: list[dict],
+) -> dict[str, list[float]]:
+    """Load persisted vectors read-only, or embed current chunks in memory."""
+    vectors: dict[str, list[float]] = {}
+    if index and not index_stale:
+        for item in vector_index.load(index['id']):
+            if isinstance(item, dict) and item.get('id'):
+                vectors[item['id']] = item.get('vector') or []
+    for chunk in chunks:
+        if not vectors.get(chunk['id']):
+            vectors[chunk['id']] = _embed_chunk(chunk)
+    return vectors
 
 
 def _search_context(
@@ -133,8 +176,9 @@ def _search_context(
     query: str,
     limit: int,
     corpus: dict,
-    index: dict,
+    index: dict | None,
     vectors: dict[str, list[float]],
+    index_stale: bool = False,
 ) -> dict:
     query = (query or '').strip()
     if not query:
@@ -144,6 +188,8 @@ def _search_context(
     scored: list[dict[str, Any]] = []
     for chunk in corpus['chunks']:
         if chunk.get('source_type') == 'enterprise_asset' and not chunk.get('usable'):
+            continue
+        if chunk.get('review_status') == 'rejected':
             continue
         keyword_score = _score(tokens, chunk['text'], chunk.get('title') or '')
         vector_score = vector_index.cosine(query_vector, vectors.get(chunk['id']) or [])
@@ -160,7 +206,9 @@ def _search_context(
     return {
         'project_id': project_id,
         'query': query,
-        'index_version_id': index['id'],
+        'index_version_id': index['id'] if (index and not index_stale) else None,
+        'index_stale': index_stale,
+        'index_status': _index_status(index, index_stale),
         'total_candidates': len(scored),
         'hits': scored[:limit],
     }
@@ -175,7 +223,10 @@ def _build_corpus(project_id: str, user: Principal) -> dict:
     for document in documents:
         for version in document.get('versions') or []:
             version_id = version['id']
-            items = items_by_version.get(version_id, [])
+            items = [
+                item for item in items_by_version.get(version_id, [])
+                if item.get('review_status') != 'rejected'
+            ]
             requirement_count += len(items)
             for item in items:
                 text = ' '.join(
@@ -199,9 +250,12 @@ def _build_corpus(project_id: str, user: Principal) -> dict:
                     'title': item.get('title') or item.get('field_key') or '要求',
                     'text': body,
                     'document_version_id': version_id,
+                    'review_status': item.get('review_status'),
                 })
 
-    for section in bids.list_recent_sections(project_id, user, version_limit=5):
+    # Only the latest bid version's sections are current evidence; older bid
+    # versions would otherwise mix superseded draft commitments into search.
+    for section in bids.list_recent_sections(project_id, user, version_limit=1):
         section_count += 1
         body = str(section.get('body_markdown') or '')
         title = section.get('title') or '章节'

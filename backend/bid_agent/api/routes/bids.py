@@ -10,7 +10,9 @@ from bid_agent.core.identity import Principal
 from bid_agent.core.security import current_user
 from bid_agent.infrastructure.object_store import object_store
 from bid_agent.repositories import bids, exports
-from bid_agent.repositories.platform import ConflictError, ForbiddenError, NotFoundError
+from bid_agent.repositories.platform import (
+    ConflictError, ForbiddenError, NotFoundError, reraise_domain_exception,
+)
 from bid_agent.services import bid_export, bid_outline, bid_sections, evidence_section, section_jobs
 
 router = APIRouter(prefix='/v1', tags=['bids'])
@@ -72,6 +74,7 @@ def outline_from_requirements(
             require_gate=True,
         )
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -110,6 +113,7 @@ def patch_section(
             mark_generate_gate=body.mark_generate_gate,
         )
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -125,6 +129,7 @@ def seed_section(
             section_id, user, overwrite=payload.overwrite,
         )
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -146,6 +151,7 @@ def generate_section_from_evidence(
     except ConflictError:
         raise
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -170,6 +176,7 @@ def restore_section_version(
     except (NotFoundError, ConflictError, ForbiddenError):
         raise
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -196,6 +203,7 @@ def create_section_generation_job(
     except (NotFoundError, ConflictError, ForbiddenError):
         raise
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -237,6 +245,7 @@ def create_export(project_id: str, body: ExportBody, user: Principal = Depends(c
     try:
         return {'job': export_jobs.start(project_id, body, user)}
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 

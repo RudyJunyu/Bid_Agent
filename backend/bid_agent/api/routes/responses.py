@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 
 from bid_agent.core.identity import Principal
 from bid_agent.core.security import current_user
-from bid_agent.repositories.platform import ConflictError
+from bid_agent.repositories.platform import ConflictError, reraise_domain_exception
 from bid_agent.services import response_matrix
 
 router = APIRouter(prefix='/v1', tags=['responses'])
@@ -29,6 +29,7 @@ def rebuild_matrix(bid_version_id: str, user: Principal = Depends(current_user))
     try:
         return response_matrix.rebuild_matrix(bid_version_id, user)
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -37,6 +38,7 @@ def get_matrix(bid_version_id: str, user: Principal = Depends(current_user)):
     try:
         return response_matrix.get_matrix(bid_version_id, user)
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -75,4 +77,5 @@ def patch_response(
     except ConflictError:
         raise
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc

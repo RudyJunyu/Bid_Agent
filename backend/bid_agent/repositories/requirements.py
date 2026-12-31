@@ -159,22 +159,12 @@ def replace_drafts(*, project_id: str, document_version_id: str, job_id: str | N
             existing_by_id[item_id] = {'id': item_id, 'review_status': item.get('review_status') or 'draft'}
             remember(item_id)
 
-        # Human review decisions must survive re-extraction even when the new
-        # extractor no longer emits that exact key. Move them into the active
-        # extractor version so they do not disappear from "current" lists.
-        for row in existing_rows:
-            row_id = row['id']
-            if row_id in saved_set:
-                continue
-            if (row['review_status'] or 'draft') not in {'confirmed', 'rejected'}:
-                continue
-            conn.execute(
-                '''UPDATE requirement_items
-                   SET extractor_version=?, job_id=?, updated_at=?
-                   WHERE id=?''',
-                (extractor_version, job_id, timestamp, row_id),
-            )
-            remember(row_id)
+        # Unmatched historical confirmed/rejected rows are preserved in storage
+        # for audit (extractor_version=None / 'all'), but MUST NOT be re-stamped
+        # into the current extractor batch: a row that this batch did not emit
+        # (e.g. a false-positive title or hallucinated clause removed on the next
+        # pass) would otherwise become a "ghost" current requirement and pollute
+        # review findings. Matched rows above already keep their id/status.
 
         # Never cascade-delete a draft that is still referenced by response history:
         # preserve it as conflict (in the active extractor version so the user can

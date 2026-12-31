@@ -6,7 +6,7 @@ import json
 from bid_agent.core.identity import Principal
 from bid_agent.core.waivers import require_formal_response_bodies, require_star_responses
 from bid_agent.repositories import audit
-from bid_agent.repositories.platform import NotFoundError, new_id, now, transaction
+from bid_agent.repositories.platform import ConflictError, NotFoundError, new_id, now, transaction
 from bid_agent.repositories.workspace import check_access
 
 HIGH_RISK = {'high', 'critical'}
@@ -157,16 +157,89 @@ def list_findings(
         return [_public_finding(row) for row in rows]
 
 
-def count_open_high_risk(project_id: str, user: Principal) -> int:
-    with transaction() as conn:
-        check_access(conn, project_id, user)
+def _target_bid_id_conn(conn, project_id: str, bid_version_id: str | None) -> str | None:
+    if bid_version_id:
         row = conn.execute(
-            '''SELECT COUNT(*) AS cnt FROM compliance_findings
-               WHERE project_id=? AND decision_status='open'
-                 AND severity IN ('high','critical')''',
+            'SELECT id FROM bid_versions WHERE id=? AND project_id=?',
+            (bid_version_id, project_id),
+        ).fetchone()
+        return row['id'] if row else bid_version_id
+    row = conn.execute(
+        'SELECT id FROM bid_versions WHERE project_id=? ORDER BY created_at DESC, id DESC LIMIT 1',
+        (project_id,),
+    ).fetchone()
+    return row['id'] if row else None
+
+
+def _latest_run_for_scope_conn(conn, project_id: str, target_bid_id: str | None):
+    columns = 'id,approval_status,bid_version_id,document_version_id,content_hash,created_at'
+    row = None
+    if target_bid_id:
+        row = conn.execute(
+            f'''SELECT {columns} FROM compliance_runs
+               WHERE project_id=? AND bid_version_id=?
+               ORDER BY created_at DESC, id DESC LIMIT 1''',
+            (project_id, target_bid_id),
+        ).fetchone()
+        if row is None:
+            row = conn.execute(
+                f'''SELECT {columns} FROM compliance_runs
+                   WHERE project_id=? AND bid_version_id IS NULL
+                   ORDER BY created_at DESC, id DESC LIMIT 1''',
+                (project_id,),
+            ).fetchone()
+    else:
+        row = conn.execute(
+            f'''SELECT {columns} FROM compliance_runs
+               WHERE project_id=? ORDER BY created_at DESC, id DESC LIMIT 1''',
             (project_id,),
         ).fetchone()
-        return int(row['cnt'] or 0)
+    return row
+
+
+def _open_high_count_conn(conn, project_id: str, run_id: str | None) -> int:
+    if not run_id:
+        return 0
+    row = conn.execute(
+        '''SELECT COUNT(*) AS cnt FROM compliance_findings
+           WHERE project_id=? AND run_id=? AND decision_status='open'
+             AND severity IN ('high','critical')''',
+        (project_id, run_id),
+    ).fetchone()
+    return int(row['cnt'] or 0)
+
+
+def count_open_high_risk(
+    project_id: str,
+    user: Principal,
+    *,
+    bid_version_id: str | None = None,
+    run_id: str | None = None,
+    conn=None,
+) -> int:
+    """Count open high findings for the current review scope.
+
+    Defaults to the latest review run for ``bid_version_id`` (or the project's
+    latest bid) rather than summing every superseded historical run forever.
+    Pass ``run_id`` explicitly to scope a specific run, or set ``bid_version_id``
+    to a bid to fall back to its latest run.
+    """
+    def _run(active_conn) -> int:
+        check_access(active_conn, project_id, user)
+        if run_id:
+            run = active_conn.execute(
+                'SELECT id FROM compliance_runs WHERE id=? AND project_id=?',
+                (run_id, project_id),
+            ).fetchone()
+            return _open_high_count_conn(active_conn, project_id, run['id'] if run else None)
+        target_bid_id = _target_bid_id_conn(active_conn, project_id, bid_version_id)
+        latest = _latest_run_for_scope_conn(active_conn, project_id, target_bid_id)
+        return _open_high_count_conn(active_conn, project_id, latest['id'] if latest else None)
+
+    if conn is not None:
+        return _run(conn)
+    with transaction() as owned_conn:
+        return _run(owned_conn)
 
 
 def _check_stars(conn, bid_id, user, *, document_id=None, requirement_id=None):
@@ -188,15 +261,33 @@ def _check_stars(conn, bid_id, user, *, document_id=None, requirement_id=None):
     require_formal_response_bodies(items, rows)
 
 
-def check_project_stars(project_id: str, user: Principal) -> None:
-    with transaction() as conn:
-        check_access(conn, project_id, user)
-        bid = conn.execute(
-            'SELECT id FROM bid_versions WHERE project_id=? ORDER BY created_at DESC, id DESC LIMIT 1',
-            (project_id,),
-        ).fetchone()
+def check_project_stars(
+    project_id: str,
+    user: Principal,
+    *,
+    bid_version_id: str | None = None,
+    conn=None,
+) -> None:
+    def _run(active_conn) -> None:
+        check_access(active_conn, project_id, user)
+        if bid_version_id:
+            bid = active_conn.execute(
+                'SELECT id FROM bid_versions WHERE id=? AND project_id=?',
+                (bid_version_id, project_id),
+            ).fetchone()
+        else:
+            bid = active_conn.execute(
+                'SELECT id FROM bid_versions WHERE project_id=? ORDER BY created_at DESC, id DESC LIMIT 1',
+                (project_id,),
+            ).fetchone()
         if bid:
-            _check_stars(conn, bid['id'], user)
+            _check_stars(active_conn, bid['id'], user)
+
+    if conn is not None:
+        _run(conn)
+    else:
+        with transaction() as owned_conn:
+            _run(owned_conn)
 
 
 def decide_finding(
@@ -309,12 +400,17 @@ def approve_run(
     approval_status: str = 'approved',
     notes: str = '',
     force: bool = False,
-    content_hash: str = '',
+    content_hash: str | None = None,
 ) -> dict:
+    from bid_agent.repositories import responses as responses_repo
+    from bid_agent.services.approval_content import compute_approval_content_hash
+    from bid_agent.services.operator_settings import approval_levels
+
     if approval_status not in APPROVAL_STATUSES:
         raise ValueError('approval_status 无效')
     notes = (notes or '').strip()
     timestamp = now()
+    expected_hash = (content_hash or '').strip()
     with transaction(immediate=True) as conn:
         row = conn.execute('SELECT * FROM compliance_runs WHERE id=?', (run_id,)).fetchone()
         if not row:
@@ -325,25 +421,56 @@ def approve_run(
                WHERE run_id=? AND decision_status='open' AND severity IN ('high','critical')''',
             (run_id,),
         ).fetchone()
+        open_count = int(open_high['cnt'] or 0)
+        locked_hash = ''
         if approval_status == 'approved':
             _check_stars(conn, row['bid_version_id'], user, document_id=row['document_version_id'])
-        open_count = int(open_high['cnt'] or 0)
+            if row['bid_version_id']:
+                invalid_waivers = responses_repo.invalid_waiver_rows_for_project(
+                    row['project_id'], bid_version_id=row['bid_version_id'], conn=conn,
+                )
+                if invalid_waivers:
+                    names = '；'.join(
+                        str(entry.get('title') or entry.get('id'))
+                        for entry in invalid_waivers[:3]
+                    )
+                    raise ValueError(
+                        f'存在 {len(invalid_waivers)} 条无效豁免，不能批准审查任务：{names}'
+                    )
+            # Compute content fingerprint inside the serialized write
+            # transaction so approval binds to the exact locked state.
+            locked_hash = compute_approval_content_hash(
+                bid_version_id=row['bid_version_id'],
+                document_version_id=row['document_version_id'],
+                user=user,
+                conn=conn,
+            )
+            if expected_hash and expected_hash != locked_hash:
+                raise ConflictError('审查内容在批准过程中发生变化，请重新审查后再批准')
         if approval_status == 'approved' and open_count and not force:
             raise ValueError(f'仍有 {open_count} 条高风险／严重发现未处理，不能批准')
-        if approval_status == 'approved' and open_count and force and not (user.is_admin or notes):
-            raise ValueError('强制批准需管理员身份或填写备注')
+        if approval_status == 'approved' and open_count and force and not user.is_admin:
+            raise ValueError('强制批准未闭环的高风险发现仅限管理员执行')
         if approval_status == 'rejected' and not notes:
             raise ValueError('驳回审查任务必须填写备注')
         stored_status = approval_status
-        if approval_status == 'approved':
-            from bid_agent.services.operator_settings import approval_levels
+        levels = approval_levels()
+        first_approver_id = None
+        if approval_status == 'approved' and levels >= 2:
             current_status = row['approval_status'] or 'pending'
-            if approval_levels() >= 2 and current_status != 'countersign':
+            if current_status == 'countersign':
+                first_approver_id = row['approved_by']
+                # Two-person rule applies equally to admins: no self-countersign.
+                if first_approver_id and first_approver_id == user.id:
+                    raise ValueError('会签需要另一位审批人批准（首签人不能自会签）')
+                if not (row['content_hash'] or '') or row['content_hash'] != locked_hash:
+                    raise ValueError('初次批准后标书或要求内容已变化，请重新完成首轮批准')
+                stored_status = 'approved'
+            elif current_status == 'approved' and (row['content_hash'] or '') == locked_hash and (row['content_hash'] or ''):
+                stored_status = 'approved'
+            else:
                 stored_status = 'countersign'
-            elif approval_levels() >= 2 and current_status == 'countersign':
-                if row['approved_by'] == user.id and not user.is_admin:
-                    raise ValueError('会签需要另一位项目成员批准')
-        stored_hash = (content_hash or '').strip() if approval_status == 'approved' else ''
+        stored_hash = locked_hash if approval_status == 'approved' else ''
         conn.execute(
             '''UPDATE compliance_runs
                SET approval_status=?, approved_by=?, approved_at=?, approval_notes=?,
@@ -351,17 +478,25 @@ def approve_run(
                WHERE id=?''',
             (stored_status, user.id, timestamp, notes, stored_hash, run_id),
         )
-        approval_status = stored_status
+        final_status = stored_status
         audit.record(
             actor=user,
-            action='review.run_approved' if approval_status == 'approved' else f'review.run_{approval_status}',
+            action='review.run_approved' if final_status == 'approved' else f'review.run_{final_status}',
             object_type='compliance_run',
             object_id=run_id,
-            summary=f'审查任务{approval_status}',
+            summary=f'审查任务{final_status}',
             project_id=row['project_id'],
             detail={
-                'approval_status': approval_status, 'notes': notes, 'force': force,
-                'open_high_risk': open_count, 'content_hash': stored_hash,
+                'approval_status': final_status,
+                'previous_approval_status': row['approval_status'] or 'pending',
+                'notes': notes,
+                'force': force,
+                'open_high_risk': open_count,
+                'content_hash': stored_hash,
+                'approval_levels': levels,
+                'first_approver_id': first_approver_id,
+                'second_approver_id': user.id if final_status == 'approved' and first_approver_id else None,
+                'first_notes': (row['approval_notes'] or '') if first_approver_id else None,
             },
             conn=conn,
         )
@@ -467,7 +602,7 @@ def latest_bid_approval_record(
             '''SELECT id,approval_status,approved_by,approved_at,approval_notes,content_hash,created_at
                FROM compliance_runs
                WHERE project_id=? AND bid_version_id=?
-               ORDER BY created_at DESC LIMIT 1''',
+               ORDER BY created_at DESC, id DESC LIMIT 1''',
             (project_id, bid_version_id),
         ).fetchone()
     if not row:
@@ -478,22 +613,37 @@ def latest_bid_approval_record(
     return item
 
 
-def review_readiness(project_id: str, user: Principal) -> dict:
-    open_high = count_open_high_risk(project_id, user)
-    with transaction() as conn:
-        check_access(conn, project_id, user)
-        latest = conn.execute(
-            '''SELECT id,approval_status,created_at FROM compliance_runs
-               WHERE project_id=? ORDER BY created_at DESC LIMIT 1''',
-            (project_id,),
-        ).fetchone()
-    return {
-        'project_id': project_id,
-        'open_high_risk': open_high,
-        'latest_run_id': latest['id'] if latest else None,
-        'latest_approval_status': (latest['approval_status'] if latest else None) or 'pending',
-        'check_gate_ready': open_high == 0,
-    }
+def review_readiness(
+    project_id: str,
+    user: Principal,
+    *,
+    bid_version_id: str | None = None,
+    conn=None,
+) -> dict:
+    def _run(active_conn) -> dict:
+        check_access(active_conn, project_id, user)
+        target_bid_id = _target_bid_id_conn(active_conn, project_id, bid_version_id)
+        latest = _latest_run_for_scope_conn(active_conn, project_id, target_bid_id)
+        open_high = _open_high_count_conn(
+            active_conn, project_id, latest['id'] if latest else None,
+        )
+        latest_status = (latest['approval_status'] if latest else None) or 'pending'
+        return {
+            'project_id': project_id,
+            'bid_version_id': target_bid_id,
+            'open_high_risk': open_high,
+            'latest_run_id': latest['id'] if latest else None,
+            'latest_bid_version_id': latest['bid_version_id'] if latest else None,
+            'latest_document_version_id': latest['document_version_id'] if latest else None,
+            'latest_approval_status': latest_status,
+            'content_hash': (latest['content_hash'] or '') if latest else '',
+            'check_gate_ready': open_high == 0 and latest is not None and latest_status == 'approved',
+        }
+
+    if conn is not None:
+        return _run(conn)
+    with transaction() as owned_conn:
+        return _run(owned_conn)
 
 
 def _public_finding(row) -> dict:

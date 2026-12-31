@@ -25,7 +25,7 @@ WAIVER_REASON_LABELS: dict[str, str] = {
     'missing_operation_record': '缺少人工修改记录（response_status 未记入 manual_fields）',
     'missing_operator': '缺少操作人',
     'missing_operation_time': '缺少操作时间',
-    'missing_approval_status': '偏离审批状态未通过（需为明确的已确认状态）',
+    'missing_approval_status': '偏离审批状态未通过（豁免仅适用于已确认的偏离，不可为无偏离 no_deviation）',
     'missing_approval_record': '缺少审批人/审批时间记录',
     'approval_separate_from_editor': '偏离审批人不能与最后修改人相同',
     'missing_approval_basis': '缺少审批依据说明',
@@ -86,7 +86,15 @@ def is_non_waivable_clause(item: dict[str, Any]) -> bool:
     )
     if is_star_requirement(item) or '★' in title:
         return True
-    return any(token in text for token in ('实质性', '废标', '否决', '无效投标', '不得偏离'))
+    # "非实质性条款" explicitly means NON-substantive; strip negated phrasing
+    # before matching bare "实质性" so normal clauses remain waivable.
+    normalized_text = (
+        text.replace('非实质性', '')
+        .replace('不构成实质性', '')
+        .replace('不属于实质性', '')
+        .replace('不作实质性', '')
+    )
+    return any(token in normalized_text for token in ('实质性', '废标', '否决', '无效投标', '不得偏离'))
 
 
 def validate_waiver(item: dict[str, Any], row: dict[str, Any]) -> tuple[bool, list[str]]:
@@ -109,8 +117,10 @@ def validate_waiver(item: dict[str, Any], row: dict[str, Any]) -> tuple[bool, li
         reasons.append('missing_operator')
     if not str(row.get('updated_at') or '').strip():
         reasons.append('missing_operation_time')
+    # Waiving a response while claiming "no deviation" is contradictory:
+    # a row with no deviation must be answered normally, not waived.
     if str(row.get('deviation_status') or 'pending_review') not in {
-        'no_deviation', 'positive', 'negative',
+        'positive', 'negative',
     }:
         reasons.append('missing_approval_status')
     confirmed_by = str(row.get('deviation_confirmed_by') or '').strip()

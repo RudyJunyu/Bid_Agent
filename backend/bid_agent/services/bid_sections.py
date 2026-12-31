@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from bid_agent.core.identity import Principal
+from bid_agent.core.body_validity import has_substantive_content
 from bid_agent.repositories import audit, bids, stages
 from bid_agent.repositories.platform import NotFoundError
 
@@ -38,13 +39,21 @@ def save_section(
         planned_response_snapshots=planned_response_snapshots,
         lease_token=lease_token,
     )
-    if mark_generate_gate and str(body_markdown or '').strip():
+    if mark_generate_gate:
+        body_text = str(body_markdown or '')
+        # Saving any non-empty string (even a placeholder skeleton) must not
+        # turn the generation stage green. Only substantive text without
+        # unresolved 【待补充】 placeholders qualifies.
+        gate_ready = has_substantive_content(body_text) and '【待补充】' not in body_text
         stages.mark_stage(
             section['project_id'],
             'generate',
             user,
-            status='passed',
-            notes='章节正文已保存',
+            status='passed' if gate_ready else 'pending',
+            notes=(
+                '章节正文已保存并通过完整性校验'
+                if gate_ready else '章节仍含【待补充】占位或实质内容不足，生成闸门保持未通过'
+            ),
         )
     bid = bids.get_bid_version(section['bid_version_id'], user)
     return {

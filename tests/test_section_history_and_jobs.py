@@ -381,7 +381,33 @@ def test_batch_section_generation_skips_body_and_human_finalized(client):
         item for item in client.get(f'/v1/projects/{bid["project_id"]}/stages').json()['stages']
         if item['stage'] == 'generate'
     )
-    assert stage['passed'] is True
+    # cover and qualification still contain 【待补充】 placeholders from rule
+    # generation, so the generation gate must NOT be marked passed yet.
+    assert stage['passed'] is False
+
+    # Saving a placeholder body with mark_generate_gate=True also keeps gate closed.
+    placeholder_save = client.patch(
+        f'/v1/bid-sections/{cover["id"]}',
+        json={'body_markdown': '【待补充】请补充完整方案', 'mark_generate_gate': True},
+    )
+    assert placeholder_save.status_code == 200
+
+    # Once every section is filled with substantive body without placeholders,
+    # explicit gate confirmation marks generate passed.
+    for section in refreshed['sections']:
+        saved_ok = client.patch(
+            f'/v1/bid-sections/{section["id"]}',
+            json={
+                'body_markdown': '本章正式响应方案：提供完整的实施组织、进度计划、质量保障与售后服务承诺。',
+                'mark_generate_gate': True,
+            },
+        )
+        assert saved_ok.status_code == 200, saved_ok.text
+    stage_after = next(
+        item for item in client.get(f'/v1/projects/{bid["project_id"]}/stages').json()['stages']
+        if item['stage'] == 'generate'
+    )
+    assert stage_after['passed'] is True
 
 
 def test_batch_generation_isolates_chapter_failure(client, monkeypatch):
@@ -413,6 +439,13 @@ def test_batch_generation_isolates_chapter_failure(client, monkeypatch):
     assert result['failed'][0]['section_id'] == cover['id']
     assert '模拟单章异常' in result['failed'][0]['error']
     assert result['generated'][0]['section_id'] == qualification['id']
+    assert result['generate_gate_passed'] is False
+    assert result['partial_failure'] is True
+    stage_on_failure = next(
+        item for item in client.get(f'/v1/projects/{bid["project_id"]}/stages').json()['stages']
+        if item['stage'] == 'generate'
+    )
+    assert stage_on_failure['passed'] is False
 
     refreshed = client.get(f'/v1/bid-versions/{bid["id"]}').json()
     cover_section = next(item for item in refreshed['sections'] if item['id'] == cover['id'])

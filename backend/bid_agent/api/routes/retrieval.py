@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 from bid_agent.core.identity import Principal
 from bid_agent.core.security import current_user
 from bid_agent.repositories import indexes
+from bid_agent.repositories.platform import reraise_domain_exception
 from bid_agent.services import evidence_search
 
 router = APIRouter(prefix='/v1', tags=['retrieval'])
@@ -39,6 +40,7 @@ def rebuild_index(
     try:
         return evidence_search.rebuild_index(project_id, user, notes=payload.notes)
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -54,6 +56,7 @@ def search_project(project_id: str, body: SearchBody, user: Principal = Depends(
             project_id, user, query=body.query, limit=body.limit,
         )
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -67,4 +70,5 @@ def retrieval_eval(project_id: str, body: EvalBody, user: Principal = Depends(cu
             k=body.k,
         )
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc

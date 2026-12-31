@@ -9,7 +9,9 @@ from bid_agent.core.identity import Principal
 from bid_agent.core.security import current_user
 from bid_agent.infrastructure.object_store import FileTooLarge, object_store
 from bid_agent.repositories import assets
-from bid_agent.repositories.platform import ConflictError, ForbiddenError, NotFoundError
+from bid_agent.repositories.platform import (
+    ConflictError, ForbiddenError, NotFoundError, reraise_domain_exception,
+)
 from bid_agent.services import asset_parse_jobs, enterprise_assets
 
 router = APIRouter(prefix='/v1', tags=['enterprise-assets'])
@@ -82,6 +84,7 @@ def create_asset(body: AssetCreateBody, user: Principal = Depends(current_user))
     try:
         return enterprise_assets.create_asset(user, **body.model_dump())
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -95,6 +98,7 @@ def patch_asset(asset_id: str, body: AssetPatchBody, user: Principal = Depends(c
     try:
         return enterprise_assets.update_asset(asset_id, user, **body.model_dump(exclude_unset=True))
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -112,6 +116,7 @@ def upload_version(
     except FileTooLarge as exc:
         raise HTTPException(413, str(exc)) from exc
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -151,6 +156,7 @@ def create_asset_parse_job(
     except (NotFoundError, ConflictError, ForbiddenError):
         raise
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -175,6 +181,7 @@ def patch_asset_field(
     except (NotFoundError, ForbiddenError):
         raise
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -196,6 +203,7 @@ def link_asset(project_id: str, asset_id: str, user: Principal = Depends(current
     try:
         return enterprise_assets.link_asset(project_id, asset_id, user)
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 

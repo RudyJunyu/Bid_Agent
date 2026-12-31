@@ -22,7 +22,7 @@ def _requirement_fingerprint(items: list[dict]) -> list[dict]:
     keep = (
         'id', 'category', 'field_key', 'title', 'raw_text', 'normalized_value',
         'confidence', 'review_status', 'review_note', 'source_refs',
-        'extractor_version',
+        'extractor_version', 'is_mandatory', 'marker',
     )
     return [
         _json_safe({key: item.get(key) for key in keep})
@@ -94,6 +94,7 @@ def build_export_snapshot(
     bid_version_id: str | None,
     document_version_id: str | None,
     user: Principal,
+    conn=None,
 ) -> dict:
     """Collect the single source snapshot used for both hash validation and rendering.
 
@@ -105,6 +106,7 @@ def build_export_snapshot(
         bid_version_id=bid_version_id,
         document_version_id=document_version_id,
         user=user,
+        conn=conn,
     )
     payload = _build_payload(sources)
     return {**sources, 'payload': payload, 'content_hash': _hash_payload(payload)}
@@ -116,6 +118,7 @@ def compute_approval_content_hash(
     document_version_id: str | None,
     user: Principal,
     snapshot: dict | None = None,
+    conn=None,
 ) -> str:
     """Hash every business content source that can affect review/approval/export.
 
@@ -130,5 +133,6 @@ def compute_approval_content_hash(
             bid_version_id=bid_version_id,
             document_version_id=document_version_id,
             user=user,
+            conn=conn,
         )
     return snapshot['content_hash']

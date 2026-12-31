@@ -115,20 +115,54 @@ def test_retrieval_eval_builds_corpus_only_once(client, monkeypatch):
     assert calls == [project_id]
 
 
-def test_search_refreshes_index_version_when_corpus_changes(client):
+def test_search_is_read_only_and_marks_stale_index_until_writer_rebuilds(client, monkeypatch):
+    from bid_agent.repositories import indexes
+    from bid_agent.services import vector_index
+
     project_id, version_id, _bid = _seed(client)
+    user = Principal('local', '__local__', True)
+    before_count = len(indexes.list_versions(project_id, user))
+
     first = client.post(f'/v1/projects/{project_id}/search', json={'query': '质量管理体系认证'})
     assert first.status_code == 200, first.text
-    old_index_id = first.json()['index_version_id']
-    item = requirement_repo.list_for_version(version_id, Principal('local', '__local__', True))[0]
+    assert first.json()['index_version_id'] is None
+    assert first.json()['index_stale'] is True
+    assert first.json()['index_status'] == 'not_built'
+    assert len(indexes.list_versions(project_id, user)) == before_count
+
+    built = client.post(f'/v1/projects/{project_id}/indexes/rebuild', json={})
+    assert built.status_code == 200, built.text
+    persisted_id = built.json()['index_version']['id']
+    fresh = client.post(f'/v1/projects/{project_id}/search', json={'query': '质量管理体系认证'})
+    assert fresh.json()['index_version_id'] == persisted_id
+    assert fresh.json()['index_stale'] is False
+    assert fresh.json()['index_status'] == 'ready'
+
+    item = requirement_repo.list_for_version(version_id, user)[0]
     requirement_repo.update_review(
-        item['id'], 'confirmed', '须具备最新的质量管理体系认证证书', Principal('local', '__local__', True),
+        item['id'], 'confirmed', '须具备最新的质量管理体系认证证书', user,
     )
+    # Read-only search (and read-only load of vectors) must not call save() or create versions.
+    def forbidden_save(*args, **kwargs):
+        raise AssertionError('search must not write vector index files')
+
+    monkeypatch.setattr(vector_index, 'save', forbidden_save)
     second = client.post(f'/v1/projects/{project_id}/search', json={'query': '最新的质量管理体系认证'})
     assert second.status_code == 200, second.text
-    assert second.json()['index_version_id'] != old_index_id
+    assert second.json()['index_version_id'] is None
+    assert second.json()['index_stale'] is True
+    assert second.json()['index_status'] == 'stale'
     assert second.json()['hits']
     assert '最新的质量管理体系认证' in second.json()['hits'][0]['text']
+    assert len(indexes.list_versions(project_id, user)) == before_count + 1
+
+    monkeypatch.undo()
+    rebuilt = client.post(f'/v1/projects/{project_id}/indexes/rebuild', json={})
+    assert rebuilt.status_code == 200, rebuilt.text
+    rebuilt_id = rebuilt.json()['index_version']['id']
+    third = client.post(f'/v1/projects/{project_id}/search', json={'query': '最新的质量管理体系认证'})
+    assert third.json()['index_version_id'] == rebuilt_id
+    assert third.json()['index_stale'] is False
 
 
 def test_llm_section_rejects_comment_only_output():

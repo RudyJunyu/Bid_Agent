@@ -181,13 +181,24 @@ def list_jobs(project_id: str, user, limit: int = 100) -> list[dict]:
                                                        (project_id, limit))]
 
 
-def latest_version_job(version_id: str, user, *, kind: str) -> dict | None:
+def latest_version_job(
+    version_id: str,
+    user,
+    *,
+    kind: str,
+    status: str | None = None,
+) -> dict | None:
+    where = 'j.document_version_id=? AND j.kind=?'
+    params: list = [version_id, kind]
+    if status is not None:
+        where += ' AND j.status=?'
+        params.append(status)
     with transaction() as conn:
         row = conn.execute(
-            '''SELECT j.* FROM jobs j JOIN document_versions v ON v.id=j.document_version_id
+            f'''SELECT j.* FROM jobs j JOIN document_versions v ON v.id=j.document_version_id
                JOIN documents d ON d.id=v.document_id
-               WHERE j.document_version_id=? AND j.kind=? ORDER BY j.created_at DESC,j.id DESC LIMIT 1''',
-            (version_id, kind),
+               WHERE {where} ORDER BY j.created_at DESC,j.id DESC LIMIT 1''',
+            tuple(params),
         ).fetchone()
         if not row:
             return None
@@ -237,7 +248,7 @@ def cancel_job(job_id: str, user) -> dict:
         return public_job(conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone())
 
 
-def retry_job(job_id: str, user) -> dict:
+def retry_job(job_id: str, user, *, options: dict | None = None) -> dict:
     with transaction(immediate=True) as conn:
         row = conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
         if not row:
@@ -245,8 +256,10 @@ def retry_job(job_id: str, user) -> dict:
         check_access(conn, row['project_id'], user, write=True)
         if row['status'] not in {'failed', 'cancelled'}:
             raise ConflictError('只有失败或已取消的任务可以重试')
+        next_options = json.dumps(options, ensure_ascii=False) if options is not None else row['options_json']
         conn.execute('''UPDATE jobs SET status='queued',stage='queued',progress=0,lease_token=NULL,lease_expires_at=NULL,
-            available_at=0,max_attempts=attempts+3,error_code=NULL,error_message=NULL,retryable=0,updated_at=? WHERE id=?''', (now(), job_id))
+            available_at=0,max_attempts=attempts+3,error_code=NULL,error_message=NULL,retryable=1,
+            options_json=?,updated_at=? WHERE id=?''', (next_options, now(), job_id))
         _enqueue(conn, job_id)
         _event(conn, job_id, 'retried', status='queued', previous_attempts=row['attempts'])
         return public_job(conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone())

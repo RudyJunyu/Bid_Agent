@@ -101,3 +101,12 @@ GET /v1/bid-versions/{id}/material-gaps
 ## 6. 验证
 
 见 [verification](../verification.md) 与 `tests/test_retrieval_and_evidence.py`、`tests/test_export_templates.py`、`tests/test_bid_pipeline.py`、`tests/test_section_history_and_jobs.py`、`tests/test_asset_parsing.py`、`tests/test_scoring_table.py`、`tests/test_scoring_requirements.py`、`tests/test_bid_analysis.py`、`tests/test_cross_section_check.py`、`tests/test_eval_scoring.py`。真实三样例基线与分层评测见 [2026-12-17 基线报告](../evaluation/2026-12-17-baseline.md)（复核修复轮结果见 §9）。
+
+
+## 2026-12-31 审批摘要、审查范围与阶段闸门一致性补充
+
+- 要求抽取：`POST /v1/document-versions/{id}/requirements/extract` 显式传入 `job_id` 时校验其属于该文档版本、`kind='parse'` 且 `status='succeeded'`（不符分别返回 400／409，任务不存在或无权访问返回 404）；省略 `job_id` 时只取最近一个 `succeeded` 解析任务，无成功任务返回 404。`llm_vendor`／`llm_model` 缺省 `None` 时按服务端 `LLM_BASE_URL`／`LLM_MODEL_ID` 推断，不再硬编码厂商与模型。纯章节容器标题去噪，但保留带评分方法说明的标题（如`第四章 评标办法（综合评分法）`）。`replace_drafts` 未匹配的历史 `confirmed`／`rejected` 项保留在库供 `extractor_version=all` 审计，不再改写 `extractor_version` 洗入当前批次。`refine_jobs` 失败／取消后重试会写入新的 `parse_job_id` 与模型参数。
+- 路由领域异常：`NotFoundError`／`ForbiddenError`／`ConflictError` 仍继承 `ValueError`，但各业务路由 `except ValueError` 先经 `reraise_domain_exception` 原样抛出，由全局处理器映射为 404／403／409，不再被吞成 400。
+- 审查与审批：发起审查若同时传 `bid_version_id` 与不一致的 `document_version_id` 返回 400，否则始终以标书绑定文档版本与最新抽取器要求集审查。`approve_run` 在同一 `immediate` 写事务内完成：★ 五关口检查、目标标书无效豁免拦截（不可 force 绕过）、开放高风险计数（`force=True` 绕过未闭环高风险仅限管理员）与基于 `collect_export_sources` 的审批摘要计算；导出快照始终优先用 `bid.document_version_id`，与批准摘要同源。双人／多级会签（`approval_levels>=2`）禁止同一账号自会签（管理员亦不例外），首签后内容哈希变化须重新完成首轮批准，首签人／次签人与首签备注均记入 `audit_logs`。
+- 阶段闸门：`stage_gates.mark_stage` 将策略校验、`project_stages` 写入与审计合并到单个 `immediate` 事务；check 闸门非强制通过除要求目标标书最新审查 `approved` 且该 run 无 open high 外，还重算并比对当前内容摘要（审批后正文／要求／矩阵／偏离变化会拦截并要求重新审查批准；显式 `force_skip_high_risk=True` 仍按原规则留痕跳过）。`review_readiness` 的 `open_high_risk` 限定当前目标标书最新审查 run，不再跨全部历史 run 累加。`generate` 闸门要求正文实质且无`【待补充】`占位，批量生成在批末统一判定并返回 `generate_gate_passed`／`partial_failure`，存在失败章或占位章时不误标 `passed`。
+- 版本令牌与可追溯行：`replace_matrix`／`update_response` 仅在内容或人工字段来源集合实际变化时刷新 `updated_at`（重建仍更新 `updated_by` 为重建人），避免纯重建顶掉并发编辑者的乐观锁令牌；`list_for_bid` 默认保留人工／历史关联行可追溯（支持 `include_orphans=False` 显式只取活跃当前项）。章节无实质变化保存不刷新 `updated_at` 也不重开 check；正文或标题实际变化即使没有可撤批准也重开 `passed`／`skipped` 的 check 灯。豁免校验中`非实质性`否定表述不再误判不可豁免，而 `waived` 行声明 `no_deviation` 属自相矛盾判为无效（`missing_approval_status`），`missing_approval_status` 原因码保持不变。

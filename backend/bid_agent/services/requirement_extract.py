@@ -105,6 +105,22 @@ def extract_requirements_from_parsed(
         # Skip very large chapter dumps as a single item; prefer mid-level titles.
         if section.level <= 1 and len(text) > 2500:
             continue
+        # Pure structural chapter containers ("第五章 采购需求") are not atomic
+        # requirements: their concrete clauses are extracted below with field_key.
+        body_only = '\n'.join(
+            line for line in text.splitlines()
+            if line.strip() and not line.lstrip().startswith('#') and line.strip() != title
+        )
+        title_compact = re.sub(r'\s+', '', title)
+        body_compact = re.sub(r'\s+', '', body_only).replace(title_compact, '') if title_compact else re.sub(r'\s+', '', body_only)
+        if not body_compact:
+            continue
+        if (
+            re.match(r'^第[0-9一二三四五六七八九十百]+章[\s\u3000]+\S', title)
+            and '（' not in title and '(' not in title
+            and len(title) <= 24
+        ):
+            continue
         quote = text if len(text) <= 800 else text[:800]
         refs = _locate_evidence(quote[:120], blocks, sections, preferred_section=section)
         if not refs:
@@ -484,8 +500,8 @@ def extract_and_store(
         if not llm_configured():
             raise ValueError('未配置 LLM_API_KEY，无法精抽。请在 .env 填写 LLM_API_KEY 后重建 api 容器。')
         llm = build_requirement_llm(
-            vendor=llm_vendor or 'siliconflow',
-            model_name=llm_model or 'DeepSeek V4.1 Flash',
+            vendor=llm_vendor,
+            model_name=llm_model,
         )
         items = refine_requirements_with_llm(
             project_id=project_id,

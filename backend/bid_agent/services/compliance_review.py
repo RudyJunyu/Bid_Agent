@@ -31,12 +31,23 @@ def create_review_run(
             raise ValueError('标书版本不属于当前项目')
         sections = bid.get('sections') or []
         outline_markdown = bid.get('outline_markdown') or ''
-        version_id = version_id or bid.get('document_version_id')
+        bid_doc_version = bid.get('document_version_id')
+        if version_id and bid_doc_version and version_id != bid_doc_version:
+            raise ValueError(
+                '审查文档版本与标书绑定的招标文件版本不一致：'
+                '请使用标书关联的招标文件版本发起审查'
+            )
+        version_id = bid_doc_version or version_id
         matrix_rows = responses.list_for_bid(bid_version_id, user)
 
     items: list[dict] = []
     if version_id:
-        items = requirement_repo.list_for_version(version_id, user)
+        # Review the same active requirement set hashed by approval/export and
+        # checked by star gates (not every historical extractor batch at once).
+        extractor = requirement_repo.latest_extractor_version(version_id, user)
+        items = requirement_repo.list_for_version(
+            version_id, user, extractor_version=extractor,
+        )
 
     bid_text = '\n'.join(
         f"{section.get('title') or ''}\n{section.get('body_markdown') or ''}"

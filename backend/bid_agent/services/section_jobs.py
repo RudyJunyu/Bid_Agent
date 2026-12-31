@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from bid_agent.repositories import bids, jobs, responses
+from bid_agent.repositories import bids, jobs, responses, stages
 from bid_agent.repositories.platform import ConflictError
 from bid_agent.services import evidence_section
 from bid_agent.services.job_runtime import heartbeat, principal
@@ -426,7 +426,10 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                             section_id,
                             user,
                             overwrite=bool(target.get('overwrite')),
-                            mark_generate_gate=bool(options.get('mark_generate_gate', True)),
+                            # Gate is evaluated once after the whole batch so an
+                            # early chapter cannot mark generate=passed before a
+                            # later chapter fails or leaves placeholders.
+                            mark_generate_gate=False,
                             use_llm=bool(options.get('use_llm')),
                             job_id=job_id,
                             protect_human_finalized=True,
@@ -483,12 +486,40 @@ def execute_job(job_id: str, lease_token: str) -> bool:
         jobs.fail(job_id, lease_token, 'section_generation_failed', safe_error(exc), False)
         return False
 
+    mark_gate = bool(options.get('mark_generate_gate', True))
+    gate_passed: bool | None = None
+    if mark_gate:
+        bid_now = bids.get_bid_version(options['bid_version_id'], user)
+        sections_now = bid_now.get('sections') or []
+        ready_sections = bool(sections_now) and all(
+            _substantive_body(section.get('body_markdown') or '')
+            and '【待补充】' not in (section.get('body_markdown') or '')
+            for section in sections_now
+        )
+        gate_passed = bool(not failed and ready_sections)
+        stages.mark_stage(
+            bid_now['project_id'],
+            'generate',
+            user,
+            status='passed' if gate_passed else 'pending',
+            notes=(
+                '批量章节生成完成，全部章节具备实质正文'
+                if gate_passed else '部分章节生成失败或仍含【待补充】占位，请完善后再确认生成闸门'
+            ),
+        )
+        jobs.progress(
+            job_id, lease_token, 99, 'section_gate_checked',
+            message=('章节生成闸门已通过' if gate_passed else '章节生成闸门未通过：存在失败章节或待补充占位'),
+        )
+
     result = {
         'bid_version_id': options['bid_version_id'],
         'scope': options.get('scope') or 'empty_or_mapped',
         'overwrite': bool(options.get('overwrite')),
         'use_llm': bool(options.get('use_llm')),
-        'mark_generate_gate': bool(options.get('mark_generate_gate', True)),
+        'mark_generate_gate': mark_gate,
+        'generate_gate_passed': gate_passed,
+        'partial_failure': bool(failed),
         'generated': generated,
         'skipped': skipped,
         'failed': failed,

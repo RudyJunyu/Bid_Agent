@@ -345,11 +345,20 @@ def replace_matrix(
                 'deviation_status': deviation_status,
                 'deviation_description': deviation_description,
             }
+            row_updated_at = timestamp
             if previous is None:
                 matrix_changed = True
                 changed_fields.add('row_added')
             else:
                 diff = _changed_response_fields(previous, next_state)
+                if diff or manual_fields_json != (previous.get('manual_fields_json') or '[]'):
+                    row_updated_at = timestamp
+                else:
+                    # Pure rebuild without content changes keeps optimistic-lock
+                    # version token (updated_at) stable so concurrent editor
+                    # drafts do not get false 409 conflicts; updated_by still
+                    # records the rebuild operator.
+                    row_updated_at = previous.get('updated_at') or timestamp
                 if diff:
                     matrix_changed = True
                     changed_fields.update(diff)
@@ -400,7 +409,7 @@ def replace_matrix(
                     created_by,
                     created_at,
                     user.id,
-                    timestamp,
+                    row_updated_at,
                 ),
             )
             keep_ids.add(req_id)
@@ -571,9 +580,17 @@ MATRIX_ROW_SELECT = '''SELECT rr.*,
    LEFT JOIN bid_sections bs ON bs.id=rr.section_id'''
 
 
-def _list_for_bid_conn(conn, bid_version_id: str, user: Principal) -> list[dict]:
+def _list_for_bid_conn(
+    conn,
+    bid_version_id: str,
+    user: Principal,
+    *,
+    include_orphans: bool = True,
+) -> list[dict]:
+    from bid_agent.repositories import requirements as requirement_repo
+
     bid = conn.execute(
-        'SELECT project_id FROM bid_versions WHERE id=?',
+        'SELECT project_id, document_version_id FROM bid_versions WHERE id=?',
         (bid_version_id,),
     ).fetchone()
     if not bid:
@@ -585,42 +602,96 @@ def _list_for_bid_conn(conn, bid_version_id: str, user: Principal) -> list[dict]
             ORDER BY rr.is_mandatory DESC, ri.category, ri.created_at''',
         (bid_version_id,),
     ).fetchall()
+    if not include_orphans:
+        # Opt-in active-only view (callers generating fresh auto content).
+        # Default list_for_bid keeps historical/rejected manual rows traceable;
+        # consumers exclude non-active rows via is_active_for_generation.
+        document_version_id = bid['document_version_id']
+        active_ids: set[str] = set()
+        if document_version_id:
+            latest_extractor = requirement_repo.latest_extractor_version(
+                document_version_id, user, conn=conn,
+            )
+            ext_sql = 'AND extractor_version=?' if latest_extractor is not None else ''
+            params: list = [document_version_id]
+            if latest_extractor is not None:
+                params.append(latest_extractor)
+            active_ids = {
+                row['id']
+                for row in conn.execute(
+                    f'''SELECT id FROM requirement_items
+                        WHERE document_version_id=?
+                          AND category IN ('qualification','rejection','commercial','technical','scoring')
+                          AND COALESCE(review_status,'draft') <> 'rejected'
+                          AND NOT (category='scoring' AND review_status='conflict')
+                          {ext_sql}''',
+                    tuple(params),
+                ).fetchall()
+            }
+        rows = [row for row in rows if row['requirement_item_id'] in active_ids]
     return _shape_matrix_rows(rows)
 
 
-def list_for_bid(bid_version_id: str, user: Principal, *, conn=None) -> list[dict]:
+def list_for_bid(
+    bid_version_id: str,
+    user: Principal,
+    *,
+    conn=None,
+    include_orphans: bool = True,
+) -> list[dict]:
     if conn is not None:
-        return _list_for_bid_conn(conn, bid_version_id, user)
-    with transaction() as conn:
-        return _list_for_bid_conn(conn, bid_version_id, user)
+        return _list_for_bid_conn(
+            conn, bid_version_id, user, include_orphans=include_orphans,
+        )
+    with transaction() as owned_conn:
+        return _list_for_bid_conn(
+            owned_conn, bid_version_id, user, include_orphans=include_orphans,
+        )
 
 
-def invalid_waiver_rows_for_project(project_id: str) -> list[dict]:
-    """Waived rows of the project's latest bid version that fail waiver rules."""
-    with transaction() as conn:
-        bid = conn.execute(
-            'SELECT id FROM bid_versions WHERE project_id=? '
-            'ORDER BY created_at DESC, id DESC LIMIT 1',
-            (project_id,),
-        ).fetchone()
+def invalid_waiver_rows_for_project(
+    project_id: str,
+    *,
+    bid_version_id: str | None = None,
+    conn=None,
+) -> list[dict]:
+    """Waived rows of the target (default latest) bid that fail waiver rules."""
+    def _run(active_conn) -> list[dict]:
+        if bid_version_id:
+            bid = active_conn.execute(
+                'SELECT id FROM bid_versions WHERE id=? AND project_id=?',
+                (bid_version_id, project_id),
+            ).fetchone()
+        else:
+            bid = active_conn.execute(
+                'SELECT id FROM bid_versions WHERE project_id=? '
+                'ORDER BY created_at DESC, id DESC LIMIT 1',
+                (project_id,),
+            ).fetchone()
         if not bid:
             return []
-        rows = conn.execute(
+        bid_id = bid['id']
+        rows = active_conn.execute(
             f'''{MATRIX_ROW_SELECT}
                 WHERE rr.bid_version_id=? AND rr.response_status='waived'
                 ORDER BY rr.is_mandatory DESC, ri.category, ri.created_at''',
-            (bid['id'],),
+            (bid_id,),
         ).fetchall()
         shaped = _shape_matrix_rows(rows)
-    return [
-        {
-            'id': entry['id'],
-            'title': entry['title'],
-            'reasons': entry['reasons'],
-            'bid_version_id': bid['id'],
-        }
-        for entry in collect_invalid_waivers(shaped)
-    ]
+        return [
+            {
+                'id': entry['id'],
+                'title': entry['title'],
+                'reasons': entry['reasons'],
+                'bid_version_id': bid_id,
+            }
+            for entry in collect_invalid_waivers(shaped)
+        ]
+
+    if conn is not None:
+        return _run(conn)
+    with transaction() as owned_conn:
+        return _run(owned_conn)
 
 
 def normalize_section_title(value: str | None) -> str:
@@ -1030,6 +1101,7 @@ def update_response(
             and not (next_deviation_confirmed_by and next_deviation_confirmed_at)
         ):
             changed_fields.append('deviation_confirmed_by')
+        row_updated_at = timestamp if changed_fields else (row['updated_at'] or timestamp)
         waiver_touched = bool(
             status_changed
             or response_summary is not None
@@ -1100,7 +1172,7 @@ def update_response(
                 next_mandatory,
                 json.dumps(sorted(manual_fields), ensure_ascii=False),
                 next_updated_by,
-                timestamp,
+                row_updated_at,
                 response_id,
             ),
         )

@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 from bid_agent.core.identity import Principal
 from bid_agent.core.security import current_user
 from bid_agent.repositories import audit, reviews
-from bid_agent.services.approval_content import compute_approval_content_hash
+from bid_agent.repositories.platform import reraise_domain_exception
 from bid_agent.services.compliance_review import create_review_run
 
 router = APIRouter(prefix='/v1', tags=['reviews'])
@@ -42,6 +42,7 @@ def start_review(project_id: str, body: ReviewBody | None = None, user: Principa
             use_llm=payload.use_llm,
         )
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -59,23 +60,17 @@ def get_run(run_id: str, user: Principal = Depends(current_user)):
 def approve_run(run_id: str, body: ApproveBody | None = None, user: Principal = Depends(current_user)):
     payload = body or ApproveBody()
     try:
-        content_hash = ''
-        if payload.approval_status == 'approved':
-            run = reviews.get_run(run_id, user)
-            content_hash = compute_approval_content_hash(
-                bid_version_id=run.get('bid_version_id'),
-                document_version_id=run.get('document_version_id'),
-                user=user,
-            )
+        # Content hash is computed and verified inside approve_run's serialized
+        # write transaction (avoids TOCTOU between hashing and approval write).
         return reviews.approve_run(
             run_id,
             user,
             approval_status=payload.approval_status,
             notes=payload.notes,
             force=payload.force,
-            content_hash=content_hash,
         )
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -107,6 +102,7 @@ def decide(finding_id: str, body: DecideBody, user: Principal = Depends(current_
             finding_id, user, decision_status=body.decision_status, notes=body.notes,
         )
     except ValueError as exc:
+        reraise_domain_exception(exc)
         raise HTTPException(400, str(exc)) from exc
 
 

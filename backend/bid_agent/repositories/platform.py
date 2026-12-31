@@ -663,3 +663,14 @@ class ConflictError(ValueError):
 
 class ForbiddenError(ValueError):
     pass
+
+
+def reraise_domain_exception(exc: BaseException) -> None:
+    """Let domain 404/409/403 handlers in main.py render real status codes.
+
+    Domain errors subclass ValueError so direct repository unit tests keep their
+    ``pytest.raises(ValueError)`` contract, but HTTP route ``except ValueError``
+    blocks must call this first instead of flattening them into HTTP 400.
+    """
+    if isinstance(exc, (NotFoundError, ConflictError, ForbiddenError)):
+        raise exc

@@ -408,6 +408,19 @@ def asset_matches_material(asset: dict, spec: dict) -> bool:
             return False
     return True
 
+def has_evidence_attachment(asset: dict) -> bool:
+    """Whether an asset record from the repository also has an uploaded file version.
+
+    Repository asset payloads always include ``latest_version`` (``None`` when no
+    version was ever uploaded). Pure unit-level asset dicts that omit version
+    metadata altogether are treated as already-file-backed by their caller.
+    """
+    if 'latest_version' not in asset:
+        return True
+    version = asset.get('latest_version')
+    return isinstance(version, dict) and bool(version.get('id') or version.get('version'))
+
+
 def material_coverage(assets: list[dict], spec: dict, scope: dict) -> list[dict]:
     """Return witnesses covering every package, never a partial match."""
     from bid_agent.core.asset_applicability import asset_scope_info

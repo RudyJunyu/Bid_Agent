@@ -224,6 +224,8 @@ def _inspect_pdf_profile(path: Path, sample_pages: int = 5) -> dict:
             selected_pages = pdf.pages[: max(1, sample_pages)]
             result["sample_pages"] = len(selected_pages)
             sample_page_count = len(selected_pages)
+            # Count embedded images on all pages (cheap metadata), but run expensive
+            # text/table extraction only on the first ``sample_pages`` pages.
             for page_index, page in enumerate(pdf.pages, start=1):
                 image_count = len(getattr(page, "images", []) or [])
                 result["image_count"] += image_count

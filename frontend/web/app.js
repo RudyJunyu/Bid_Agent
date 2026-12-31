@@ -3103,10 +3103,11 @@ function renderNotice(text) {
     const controls = document.createElement("div");
     controls.className = "segmented";
     const current = normalizeYesNo(pickValue(map, key));
-    ["是", "否"].forEach((value) => {
+    const values = ["是", "否", "未提及"];
+    values.forEach((value) => {
       const button = document.createElement("button");
       button.type = "button";
-      button.textContent = value;
+      button.textContent = value === "未提及" ? "未提及/不适用" : value;
       button.dataset.value = value;
       button.classList.toggle("active", current === value);
       button.addEventListener("click", () => {
@@ -3379,14 +3380,17 @@ function pickValue(map, label) {
 }
 
 function normalizeYesNo(value) {
-  const text = String(value || "");
-  if (/^否$|不允许|不接受|不得|不可|不是|非|false|未提及|无法判断/i.test(text)) {
+  const text = String(value || "").trim();
+  if (!text || /^(?:未提及|无法判断|不确定|未知|待确认|null)$/i.test(text)) {
+    return "未提及";
+  }
+  if (/^(?:否|非(?=\s|$|[，。；;、])|不)|不专门面向|非专门面向|不采用暗标|不实行暗标|不允许|不接受|false/i.test(text)) {
     return "否";
   }
-  if (/^是$|允许|接受|可以|专门|面向|暗标|true/i.test(text)) {
+  if (/^(?:是|专门面向|面向|允许|接受|采用|实行|可以)|暗标评审|暗标方式|true/i.test(text)) {
     return "是";
   }
-  return "否";
+  return "未提及";
 }
 
 function showResults() {

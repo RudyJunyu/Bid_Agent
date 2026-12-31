@@ -67,6 +67,7 @@ def _keep_or_placeholder(value: str, corpus: str) -> str:
 from bid_agent.core.asset_applicability import asset_applicability as _asset_applicability
 from bid_agent.core.proof_materials import (
     asset_matches_material as _asset_matches_material,
+    has_evidence_attachment,
     material_coverage,
     required_materials_for_text,
 )
@@ -478,7 +479,10 @@ def collect_evidence(project_id: str, user: Principal, *, bid: dict, section: di
                 return f'{value}：{criteria}' if value else criteria
         return value or criteria or None
 
-    usable_assets = assets.list_for_project(project_id, user, usable_only=True)
+    usable_assets = [
+        asset for asset in assets.list_for_project(project_id, user, usable_only=True)
+        if has_evidence_attachment(asset)
+    ]
     matched_assets = []
     for row in linked:
         req = {

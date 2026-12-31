@@ -735,7 +735,13 @@ def test_batch_overwrite_allows_planned_human_finalized_but_blocks_new_ones(clie
     _save_section_body(client, cover['id'], '人工编写的封面响应正文，已由业务人员确认。')
     rebuild = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
     assert rebuild.status_code == 200, rebuild.text
-    row_a, row_b = rebuild.json()['rows'][:2]
+    non_star_rows = [
+        row for row in rebuild.json()['rows']
+        if not str(row.get('requirement_title') or '').startswith('★')
+        and row.get('requirement_category') != 'technical'
+    ]
+    assert len(non_star_rows) >= 2
+    row_a, row_b = non_star_rows[:2]
 
     responded = client.patch(
         f'/v1/requirement-responses/{row_a["id"]}',

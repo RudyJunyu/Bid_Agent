@@ -192,10 +192,44 @@ def extract_rule_project_profile(sections: list[BidDocumentSection]) -> dict[str
     profile["主要技术特点"] = _extract_keyword_snippet(full_text, TECHNICAL_KEYWORDS) or "未提及"
     profile["其他关键要求"] = _extract_keyword_snippet(full_text, OTHER_KEYWORDS) or "未提及"
 
-    profile["是否专门面向中小微企业采购"] = _yes_no_from_text(full_text, ("专门面向中小企业", "专门面向中小微企业"))
-    profile["是否为暗标"] = _yes_no_from_text(full_text, ("暗标", "匿名评审"))
-    profile["是否允许代理商投标"] = _yes_no_from_text(full_text, ("代理商", "经销商"))
-    profile["是否允许联合体投标"] = _yes_no_from_text(full_text, ("联合体投标", "接受联合体"))
+    profile["是否专门面向中小微企业采购"] = _yes_no_from_text(
+        full_text,
+        ("专门面向中小企业", "专门面向中小微企业"),
+        negative_patterns=(r"(?:不|非)专门面向(?:中小|小微)", r"不面向中小企业"),
+        positive_patterns=(r"(?<![不非])专门面向(?:中小|小微)",),
+    )
+    profile["是否为暗标"] = _yes_no_from_text(
+        full_text,
+        ("暗标", "匿名评审"),
+        negative_patterns=(
+            r"(?:不|未)(?:采用|实行|使用|组织)[^。；;]{0,6}(?:暗标|匿名评审)",
+            r"非暗标|采用明标|实行明标|明标评审",
+        ),
+        positive_patterns=(
+            r"(?:采用|实行|使用|进行|组织|为|系)[^。；;]{0,4}(?:暗标|匿名评审)",
+            r"暗标评审(?:方式|办法|制度)",
+        ),
+    )
+    profile["是否允许代理商投标"] = _yes_no_from_text(
+        full_text,
+        ("代理商", "经销商"),
+        negative_patterns=(
+            r"(?:不接受|不允许|禁止)(?:代理商|经销商)",
+            r"(?:代理商|经销商)[^。；;]{0,4}(?:不得|不能|不允许)(?:投标|参与)",
+            r"仅(?:接受|允许)制造商",
+        ),
+        positive_patterns=(
+            r"(?:接受|允许)(?:代理商|经销商)",
+            r"(?:代理商|经销商)(?:可|可以)(?:投标|参与)",
+            r"(?:代理商|经销商)[^。；;]{0,6}(?:须提供|需提供|应提供|须出具|须提供)[^。；;]{0,8}授权",
+        ),
+    )
+    profile["是否允许联合体投标"] = _yes_no_from_text(
+        full_text,
+        ("联合体投标", "接受联合体"),
+        negative_patterns=(r"(?:不接受|不允许|禁止)(?:联合体|以联合体)",),
+        positive_patterns=(r"(?<![不非])(?:接受|允许)(?:联合体|以联合体)",),
+    )
 
     for label in (
         "项目名称",
@@ -367,12 +401,23 @@ def _extract_keyword_snippet(text: str, keywords: tuple[str, ...], max_chars: in
 def _infer_project_category_and_period(text: str) -> str:
     value = str(text or "")
     category = ""
-    if re.search(r"服务类|服务采购|服务项目|服务内容|服务要求", value):
-        category = "服务类"
-    elif re.search(r"货物类|货物采购|设备采购|产品采购", value):
+    label_match = re.search(
+        r"(?:项目类别|采购类别|采购类型|项目类型)\s*[：:]\s*(服务类|货物类|工程类|服务|货物|工程)",
+        value,
+    )
+    if label_match:
+        token = label_match.group(1)
+        category = token if token.endswith("类") else f"{token}类"
+    elif re.search(r"货物类|货物采购|设备采购|产品采购|设备购置|物资采购", value) or re.search(
+        r"(?:采购|购置|购买)[^。\n；;]{0,16}(?:设备|仪器|器材|物资|装备)", value,
+    ):
+        # Procurement object takes precedence over after-sales/service descriptions
+        # ("售后服务内容/要求") that appear in goods procurement documents.
         category = "货物类"
-    elif re.search(r"工程类|工程采购|施工|建设工程", value):
+    elif re.search(r"工程类|工程采购|建设工程|施工总承包|建筑安装工程", value):
         category = "工程类"
+    elif re.search(r"服务类|服务采购|服务项目|服务内容|服务要求", value):
+        category = "服务类"
     period = _first_match(
         value,
         [
@@ -407,8 +452,21 @@ def _infer_project_domain(text: str) -> str:
     return "、".join(hits[:4])
 
 
-def _yes_no_from_text(text: str, positive_keywords: tuple[str, ...]) -> str:
-    """Read an explicit yes/no. A bare 否 inside 是否 or 否决 is not an answer."""
+def _yes_no_from_text(
+    text: str,
+    positive_keywords: tuple[str, ...],
+    *,
+    negative_patterns: tuple[str, ...] = (),
+    positive_patterns: tuple[str, ...] = (),
+) -> str:
+    """Read a field's explicit yes/no without letting unrelated 不得/非 flip it.
+
+    Only explicit label answers (``...：是/否``), field-specific negative/positive
+    patterns on the same sentence, or immediate subject-prefix negations count.
+    Unrelated constraints in the same sentence (e.g. ``不得出现名称`` inside a
+    blind-bid rule, or ``否则不得投标`` on missing authorization) never flip a
+    target that itself is not negated; bare ambiguous mentions return ``未提及``.
+    """
     value = str(text or "")
     indexes = [value.find(keyword) for keyword in positive_keywords if keyword in value]
     if not indexes:
@@ -425,12 +483,31 @@ def _yes_no_from_text(text: str, positive_keywords: tuple[str, ...]) -> str:
             if re.search(r"[：:]\s*是(?:\s|$|[，。；)）])", snippet):
                 return "是"
             start = found + len(keyword)
-    window = value[max(0, min(indexes) - 16):min(indexes) + 48]
-    window = re.sub(r"[（(]\s*是\s*/\s*否\s*[)）]", "", window)
-    window = re.sub(r"是否|否则|否决|否认", "", window)
-    if re.search(r"不接受|不允许|不得|不可以|不可|禁止|拒绝", window):
-        return "否"
-    return "是"
+
+    sentences = [part for part in re.split(r"[\n。；;]+", value) if part.strip()]
+    neg_re = [re.compile(p) for p in negative_patterns]
+    pos_re = [re.compile(p) for p in positive_patterns]
+    for sentence in sentences:
+        if not any(keyword in sentence for keyword in positive_keywords):
+            continue
+        cleaned = re.sub(r"是否|否则|否决|否认|[（(]\s*是\s*/\s*否\s*[)）]", "", sentence)
+        if neg_re and any(pattern.search(cleaned) for pattern in neg_re):
+            return "否"
+        if pos_re and any(pattern.search(cleaned) for pattern in pos_re):
+            return "是"
+        if neg_re or pos_re:
+            continue
+        # Generic fallback for callers without explicit field patterns.
+        for keyword in positive_keywords:
+            pos = cleaned.find(keyword)
+            if pos < 0:
+                continue
+            prefix = cleaned[max(0, pos - 12):pos]
+            if re.search(r"(?:不|非|未|无)(?:接受|允许|采用|面向|是)?\s*$", prefix):
+                return "否"
+            if re.search(r"(?:接受|允许|采用)\s*$", prefix) or keyword.startswith("接受"):
+                return "是"
+    return "未提及"
 
 
 def _guess_title_level(title: str) -> int:

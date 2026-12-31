@@ -37,12 +37,20 @@ CLAUSE_RULES: tuple[dict[str, Any], ...] = (
         'category': 'qualification',
         'title': '资格限制：信用中国及失信被执行人查询',
         'triggers': ('信用中国', '失信被执行人', '重大税收违法'),
+        # Bare footer/source labels such as "来源：信用中国网站" are not a query requirement.
+        'context_regex': r'(?:查询|失信|信用记录|信用信息|不良信用|信用报告|限制|拒绝|不得参加|列入|名单|信誉|信用评价|截图)',
     },
     {
         'id': 'no_major_violation_record',
         'category': 'qualification',
         'title': '资格要求：参加政府采购活动前三年内无重大违法记录',
         'triggers': ('无重大违法记录', '重大违法记录'),
+        # Require an actual qualification/declaration statement, not glossary definitions.
+        'context_regex': (
+            r'(?:无重大违法|没有重大违法|重大违法记录[^。；;]{0,16}(?:不得|不能|拒绝|无效|取消|禁止|资格|限制|要求|承诺|声明)'
+            r'|(?:须|必须|需|应|应当|要求|提供|出具|承诺|声明)[^。；;]{0,16}重大违法记录)'
+        ),
+        'exclude_window_regex': r'重大违法记录(?:的)?(?:定义|释义|解释)见',
     },
     {
         'id': 'specific_qualification',
@@ -67,6 +75,7 @@ CLAUSE_RULES: tuple[dict[str, Any], ...] = (
         'category': 'qualification',
         'title': '资格条件：依法获取招标文件且在法律和财务上独立',
         'triggers': ('法律上和财务上独立', '获取了招标文件'),
+        'context_regex': r'(?:独立|利害关系|控股|管理关系|单位负责人|不得同时|不得与其他)',
     },
     # ---- rejection -----------------------------------------------------
     {
@@ -128,6 +137,9 @@ CLAUSE_RULES: tuple[dict[str, Any], ...] = (
         'category': 'rejection',
         'title': '废标条款：无标识项参数不满足要求',
         'triggers': ('无标识项参数',),
+        'context_regex': r'(?:不满足|不符合|负偏离|无效|废标|拒绝|不予|取消|扣分|予以否决)',
+        # Explicitly non-substantive / deviation-allowed notes must never become rejection grounds.
+        'exclude_window_regex': r'(?:无标识项参数[^。；;]{0,24}(?:不视为|不作为|非实质性|允许偏离|允许负偏离|不作废标|不导致废标|不扣分)|(?:不视为|不作为)实质性(?:条款|要求)[^。；;]{0,16}(?:允许|可以)偏离)',
     },
     {
         'id': 'insufficient_suppliers_void',

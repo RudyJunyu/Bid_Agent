@@ -15,6 +15,7 @@ from bid_agent.core.package_scope import (
     section_scope_info,
 )
 from bid_agent.core.proof_materials import (
+    has_evidence_attachment,
     material_coverage,
     required_materials_for_text,
 )
@@ -178,7 +179,9 @@ def _compute_response_fields(
         status = 'mapped'
     else:
         status = 'uncovered'
-    matches = enterprise_assets.match_assets_for_requirement(item, usable_assets)
+    matches_all = enterprise_assets.match_assets_for_requirement(item, usable_assets)
+    matches = [asset for asset in matches_all if has_evidence_attachment(asset)]
+    metadata_only = [asset for asset in matches_all if not has_evidence_attachment(asset)]
     missing = _infer_missing(
         item, status=status, has_body=has_body, has_matches=bool(matches),
     )
@@ -198,7 +201,12 @@ def _compute_response_fields(
         proof_materials.append({'label': spec['label'], 'matched': supported})
         if not supported:
             missing.append(f'待补证明材料：{spec["label"]}')
-    if not matches and not proof_materials and not expired_hits and category in {'qualification', 'commercial'}:
+    if not matches and metadata_only:
+        missing.append(
+            '关联资产仅有元数据未上传附件：'
+            + '、'.join(str(a.get('title') or '') for a in metadata_only[:3])
+        )
+    if not matches and not proof_materials and not expired_hits and not metadata_only and category in {'qualification', 'commercial'}:
         missing.append('未匹配到可用企业资产')
     return {
         'response_status': status,
@@ -558,7 +566,10 @@ def _section_conflicts(item: dict, section: dict | None) -> bool:
 
 def _is_mandatory(item: dict) -> bool:
     category = item.get('category')
-    if category in {'qualification', 'rejection', 'scoring'}:
+    # Scoring criteria are tracked by score coverage, not mandatory closed-loop status.
+    if category == 'scoring':
+        return False
+    if category in {'qualification', 'rejection'}:
         return True
     text = f'{item.get("title") or ""} {item.get("normalized_value") or ""} {item.get("raw_text") or ""}'
     markers = ('★', '▲', '必须', '应当', '不得', '严禁', '实质性', '废标', '否决')

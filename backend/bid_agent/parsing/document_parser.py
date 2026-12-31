@@ -3,6 +3,7 @@
 import os
 import subprocess
 import re
+import threading
 import zipfile
 import importlib.util
 from contextlib import contextmanager
@@ -836,10 +837,17 @@ def _parse_docx_with_docx2python(document: str, include_image_ocr: bool = False)
 
     docx2python_text = _extract_docx_with_docx2python(path)
     if _is_enough_word_content(docx2python_text):
-        return docx2python_text
-
-    python_docx_text = _extract_docx_with_python_docx(path)
-    merged_text = _merge_text_blocks([docx2python_text, python_docx_text])
+        merged_text = docx2python_text.strip()
+    else:
+        python_docx_text = _extract_docx_with_python_docx(path)
+        # docx2python_text and python_docx_text are two serializations of the SAME
+        # document: never interleave them or global-dedup their lines (which erased
+        # repeated clauses across chapters). Pick the richer complete serialization.
+        merged_text = (
+            python_docx_text.strip()
+            if len(python_docx_text.strip()) > len(docx2python_text.strip())
+            else docx2python_text.strip()
+        )
     if not merged_text:
         raise RuntimeError("Word parse result is empty. Try MinerU Pipeline for this file.")
     if include_image_ocr:
@@ -909,9 +917,13 @@ def _extract_docx_with_docx2python(path: Path) -> str:
 
     with docx2python(path) as docx_content:
         # Intentionally skip header/footer — they pollute section trees and evidence spans.
+        # Use ONE canonical body serialization: concatenating both docx_content.text and
+        # flattened body and deduping globally used to drop repeated clause lines.
+        body_text = _flatten_docx2python_content(getattr(docx_content, "body", "")) or str(
+            getattr(docx_content, "text", "") or ""
+        )
         parts = [
-            getattr(docx_content, "text", ""),
-            _flatten_docx2python_content(getattr(docx_content, "body", "")),
+            body_text,
             _flatten_docx2python_content(getattr(docx_content, "footnotes", "")),
             _flatten_docx2python_content(getattr(docx_content, "endnotes", "")),
         ]
@@ -1197,14 +1209,29 @@ def _ocr_image_with_local_engines(image_path: Path) -> str:
         return f"OCR识别失败：{exc}。建议安装 RapidOCR 或 Tesseract OCR 引擎。"
 
 
+_RAPID_OCR_ENGINE = None
+_RAPID_OCR_LOCK = threading.Lock()
+
+
+def _get_rapidocr_engine():
+    global _RAPID_OCR_ENGINE
+    if _RAPID_OCR_ENGINE is not None:
+        return _RAPID_OCR_ENGINE
+    with _RAPID_OCR_LOCK:
+        if _RAPID_OCR_ENGINE is None:
+            from rapidocr_onnxruntime import RapidOCR
+            _RAPID_OCR_ENGINE = RapidOCR()
+    return _RAPID_OCR_ENGINE
+
+
 def _ocr_image_with_rapidocr(image_path: Path) -> str:
     try:
-        from rapidocr_onnxruntime import RapidOCR
+        from rapidocr_onnxruntime import RapidOCR  # noqa: F401
     except ImportError:
         return ""
 
     try:
-        engine = RapidOCR()
+        engine = _get_rapidocr_engine()
         result, _ = engine(str(image_path))
         if not result:
             return ""
@@ -1251,19 +1278,33 @@ def _flatten_docx2python_content(value: Any) -> str:
     return "\n".join(lines).strip()
 
 
-def _merge_text_blocks(blocks: List[str]) -> str:
-    seen = set()
-    lines = []
+def _merge_text_blocks(blocks: List[str], *, dedupe_across_blocks: bool = False) -> str:
+    """Concatenate non-empty blocks preserving repeated lines inside and across chapters.
+
+    ``dedupe_across_blocks=True`` only removes contiguous suffix/prefix overlap
+    between adjacent blocks (useful when merging overlapping text snapshots); it
+    never performs a global ``seen`` filter that deletes identical clauses repeated
+    in different chapters or table cells.
+    """
+    merged_lines: List[str] = []
     for block in blocks:
-        for line in block.splitlines():
-            clean_line = re.sub(r"\s+", " ", line).strip()
-            if not clean_line:
-                continue
-            if clean_line in seen:
-                continue
-            seen.add(clean_line)
-            lines.append(clean_line)
-    return "\n".join(lines).strip()
+        block_lines = [
+            re.sub(r"\s+", " ", line).strip()
+            for line in str(block or "").splitlines()
+        ]
+        block_lines = [line for line in block_lines if line]
+        if not block_lines:
+            continue
+        if dedupe_across_blocks and merged_lines:
+            overlap = 0
+            max_overlap = min(len(merged_lines), len(block_lines), 50)
+            for size in range(max_overlap, 0, -1):
+                if merged_lines[-size:] == block_lines[:size]:
+                    overlap = size
+                    break
+            block_lines = block_lines[overlap:]
+        merged_lines.extend(block_lines)
+    return "\n".join(merged_lines).strip()
 
 
 def _parse_pdf_with_pymupdf4llm(document: str, page_ranges: Optional[str]) -> str:

@@ -84,11 +84,18 @@ def parse_version(version: dict, path: Path, options: ParseOptions, progress=Non
                     metadata=table_meta,
                 )
             )
+    image_ocr_chars = sum(
+        len(str(image.get('ocr_text') or '').strip())
+        for section in sections
+        for image in ((section.metadata or {}).get('images') or [])
+        if isinstance(image, dict)
+    )
     quality = build_parse_quality_report(
         sections=sections,
         parse_method_used=method,
         parse_method_recommended=profile.get('recommended_parse_method', method),
         image_count=int(profile.get('image_count') or 0),
+        image_ocr_chars=image_ocr_chars,
         preflight_profile=profile,
     )
     if any(block.page is None for block in blocks):

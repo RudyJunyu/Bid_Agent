@@ -111,7 +111,7 @@ def _seed_project(client):
     return project['id'], bid_id
 
 
-def _seed_asset(client, project_id, *, category, title, tags, expires_on='2030-12-31'):
+def _seed_asset(client, project_id, *, category, title, tags, expires_on='2030-12-31', with_file=True):
     created = client.post('/v1/enterprise-assets', json={
         'category': category,
         'title': title,
@@ -121,6 +121,23 @@ def _seed_asset(client, project_id, *, category, title, tags, expires_on='2030-1
     })
     assert created.status_code == 201, created.text
     asset = created.json()
+    if with_file:
+        document = Document()
+        document.add_heading(title, level=1)
+        document.add_paragraph(f"预设测试附件材料：{'、'.join(tags)}（仅用于离线测试的虚构材料）。")
+        stream = io.BytesIO()
+        document.save(stream)
+        uploaded = client.post(
+            f'/v1/enterprise-assets/{asset["id"]}/versions',
+            files={
+                'file': (
+                    'preset-proof.docx',
+                    stream.getvalue(),
+                    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                ),
+            },
+        )
+        assert uploaded.status_code == 201, uploaded.text
     linked = client.post(f'/v1/projects/{project_id}/assets/{asset["id"]}/link')
     assert linked.status_code in (200, 201), linked.text
     return asset

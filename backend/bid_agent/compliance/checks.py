@@ -174,7 +174,8 @@ def scoring_coverage_check(ctx: CheckContext) -> list[CheckFinding]:
     from bid_agent.services.score_coverage import compute_score_coverage, scoring_matrix_from_requirements
 
     rows = scoring_matrix_from_requirements([
-        item for item in ctx.requirements if item.get('review_status') != 'rejected'
+        item for item in ctx.requirements
+        if item.get('review_status') not in {'rejected', 'conflict'}
     ])
     coverage = compute_score_coverage(rows, ctx.bid_sections or [])
     findings: list[CheckFinding] = []
@@ -225,6 +226,8 @@ def response_matrix_check(ctx: CheckContext) -> list[CheckFinding]:
     if not rows:
         return findings
     for row in rows:
+        if row.get('requirement_category') == 'scoring' or row.get('category') == 'scoring':
+            continue
         status = row.get('response_status') or 'uncovered'
         title = row.get('requirement_title') or '未命名要求'
         if status == 'waived':
@@ -287,11 +290,12 @@ def selfcheck_list(ctx: CheckContext) -> list[CheckFinding]:
     # Presence-based checks: auto-extracted requirements stay drafts until a human
     # confirms them, so requiring review_status='confirmed' generated the same two
     # medium findings on every fresh bid and drowned out real review issues.
+    active_items = [item for item in ctx.requirements if item.get('review_status') != 'rejected']
     checklist = [
         ('资格要求已抽取', any(item.get('category') == 'qualification'
-                         for item in ctx.requirements)),
+                         for item in active_items)),
         ('废标条款已抽取', any(item.get('category') == 'rejection'
-                         for item in ctx.requirements)),
+                         for item in active_items)),
         ('评分响应目录已生成', bool(ctx.bid_sections)),
         ('技术方案章节存在', any('技术' in (section.get('title') or '') for section in ctx.bid_sections)),
         ('报价相关章节存在', any(any(token in (section.get('title') or '') for token in ('报价', '价格'))

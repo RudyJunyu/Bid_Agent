@@ -14,6 +14,7 @@ from bid_agent.core.package_scope import (
     section_conflicts_scope,
     section_scope_info,
 )
+from bid_agent.core.proof_materials import has_evidence_attachment
 from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses
 from bid_agent.services import enterprise_assets, scoring_requirements
 from bid_agent.core.body_validity import has_substantive_content as _substantive_body
@@ -178,12 +179,22 @@ def _asset_brief(asset: dict) -> dict:
 
 
 def _match_assets(item: dict, ctx: dict) -> tuple[list[dict], list[dict]]:
-    usable = enterprise_assets.match_assets_for_requirement(item, ctx['usable_assets'])
+    proof_assets = [
+        asset for asset in ctx['usable_assets'] if has_evidence_attachment(asset)
+    ]
+    usable = enterprise_assets.match_assets_for_requirement(item, proof_assets)
     if usable:
         return usable, []
     expired_candidates = [{**asset, 'usable': True} for asset in ctx['expired_assets']]
     expired = enterprise_assets.match_assets_for_requirement(item, expired_candidates)
     return [], expired
+
+
+def _metadata_only_matches(item: dict, ctx: dict) -> list[dict]:
+    metadata_assets = [
+        asset for asset in ctx['usable_assets'] if not has_evidence_attachment(asset)
+    ]
+    return enterprise_assets.match_assets_for_requirement(item, metadata_assets)
 
 
 def _required_materials_for_risk(item: dict) -> list[str]:
@@ -691,6 +702,7 @@ def _risk_row(item: dict, ctx: dict) -> dict:
     section = _resolve_section(item, row, ctx)
     section_has_body = bool(section and _substantive_body(section.get('body_markdown') or ''))
     matches, expired = _match_assets(item, ctx)
+    metadata_only = _metadata_only_matches(item, ctx) if not matches else []
     response_status = (row or {}).get('response_status') or ('mapped' if section else 'uncovered')
     required = _required_materials_for_risk(item)
     if response_status in {'responded', 'waived'}:
@@ -701,10 +713,18 @@ def _risk_row(item: dict, ctx: dict) -> dict:
         status = 'expired_material'
     elif matches:
         status = 'matched'
+    elif metadata_only:
+        # Assets exist by title/tag but have no uploaded file: never show green.
+        status = 'missing'
     else:
         status = 'pending'
     missing: list[str] = []
-    if status == 'missing':
+    if status == 'missing' and metadata_only and not matches and response_status not in {'missing_material'}:
+        missing = [
+            f'关联资产“{a.get("title") or "未命名"}”未上传附件，仅有元数据不能作为证明'
+            for a in metadata_only[:3]
+        ]
+    elif status == 'missing':
         missing = list((row or {}).get('missing_materials') or required)
     elif status == 'expired_material':
         missing = ['关联资产已过期：' + '、'.join(a.get('title') or '' for a in expired[:3])]
@@ -719,6 +739,7 @@ def _risk_row(item: dict, ctx: dict) -> dict:
         'source_refs': item.get('source_refs') or [],
         'required_materials': required,
         'matched_assets': [_asset_brief(a) for a in matches],
+        'metadata_only_assets': [_asset_brief(a) for a in metadata_only],
         'expired_assets': [_asset_brief(a) for a in expired],
         'section_id': (section or {}).get('id'),
         'section_title': (section or {}).get('title'),

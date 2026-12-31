@@ -2708,9 +2708,13 @@ def _mandatory(text: str) -> int | None:
 
 
 def _to_bool_int(text: str) -> int | None:
-    value = str(text or "")
-    if re.search(r"是|专门|面向|true", value, re.IGNORECASE):
-        return 1
-    if re.search(r"否|不是|非|false", value, re.IGNORECASE):
+    value = str(text or "").strip()
+    if not value or re.search(r"未提及|无法判断|不确定|待确认|不适用|未知", value):
+        return None
+    if re.search(r"不专门面向|非专门面向|不面向中小|不采用暗标|不实行暗标|不接受代理|不允许代理", value):
         return 0
+    if re.match(r"^(?:否|不是|非(?=\s|$|[，。；;、])|不)", value) or re.search(r"\bfalse\b", value, re.IGNORECASE):
+        return 0
+    if re.match(r"^(?:是|专门|面向|允许|接受|采用|实行)", value) or re.search(r"\btrue\b", value, re.IGNORECASE):
+        return 1
     return None

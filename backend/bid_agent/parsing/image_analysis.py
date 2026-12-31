@@ -2,7 +2,9 @@
 # -*- coding: utf-8 -*-
 import asyncio
 import base64
+import hashlib
 import mimetypes
+import threading
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -101,14 +103,20 @@ async def analyze_document_images(
                     context=context,
                     ocr_text=ocr_text,
                 )
+                try:
+                    digest_bytes = image_path.read_bytes()
+                except OSError:
+                    digest_bytes = f"{image_path.name}:{index}".encode("utf-8")
                 return BidImageAnalysisItem(
-                    image_id=f"img_{index:04d}",
+                    image_id=f"img_{hashlib.sha256(digest_bytes).hexdigest()[:12]}",
                     index=index,
                     source=image_path.name,
                     file_name=image_path.name,
                     image_data_url=_image_to_data_url(image_path),
                     thumbnail_data_url=_image_to_thumbnail_data_url(image_path),
-                    image_ref=str(image_path),
+                    # Do not return image_path here: it lives inside TemporaryDirectory
+                    # and is deleted as soon as extraction finishes.
+                    image_ref=image_path.name,
                     has_multimodal_embedding=False,
                     ocr_text=ocr_text,
                     ai_note=ai_note,
@@ -208,14 +216,29 @@ def _ocr_image(image_path: Path) -> str:
         return f"OCR识别失败：{exc}。建议安装 RapidOCR 或 Tesseract OCR 引擎。"
 
 
+_RAPID_OCR_ENGINE = None
+_RAPID_OCR_LOCK = threading.Lock()
+
+
+def _get_rapidocr_engine():
+    global _RAPID_OCR_ENGINE
+    if _RAPID_OCR_ENGINE is not None:
+        return _RAPID_OCR_ENGINE
+    with _RAPID_OCR_LOCK:
+        if _RAPID_OCR_ENGINE is None:
+            from rapidocr_onnxruntime import RapidOCR
+            _RAPID_OCR_ENGINE = RapidOCR()
+    return _RAPID_OCR_ENGINE
+
+
 def _ocr_image_with_rapidocr(image_path: Path) -> str:
     try:
-        from rapidocr_onnxruntime import RapidOCR
+        from rapidocr_onnxruntime import RapidOCR  # noqa: F401
     except ImportError:
         return ""
 
     try:
-        engine = RapidOCR()
+        engine = _get_rapidocr_engine()
         result, _ = engine(str(image_path))
         if not result:
             return ""

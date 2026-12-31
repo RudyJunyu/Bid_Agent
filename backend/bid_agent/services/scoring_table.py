@@ -347,11 +347,169 @@ def _finalize(entry: dict) -> dict:
     }
 
 
+_INLINE_TITLE_PAREN_SCORE_RE = re.compile(r'^(.{2,30}?)\s*[（(]\s*(\d+(?:\.\d+)?)\s*分?\s*[）)]\s*$')
+_INLINE_TITLE_BANG_SCORE_RE = re.compile(r'^(.{2,30}?)\s*[：: ]+\s*(\d+(?:\.\d+)?)\s*分\s*$')
+_INLINE_HEADER_SUBCELLS = {
+    '序号', '主客观项', '分值', '评分标准', '评分标准说明', '分值范围',
+    '评分因素', '评审标准', '评审因素', '权重', '满分', '分值设定',
+}
+
+
+def _has_inline_flat_header(text: str) -> bool:
+    for raw in (text or '').splitlines():
+        compact = re.sub(r'\s+', '', raw)
+        if '|' in raw:
+            continue
+        if ('评审因素' in compact or '评分因素' in compact) and '分值' in compact and (
+            '评分标准' in compact or '评审标准' in compact
+        ):
+            return True
+    return False
+
+
+def _is_flat_score_token(token: str) -> bool:
+    value = token.strip()
+    if _STANDALONE_SCORE_RE.match(value):
+        return True
+    if _BARE_NUMBER_RE.match(value):
+        return 0 <= float(value) <= 100
+    return False
+
+
+def _flat_token_score(token: str) -> float | None:
+    value = token.strip()
+    match = _STANDALONE_SCORE_RE.match(value)
+    if match:
+        return float(match.group(1))
+    if _BARE_NUMBER_RE.match(value):
+        num = float(value)
+        if 0 <= num <= 100:
+            return num
+    return None
+
+
+def _looks_like_flat_caption(text: str) -> bool:
+    value = (text or '').strip()
+    if len(value) < 2 or len(value) > 30:
+        return False
+    if any(ch in value for ch in '。；;\n'):
+        return False
+    if _is_flat_score_token(value) or value in _INLINE_HEADER_SUBCELLS:
+        return False
+    if any(bad in value for bad in ('最高', '最多', '满分', '得分', '分值', '区间打分', '勾选打分')):
+        return False
+    return _valid_title(_clean_title(value))
+
+
+def _match_inline_record_start(tokens: list[str], index: int, *, _seq_depth: int = 0):
+    """Match one record start at ``index`` -> (title, dimension, score, criteria_start) | None."""
+    if index >= len(tokens):
+        return None
+    token = tokens[index]
+    if re.match(r'^注\s*[：:]', token):
+        return None
+    if _seq_depth < 2 and (
+        re.match(r'^\d{1,3}[.、]?$', token) or _NUMBERING_RE.match(token)
+    ) and index + 1 < len(tokens) and not _is_flat_score_token(tokens[index + 1]):
+        nxt = tokens[index + 1]
+        if not re.match(r'^注\s*[：:]', nxt) and nxt not in _INLINE_HEADER_SUBCELLS:
+            return _match_inline_record_start(tokens, index + 1, _seq_depth=_seq_depth + 1)
+    for pattern in (_INLINE_TITLE_PAREN_SCORE_RE, _INLINE_TITLE_BANG_SCORE_RE):
+        m = pattern.match(token)
+        if m and _looks_like_flat_caption(m.group(1)):
+            return _clean_title(m.group(1)), '', float(m.group(2)), index + 1
+    if _is_flat_score_token(token):
+        return None
+    if _looks_like_flat_caption(token):
+        if index + 1 < len(tokens) and _is_flat_score_token(tokens[index + 1]):
+            return _clean_title(token), '', _flat_token_score(tokens[index + 1]), index + 2
+        if (
+            index + 2 < len(tokens)
+            and _is_flat_score_token(tokens[index + 2])
+            and _looks_like_flat_caption(tokens[index + 1])
+        ):
+            second = tokens[index + 1]
+            if re.search(r'(?:部分|类别|模块|方面|因素|评审)$', token) or not re.search(
+                r'(?:部分|类别|模块|方面|因素|评审)$', second,
+            ):
+                return _clean_title(second), _clean_title(token), _flat_token_score(tokens[index + 2]), index + 3
+    return None
+
+
+def _items_from_inline_flat_lines(lines: list[str], header_pos: int) -> list[dict]:
+    tokens = [line.strip() for line in lines[header_pos + 1:] if line.strip()]
+    cut = len(tokens)
+    for idx, token in enumerate(tokens):
+        if re.match(r'^注\s*[：:]', token) or token == '注':
+            cut = idx
+            break
+    tokens = tokens[:cut]
+    lead = 0
+    while lead < len(tokens) and tokens[lead] in _INLINE_HEADER_SUBCELLS:
+        lead += 1
+    tokens = tokens[lead:]
+
+    entries: list[dict] = []
+    cursor = 0
+    current_dimension = ''
+    while cursor < len(tokens):
+        matched = _match_inline_record_start(tokens, cursor)
+        if not matched:
+            cursor += 1
+            continue
+        title, dimension, score, crit_start = matched
+        dimension = dimension or current_dimension
+        current_dimension = dimension or current_dimension
+        crit_lines: list[str] = []
+        j = crit_start
+        while j < len(tokens):
+            nxt = _match_inline_record_start(tokens, j)
+            if nxt is not None:
+                is_seq_boundary = bool(
+                    re.match(r'^\d{1,3}[.、]?$', tokens[j]) or _NUMBERING_RE.match(tokens[j])
+                )
+                if crit_lines or is_seq_boundary:
+                    break
+            crit_lines.append(tokens[j])
+            j += 1
+        criteria = ' '.join(crit_lines).strip()
+        if score is None:
+            score = _score_from_text(criteria)
+        if score is not None and _valid_title(title):
+            entries.append({
+                'title': title,
+                'max_score': score,
+                'dimension': dimension,
+                'criteria_raw': criteria,
+            })
+        cursor = j if j > cursor else cursor + 1
+    return entries
+
+
 def _items_from_flat_block(block: dict) -> tuple[list[dict], str]:
     """Parse scoring table flattened into plain text (docx2python has no table blocks)."""
     text = block.get('text') or ''
     lines = [re.sub(r'\s+', ' ', line).strip() for line in text.splitlines()]
     lines = [line for line in lines if line]
+    package = ''
+    for prefix in lines[:10]:
+        tokens = package_tokens(prefix)
+        if len(prefix.strip()) <= 16 and tokens:
+            package = tokens[-1]
+            break
+    inline_header_pos = next(
+        (
+            i for i, line in enumerate(lines)
+            if '|' not in line and (
+                ('评审因素' in line.replace(' ', '') or '评分因素' in line.replace(' ', ''))
+                and '分值' in line.replace(' ', '')
+                and ('评分标准' in line.replace(' ', '') or '评审标准' in line.replace(' ', ''))
+            )
+        ),
+        -1,
+    )
+    if inline_header_pos >= 0:
+        return _items_from_inline_flat_lines(lines, inline_header_pos), package
     try:
         header_pos = next(
             index for index, line in enumerate(lines)
@@ -363,7 +521,7 @@ def _items_from_flat_block(block: dict) -> tuple[list[dict], str]:
         return [], ''
     start = header_pos + 1
     while start < len(lines) and lines[start].replace(' ', '') in {
-        '主客观项', '评分标准说明', '分值范围', '评分因素', '评分标准', '评审标准',
+        '主客观项', '评分标准说明', '分值范围', '评分因素', '评分标准', '评审标准', '分值', '序号',
     }:
         start += 1
     package = ''
@@ -432,8 +590,37 @@ def _items_from_flat_block(block: dict) -> tuple[list[dict], str]:
     return entries, package
 
 
+def _expand_inline_pipe_tables(blocks: list[dict]) -> list[dict]:
+    """Also parse markdown-like ``| ... |`` rows embedded inside non-table blocks."""
+    expanded: list[dict] = []
+    for block in blocks or []:
+        expanded.append(block)
+        text = block.get('text') or ''
+        if (block.get('type') or '') == 'table' or '|' not in text:
+            continue
+        pipe_lines = [
+            line.strip() if line.strip().startswith('|') else f'| {line.strip()} |'
+            for line in text.splitlines() if '|' in line and line.strip()
+        ]
+        if len(pipe_lines) < 2:
+            continue
+        pipe_text = '\n'.join(pipe_lines)
+        rows = _parse_rows(pipe_text)
+        mapping, start = _find_header(rows)
+        if mapping and 'title' in mapping and 'score' in mapping and start < len(rows):
+            expanded.append({
+                **block,
+                'id': f"{block.get('id') or 'blk'}_inline_table",
+                'type': 'table',
+                'text': pipe_text,
+                'inline_table': True,
+            })
+    return expanded
+
+
 def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
     """Extract scoring items from parsed document blocks (deterministic, no LLM)."""
+    blocks = _expand_inline_pipe_tables(blocks)
     entries: list[dict] = []
     by_key: dict[tuple[str, str, str, str], list[int]] = {}
     last_index: int | None = None
@@ -519,7 +706,9 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
                 found = package_tokens(text)
                 if found:
                     pending_package = found[0]
-            if '评审因素' in text and ('区间打分' in text or '勾选打分' in text):
+            if '评审因素' in text and (
+                '区间打分' in text or '勾选打分' in text or _has_inline_flat_header(text)
+            ):
                 flat_entries, package = _items_from_flat_block(block)
                 if flat_entries:
                     _start_group(package)
@@ -541,7 +730,7 @@ def scoring_items_from_blocks(blocks: list[dict]) -> list[dict]:
         root = path[0] if path else ''
         mapping, start = _find_header(rows)
         if mapping:
-            if root and not any(key in root for key in ('评标', '评分', '评审', '定标')):
+            if not block.get('inline_table') and root and not any(key in root for key in ('评标', '评分', '评审', '定标')):
                 continue
             if group_has_items or not current_group:
                 _start_group()

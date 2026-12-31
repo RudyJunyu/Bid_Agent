@@ -49,6 +49,28 @@ from bid_agent.core.waivers import (  # noqa: E402
     is_non_waivable_clause as _is_non_waivable_clause,
     validate_waiver,
 )
+from bid_agent.core.body_validity import (  # noqa: E402
+    extract_clause_block as _shared_extract_clause_block,
+    formal_body_problem as _online_formal_body_problem,
+)
+from bid_agent.core.clause_substance import (  # noqa: E402
+    CLAUSE_CODE_RE as _CLAUSE_CODE_RE,
+    CLAUSE_FILLER_RE as _CLAUSE_FILLER_RE,
+    CLAUSE_GENERIC_TERMS as _CLAUSE_GENERIC_TERMS,
+    CLAUSE_LINKABLE_METADATA_RE as _CLAUSE_LINKABLE_METADATA_RE,
+    CLAUSE_NUMERIC_RE as _CLAUSE_NUMERIC_RE,
+    CLAUSE_RESPONSE_METADATA_RE as _CLAUSE_RESPONSE_METADATA_RE,
+    NEGATIVE_EVIDENCE_RE as _NEGATIVE_EVIDENCE_RE,
+    TEMPLATE_GENERIC_ONLY_RE as _TEMPLATE_GENERIC_ONLY_RE,
+    TEMPLATE_LEAD_LABEL_RE as _TEMPLATE_LEAD_LABEL_RE,
+    TEMPLATE_PAREN_RE as _TEMPLATE_PAREN_RE,
+    TEMPLATE_QUOTED_RE as _TEMPLATE_QUOTED_RE,
+    TEMPLATE_RESPONSE_PATTERNS as _TEMPLATE_RESPONSE_PATTERNS,
+    clause_response_text as _clause_response_text,
+    clause_substance as _clause_substance,
+    response_template_only as _response_template_only,
+    strip_markdown_noise as _strip_markdown_noise,
+)
 from bid_agent.infrastructure.docx_export import inspect_docx_structure  # noqa: E402
 from bid_agent.infrastructure.docx_markdown import (  # noqa: E402
     _kept_markup_slices,
@@ -741,87 +763,6 @@ def _package_compatible(
 _EVIDENCE_BIND_RE = re.compile(r'<!--\s*evidence-bind\s+([^>]*?)-->')
 _EVIDENCE_ASSET_RE = re.compile(r'<!--\s*evidence-asset\s+([^>]*?)-->')
 _ATTR_PAIR_RE = re.compile(r'(\w+)=([^\s>]+)')
-_NEGATIVE_EVIDENCE_RE = re.compile(
-    r'未提供|未提交|未上传|未附|未取得|未获得|未检索到|未找到|未匹配|无有效|暂无|缺失|缺少|'
-    r'待补|待提供|待上传|待补充|请勿|不得使用|不可使用|不能使用|不适用|不具备|没有|不含|'
-    r'无法提供|未能提供|未盖章|未生效|无效|过期'
-)
-_CLAUSE_RESPONSE_METADATA_RE = re.compile(
-    r'^(?:[-*]\s*)?(?:\*\*)?'
-    r'(?:适用范围|要求依据|原文摘录|响应状态|响应性质|证明材料要求|可关联材料|'
-    r'附件证据|待补材料|支撑材料|评分响应|响应要点)(?:\*\*)?\s*[：:]?'
-)
-_CLAUSE_LINKABLE_METADATA_RE = re.compile(
-    r'^(?:[-*]\s*)?(?:\*\*)?(?:可关联材料|支撑材料|待补材料|附件证据)'
-)
-_CLAUSE_NUMERIC_RE = re.compile(
-    r'\d+(?:\.\d+)?\s*(?:个工作日|工作日|日历天|个月|小时|分钟|秒|天|年|%|％|万元|元|'
-    r'GHz|MHz|kHz|mm|cm|km|kg|GB|MB|TB|Kbps|Mbps|Gbps|ms|台|套|人|次|路|分|bit)'
-)
-_CLAUSE_CODE_RE = re.compile(
-    r'(?:GB|HJ|JB|YY|GA|JGJ|CJJ|ISO|IEC|IEEE|ITSS)(?:/T)?\s*\d+(?:\.\d+)*(?:[-—－]\d{4})?',
-    re.IGNORECASE,
-)
-_CLAUSE_FILLER_RE = re.compile(
-    r'^(?:必须|须|应当|应|需|需要|要求|提供|提交|出具|附|具备|具有|支持|满足|保证|确保|'
-    r'投标人|供应商|中标人|采购人|本项目|项目|的|等|并|且|在|对|与|和|及|按|按照|符合|达到|'
-    r'以上|以下|不少于|不低于|不超过|不高于|应为|须为|加盖公章的)+'
-)
-_CLAUSE_GENERIC_TERMS = {
-    '要求', '条款', '内容', '方案', '服务', '系统', '功能', '项目', '技术', '商务',
-}
-# Sentences emitted by ``evidence_section._specific_response_points`` that only
-# restate the requirement and describe generic drafting steps.  They are useful
-# writing prompts but must not be counted as substantive clause answers.
-_TEMPLATE_RESPONSE_PATTERNS = tuple(re.compile(pattern) for pattern in (
-    r'按功能点准备系统实际操作截图或演示材料',
-    r'清晰显示功能入口、操作路径与结果',
-    r'由对应模块负责人复核',
-    r'提供与所投产品名称、版本一致的知识产权证书',
-    r'核对登记号、权利人及有效状态后附扫描件',
-    r'纳入实施/运维服务方案',
-    r'明确服务流程、责任岗位、交付物与验收记录',
-    r'涉及时限或人员数量的，以招标要求及经确认的服务承诺为准',
-    r'投标报价不超过招标文件规定的最高限价/预算控制价',
-    r'按报价清单完整填报',
-    r'报价口径与费用构成以招标文件及经确认的报价文件为准',
-    r'按招标文件要求提供国家确定的认证机构出具的',
-    r'处于有效期内的[^。；;]*认证证书(?:或[^。；;]*认证证书)?',
-    r'证书所列产品型号须与所投产品一致',
-    r'按招标文件规定格式和投标平台流程编制、签章并上传',
-    r'确保签署位置、份数、附件及偏离说明完整一致',
-    r'按招标文件要求通过指定渠道查询信用记录',
-    r'如存在被列入失信名单或限制投标情形',
-    r'按招标文件规定的格式、份数和签章要求提交资格审查材料',
-    r'逐项核对证明材料的主体名称、有效期及适用范围',
-    r'金额、形式与期限提交保证金或保函并留存凭证',
-    r'具体金额、账户及退还条件以招标文件约定为准',
-    r'在实施计划中设置关键节点与延期风险控制措施',
-    r'起算日及顺延条件以招标文件及合同约定为准',
-    r'取值以招标文件要求及经确认的报价文件、服务承诺或有效证明材料为准',
-    r'逐项给出可核实响应值',
-    r'逐项对照[^。；;]*的标准要求',
-    r'对照得分条件逐项说明响应措施、实施安排和可核实依据',
-    r'按得分条件组织正文与证明材料，未取得依据前不虚构得分事实',
-    r'响应值以有效检测报告、认证证书或产品资料中的可核实数据为准',
-    r'未取得依据前不填写未经检测的数值',
-    r'围绕“?[^””。；;]{1,80}”?逐项说明实现方式、责任分工与可核实的交付成果',
-    r'确保与招标要求逐条对应',
-    r'按本条列明(?:量化约定)?[^。；;]*及招标文件规定的',
-    r'严格执行本条期限要求',
-    r'按招标文件规定的(?:金额|流程|要求|格式)',
-))
-_TEMPLATE_LEAD_LABEL_RE = re.compile(r'^[^：:]{1,32}[：:]')
-_TEMPLATE_QUOTED_RE = re.compile(r'[“”"「」『』][^“”"「」『』]{2,200}[“”"「」『』]')
-_TEMPLATE_PAREN_RE = re.compile(r'[（(][^（()）]{1,80}[)）]')
-_TEMPLATE_GENERIC_ONLY_RE = re.compile(
-    r'^(?:我方|我公司|本投标人|承诺|完全|实质|满足|响应|无偏离|偏离|如下|详见|具体|按照|按|依据|'
-    r'根据|针对|围绕|将|对|在|并|相关|对应|要求|内容|工作|服务|方案|措施|安排|说明|如实|完整|一致|'
-    r'有效|人工|确认|复核|准备|提供|提交|确保|逐项|给出|以|及|和|或|的|为|由|与|中|内|后|前|进行|'
-    r'实施|执行|编制|组织|留存|核对|核对后)+$'
-)
-
-
 def _marker_attrs(raw: str) -> dict[str, str]:
     return {
         key: value.strip('"\'')
@@ -829,10 +770,6 @@ def _marker_attrs(raw: str) -> dict[str, str]:
     }
 
 
-def _strip_markdown_noise(text: str) -> str:
-    cleaned = re.sub(r'<!--.*?-->', ' ', str(text or ''), flags=re.S)
-    cleaned = re.sub(r'[#*`>|_~\-]+', ' ', cleaned)
-    return re.sub(r'\s+', '', cleaned)
 
 
 def _clause_core_text(text: str) -> str:
@@ -843,44 +780,25 @@ def _clause_core_text(text: str) -> str:
 def _extract_clause_block(
     body: str, item: dict[str, Any],
 ) -> tuple[str, bool, bool]:
-    """Return ``(block, found, via_marker)`` for one clause inside a body.
+    """Locate a clause's block via the shared online locator (single source of truth).
 
-    Explicit ``evidence-bind`` markers win.  Legacy bodies without markers are
-    split by ``###`` headings and only the block whose heading matches this
-    clause is used; a body without any clause heading is a single-clause
-    chapter and treated as one block.  Other clauses' blocks are never shared.
+    Returns ``(block_without_heading_lines, found, via_marker)``.  Unlike the old
+    script-private splitter, nested ``#``/``##`` ancestors are never mistaken for
+    duplicate markers and offline/online block decisions cannot diverge.
     """
-    if not body:
+    requirement_id = str(item.get('id') or '') or None
+    located = _shared_extract_clause_block(
+        body,
+        requirement_id=requirement_id,
+        requirement_title=item.get('title'),
+    )
+    if not located.get('found'):
         return '', False, False
-    requirement_id = str(item.get('id') or '')
-    binds = list(_EVIDENCE_BIND_RE.finditer(body))
-    if binds:
-        matches = [m for m in binds if requirement_id and
-                   _marker_attrs(m.group(1)).get('requirement_id') == requirement_id]
-        if len(matches) != 1:
-            return '', False, False
-        tail = body[matches[0].end():]
-        next_bind = _EVIDENCE_BIND_RE.search(tail)
-        if next_bind:
-            tail = tail[:next_bind.start()]
-        return re.split(r'(?m)^#{1,3}\s+', tail, 1)[0], True, True
-
-    headings = list(re.finditer(r'(?m)^#{1,3}[ \t]+(.+)$', body))
-    if not headings:
-        return body, True, False
-    title = re.sub(r'^[★▲\s]+', '', str(item.get('title') or ''))
-    needles = {_clause_core_text(str(item.get('normalized_value') or '')),
-               _clause_core_text(title), _clause_core_text(evidence_section._short_text(title, 48))}
-    needles.discard('')
-    blocks = []
-    for index, heading in enumerate(headings):
-        label = re.sub(r'^\d+[.、．]\s+', '', heading.group(1))
-        if _clause_core_text(label) in needles:
-            end = headings[index+1].start() if index+1 < len(headings) else len(body)
-            blocks.append(body[heading.end():end])
-    if len(blocks) == 1:
-        return blocks[0], True, False
-    return '', False, False
+    text = '\n'.join(
+        line for line in str(located.get('text') or '').splitlines()
+        if not line.lstrip().startswith('#')
+    )
+    return text, True, located.get('via') == 'marker'
 
 
 def _positive_reference_lines(text: str) -> list[str]:
@@ -922,259 +840,6 @@ def _clause_link_text(block: str, item: dict[str, Any]) -> str:
             continue
         kept.append(stripped)
     return '\n'.join(kept)
-
-
-def _clause_response_text(block: str, item: dict[str, Any]) -> str:
-    """Response-only content of a clause block (metadata/restatement removed)."""
-    kept: list[str] = []
-    restatements = [
-        _strip_markdown_noise(str(item.get(key) or ''))
-        for key in ('title', 'normalized_value', 'raw_text')
-    ]
-    restatements = [text for text in restatements if len(text) >= 6]
-    for raw_line in block.splitlines():
-        stripped = raw_line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith('#') or stripped.startswith('<!--'):
-            continue
-        if _CLAUSE_RESPONSE_METADATA_RE.match(stripped):
-            continue
-        compact = _strip_markdown_noise(stripped)
-        if not compact:
-            continue
-        if any(compact == restatement or compact in restatement for restatement in restatements):
-            continue
-        kept.append(stripped)
-    return '\n'.join(kept)
-
-
-def _response_template_only(response_text: str, item: dict[str, Any]) -> bool:
-    """Whether every response line is a known boilerplate/restatement template."""
-    lines = [line.strip() for line in str(response_text or '').splitlines() if line.strip()]
-    if not lines:
-        return False
-    restatements = [
-        _strip_markdown_noise(str(item.get(key) or ''))
-        for key in ('title', 'normalized_value', 'raw_text')
-    ]
-    restatements = [text for text in restatements if len(text) >= 6]
-    meaningful = False
-    for line in lines:
-        cleaned = re.sub(r'^[-*]\s*', '', line)
-        label = _TEMPLATE_LEAD_LABEL_RE.match(cleaned)
-        if label:
-            cleaned = cleaned[label.end():]
-        cleaned = _TEMPLATE_PAREN_RE.sub('', cleaned)
-        cleaned = _TEMPLATE_QUOTED_RE.sub('', cleaned)
-        for pattern in _TEMPLATE_RESPONSE_PATTERNS:
-            cleaned = pattern.sub('', cleaned)
-        # 标点不算实质内容，避免“针对，，并。”因标点凑够长度逃过模板识别。
-        cleaned = re.sub(r'[，。；;：:、！!？?（）()“”"\'《》【】\[\]\s]+', '', cleaned)
-        compact = _strip_markdown_noise(cleaned)
-        for restatement in restatements:
-            compact = compact.replace(restatement, '')
-        if len(compact) >= 2 and not _TEMPLATE_GENERIC_ONLY_RE.match(compact):
-            meaningful = True
-            break
-    return not meaningful
-
-
-_CONDITION_FILLER_RE = re.compile(
-    r'(?:不超过|不高于|不大于|至多|最多|不低于|不小于|不少于|至少|大于|高于|超过|小于|低于|少于|'
-    r'以内|以下|以上|须|必须|应当|需要|要求|达到|承诺|保证|确保|提供|'
-    r'我方|我公司|本公司|投标人|供应商|中标人|本项目|项目|并且|同时|以及|和|与|及|且|并|对|按|按照|符合|'
-    r'时间|期限|周期|时长|能力|速率|指标|实际)+'
-)
-_OFFER_NEGATION_RE = re.compile(
-    r'无法|不能|未能|未提供|未承诺|不满足|不符合|达不到|不具备|没有|拒绝|不含|不包含|'
-    r'不可|不提供|不承诺|不支持|未达到|未满足'
-)
-_RESTATEMENT_CLAUSE_RE = re.compile(
-    r'招标(?:文件|人|要求|规定)|采购人(?:要求|规定)|评分标准(?:要求)?|用户需求'
-)
-_COMMITMENT_CLAUSE_RE = re.compile(
-    r'我方|我公司|本公司|投标人|承诺|实际|确保|保证|满足|完全响应|达到|提供'
-)
-
-
-def _split_condition_segments(text: str) -> list[str]:
-    return [
-        segment.strip()
-        for segment in re.split(
-            r'[\n。；;]+|(?<!\d)[，,]|[，,](?!\d{3}(?:\D|$))|并且|同时|以及|且',
-            str(text or ''),
-        )
-        if segment.strip()
-    ]
-
-
-def _quantity_tuple(text: str, match: re.Match, *, ignore_score_points: bool = False):
-    from decimal import Decimal
-
-    prefix = text[:match.start()].rstrip()
-    suffix = text[match.end():].lstrip()
-    number = re.match(r'\d+(?:\.\d+)?', match.group())[0]
-    unit = match.group()[len(number):].strip()
-    if ignore_score_points and unit == '分':
-        return None
-    direction = '='
-    for pattern, op in (
-        (r'不超过|不高于|不大于|至多|最多|≤|<=', '<='),
-        (r'不低于|不小于|不少于|至少|≥|>=', '>='),
-        (r'大于|高于|超过|>', '>'), (r'小于|低于|少于|<', '<'),
-    ):
-        if re.search(f'(?:{pattern})$', prefix):
-            direction = op
-            break
-    else:
-        if suffix.startswith(('内', '以内', '以下')):
-            direction = '<='
-        elif suffix.startswith('以上'):
-            direction = '>='
-    base, multiplier = {
-        '小时': ('秒', 3600), '分钟': ('秒', 60), '万元': ('元', 10000),
-        '年': ('个月', 12), '个工作日': ('工作日', 1),
-    }.get(unit, (unit, 1))
-    return base, Decimal(number) * multiplier, direction
-
-
-def _quantities(text: str, *, ignore_score_points: bool = False) -> list[tuple]:
-    cleaned = re.sub(r'(?<=\d)[,，](?=\d{3}(?:\D|$))', '', str(text or '').replace('％', '%'))
-    values = []
-    for match in _CLAUSE_NUMERIC_RE.finditer(cleaned):
-        value = _quantity_tuple(cleaned, match, ignore_score_points=ignore_score_points)
-        if value is not None:
-            values.append(value)
-    return values
-
-
-def _subject_terms(segment: str, match: re.Match) -> frozenset[str]:
-    leftover = (segment[:match.start()] + ' ' + segment[match.end():]).replace('★', ' ')
-    terms: set[str] = set()
-    for part in _CONDITION_FILLER_RE.split(leftover):
-        part = re.sub(r'^[0-9.%]+|[^0-9A-Za-z\u4e00-\u9fff]+', '', part)
-        if len(part) < 2 or part in _CLAUSE_GENERIC_TERMS:
-            continue
-        terms.add(part)
-        if len(part) >= 3:
-            for index in range(len(part) - 1):
-                gram = part[index:index + 2]
-                if gram not in _CLAUSE_GENERIC_TERMS:
-                    terms.add(gram)
-    return frozenset(terms)
-
-
-def _quantity_conditions(text: str, *, ignore_score_points: bool = False) -> list[dict[str, Any]]:
-    """Numeric conditions paired with the metric subject they constrain."""
-    cleaned = re.sub(r'(?<=\d)[,，](?=\d{3}(?:\D|$))', '', str(text or '').replace('％', '%'))
-    conditions: list[dict[str, Any]] = []
-    seen: set[tuple] = set()
-    for segment in _split_condition_segments(cleaned):
-        for match in _CLAUSE_NUMERIC_RE.finditer(segment):
-            value = _quantity_tuple(segment, match, ignore_score_points=ignore_score_points)
-            if value is None:
-                continue
-            subjects = _subject_terms(segment, match)
-            key = (*value, tuple(sorted(subjects)))
-            if key in seen:
-                continue
-            seen.add(key)
-            conditions.append({'value': value, 'subjects': subjects})
-    return conditions
-
-
-def _meets_quantity(required: tuple, offered: tuple) -> bool:
-    unit, limit, op = required
-    other, value, bound = offered
-    if unit != other:
-        return False
-    if op == '=':
-        return bound == '=' and value == limit
-    if bound != '=' and bound[0] != op[0]:
-        return False
-    if value == limit:
-        return '=' in op or op == bound
-    return value < limit if op.startswith('<') else value > limit
-
-
-def _clause_substance(
-    clause_text: str, response_text: str, *, category: str | None = None,
-) -> bool:
-    """Whether the clause's own response addresses its concrete conditions.
-
-    Numeric conditions (``2小时``/``5年``/``99.9%``) are matched one by one with
-    the metric subject they constrain (``响应≤2小时`` cannot be satisfied by a
-    ``1小时`` value that belongs to ``修复``).  Restatements of the tender text,
-    negated statements and exception clauses never count as an offered value.
-    Standard codes or distinctive subject terms are checked otherwise.  A
-    restatement-only or boilerplate block fails this check.  For scoring rules,
-    point weights (``10分``/``3分``) are excluded from numeric conditions.
-    """
-    response_compact = _strip_markdown_noise(response_text)
-    if len(response_compact) < 8:
-        return False
-    def codes(text: str) -> set[str]:
-        return {
-            re.sub(r'\s+', '', code).upper().replace('—', '-').replace('－', '-')
-            for code in _CLAUSE_CODE_RE.findall(text)
-        }
-
-    standards = codes(clause_text)
-    if standards and not standards.issubset(codes(response_text)):
-        return False
-    conditions = _quantity_conditions(
-        clause_text, ignore_score_points=(category == 'scoring'),
-    )
-    if conditions:
-        offered_clauses: list[tuple[str, list[tuple]]] = []
-        for segment in _split_condition_segments(response_text):
-            if _OFFER_NEGATION_RE.search(segment):
-                continue
-            if _RESTATEMENT_CLAUSE_RE.search(segment) and not _COMMITMENT_CLAUSE_RE.search(segment):
-                continue
-            quantities = _quantities(segment)
-            if quantities:
-                offered_clauses.append((segment, quantities))
-        if not offered_clauses:
-            return False
-        for condition in conditions:
-            subjects = condition['subjects']
-            candidates = [
-                (segment, quantities) for segment, quantities in offered_clauses
-                if subjects and any(term in segment for term in subjects)
-            ]
-            if not candidates and len(conditions) == 1:
-                # Single-condition legacy replies often state just “90分钟”.
-                candidates = offered_clauses
-            if not candidates:
-                return False
-            offered = [value for _segment, quantities in candidates for value in quantities]
-            if not any(_meets_quantity(condition['value'], value) for value in offered):
-                return False
-        return True
-    if standards:
-        return True
-    terms: list[str] = []
-    raw = re.sub(r'[★▲\s]+', ' ', str(clause_text or ''))
-    raw = re.sub(r'[，。；;：:、（）()“”"\'\-—/【】\[\]|]+', ' ', raw)
-    for token in raw.split():
-        cleaned = token
-        previous = None
-        while cleaned and previous != cleaned:
-            previous = cleaned
-            cleaned = _CLAUSE_FILLER_RE.sub('', cleaned)
-        if len(cleaned) < 2 or cleaned in _CLAUSE_GENERIC_TERMS or cleaned in terms:
-            continue
-        terms.append(cleaned)
-    terms.sort(key=len, reverse=True)
-    for term in terms[:3]:
-        if term in response_compact:
-            return True
-        probe = term[:8]
-        if len(probe) >= 4 and probe in response_compact:
-            return True
-    return False
 
 
 def _parse_iso_timestamp(value: Any) -> datetime.datetime | None:
@@ -1280,6 +945,18 @@ def evaluate_clause_evidence(
     )
     is_formal = status in FORMAL_RESPONSE_STATUSES
     clause_responded = is_formal and not text_missing
+    online_problem = _online_formal_body_problem(
+        body,
+        requirement_id=str(item.get('id') or '') or None,
+        requirement_title=item.get('title'),
+        requirement_text=' '.join(filter(None, [
+            str(item.get('normalized_value') or item.get('value') or '').strip(),
+            str(item.get('raw_text') or '').strip(),
+        ])),
+        category=item.get('category'),
+        clause_required=item.get('category') != 'scoring',
+    )
+    online_formal_ok = bool(is_formal and not text_missing and online_problem is None)
 
     specs = required_materials_for_text(clause_text)
     required = [spec['label'] for spec in specs]
@@ -1292,6 +969,8 @@ def evaluate_clause_evidence(
         'clause_response_present': clause_response_present,
         'clause_template_only': clause_template_only,
         'clause_substantive': clause_substantive,
+        'online_formal_problem': online_problem,
+        'online_formal_ok': online_formal_ok,
         'clause_responded': clause_responded,
         'evidence_linked': False,
         'evidence_valid': False,

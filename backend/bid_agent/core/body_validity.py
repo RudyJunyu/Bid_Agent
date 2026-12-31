@@ -113,9 +113,13 @@ def has_unresolved_placeholder(body: Any) -> bool:
 
 
 def _normalize_title(title: Any) -> str:
-    text = _strip_comments_for_check(str(title or ''))
-    text = _TITLE_MARKER_RE.sub('', text)
-    text = _TITLE_NUMBER_RE.sub('', text)
+    text = _strip_comments_for_check(str(title or '')).strip()
+    # Strip leading numbering and ★/▲ markers in any order (e.g. "1. ★ 标题").
+    previous = None
+    while text and previous != text:
+        previous = text
+        text = _TITLE_NUMBER_RE.sub('', text).strip()
+        text = _TITLE_MARKER_RE.sub('', text).strip()
     text = re.sub(r'[\s*_`#:：,，。；;、()（）\[\]【】"“”\'‘’…]+', '', text)
     return text
 
@@ -134,52 +138,58 @@ def _marker_requirement_ids(text: str) -> list[str]:
 
 
 def _split_heading_blocks(body: str) -> list[dict]:
-    """Split markdown into heading-owned blocks (deeper headings stay nested)."""
-    lines = body.splitlines()
-    blocks: list[dict] = []
-    current: dict | None = None
+    """Split markdown into heading-owned blocks with exact sibling boundaries.
+
+    ``text`` is the contiguous slice from this heading up to (but excluding) the
+    next heading of the same or a shallower level, so a clause keeps its own
+    deeper sub-headings without absorbing following ``##`` sections.  It never
+    includes ancestor headings, which previously made every marker under
+    ``#``/``##`` appear in multiple ancestor blocks at once.
+    """
+    lines = body.splitlines(keepends=True)
+    offsets: list[int] = []
+    pos = 0
     for line in lines:
+        offsets.append(pos)
+        pos += len(line)
+    total_len = len(body)
+    headings: list[tuple[int, int, str]] = []  # (line_index, level, title)
+    for idx, line in enumerate(lines):
         match = _HEADING_RE.match(line)
         if match:
-            level = len(match.group(1))
-            while current is not None and current['level'] >= level:
-                current = current.get('parent')
-            block = {
-                'level': level,
-                'title': match.group(2),
-                'lines': [line],
-                'parent': current,
-            }
-            blocks.append(block)
-            current = block
-        elif current is not None:
-            current['lines'].append(line)
-    for index, block in enumerate(blocks):
-        nested: list[str] = []
-        # Attach nested deeper blocks so a clause block keeps its sub-headings.
-        for later in blocks[index + 1:]:
-            node = later
-            is_child = False
-            while node.get('parent') is not None:
-                node = node['parent']
-                if node is block:
-                    is_child = True
-                    break
-            if not is_child:
+            headings.append((idx, len(match.group(1)), match.group(2)))
+
+    blocks: list[dict] = []
+    for h_index, (line_idx, level, title) in enumerate(headings):
+        start = offsets[line_idx]
+        body_start = offsets[line_idx] + len(lines[line_idx])
+        end = total_len
+        for later_idx, later_level, _later_title in headings[h_index + 1:]:
+            if later_level <= level:
+                end = offsets[later_idx]
                 break
-            nested.extend(later['lines'])
-        block['text'] = '\n'.join(block['lines'] + nested)
+        blocks.append({
+            'level': level,
+            'title': title,
+            'start': start,
+            'body_start': body_start,
+            'end': end,
+            'text': body[body_start:end],
+        })
     return blocks
 
 
 def _match_heading_titles(blocks: list[dict], requirement_title: str | None) -> list[dict]:
     target = _normalize_title(requirement_title)
-    if len(target) < 4:
+    if len(target) < 2:
         return []
     hits: list[dict] = []
     for block in blocks:
         candidate = _normalize_title(block.get('title'))
-        if len(candidate) < 4:
+        if len(candidate) < 2:
+            continue
+        if target == candidate:
+            hits.append(block)
             continue
         shorter, longer = sorted((target, candidate), key=len)
         # Generated headings truncate long clause titles with an ellipsis;
@@ -187,7 +197,31 @@ def _match_heading_titles(blocks: list[dict], requirement_title: str | None) -> 
         if len(shorter) >= 4 and (longer.startswith(shorter[: max(4, len(shorter) - 1)])
                                   or shorter[:16] == longer[:16]):
             hits.append(block)
-    return hits
+    if not hits:
+        return []
+    # A parent heading containing the clause name must not compete with the
+    # deeper per-clause heading; keep only innermost-level matches.
+    deepest = max(block['level'] for block in hits)
+    return [block for block in hits if block['level'] == deepest]
+
+
+def _bind_occurrences(body: str, requirement_id: str) -> list[tuple[int, int]]:
+    occurrences: list[tuple[int, int]] = []
+    for match in _BIND_MARKER_RE.finditer(body):
+        for attr in _ATTR_RE.finditer(match.group(1) or ''):
+            value = attr.group(2).strip('\'"')
+            if attr.group(1) == 'requirement_id' and value == requirement_id:
+                occurrences.append((match.start(), match.end()))
+                break
+    return occurrences
+
+
+def is_mandatory_marker_text(*values: Any) -> bool:
+    """Whether title/value/raw text carries ★/▲ or an explicit substantive marker."""
+    joined = ' '.join(str(value or '') for value in values)
+    if '★' in joined or '▲' in joined:
+        return True
+    return bool(re.search(r'实质性(?:要求|条款)\s*[：:]', joined))
 
 
 def extract_clause_block(
@@ -208,11 +242,7 @@ def extract_clause_block(
         return {'found': False, 'via': None, 'text': '', 'structured': False}
     marker_ids = _marker_requirement_ids(raw)
     blocks = _split_heading_blocks(raw)
-    heading_hits: list[dict] = []
-    if not requirement_id and requirement_title:
-        heading_hits = _match_heading_titles(blocks, requirement_title)
-    elif requirement_title:
-        heading_hits = _match_heading_titles(blocks, requirement_title)
+    heading_hits = _match_heading_titles(blocks, requirement_title) if requirement_title else []
     structured = bool(marker_ids) or any(
         _CLAUSE_STYLE_HEADING_RE.match(str(block.get('title') or ''))
         or '★' in str(block.get('title') or '')
@@ -221,24 +251,43 @@ def extract_clause_block(
     )
 
     if requirement_id:
-        hit_blocks = [
-            block for block in blocks
-            if requirement_id in _marker_requirement_ids(block.get('text') or '')
-        ]
-        if len(hit_blocks) == 1:
+        occurrences = _bind_occurrences(raw, requirement_id)
+        if len(occurrences) > 1:
+            return {'found': False, 'via': 'ambiguous_marker', 'text': '', 'structured': True}
+        if len(occurrences) == 1:
+            m_start, m_end = occurrences[0]
+            # Innermost heading whose span contains the marker owns the clause.
+            owners = [
+                block for block in blocks
+                if block['body_start'] <= m_start and m_end <= block['end']
+            ]
+            if owners:
+                owner = max(owners, key=lambda b: (b['level'], b['start']))
+                return {
+                    'found': True,
+                    'via': 'marker',
+                    'text': owner['text'],
+                    'structured': True,
+                }
+            # Marker outside any heading: delimit by next marker or heading.
+            next_stop = len(raw)
+            next_marker = _BIND_MARKER_RE.search(raw, m_end)
+            if next_marker:
+                next_stop = min(next_stop, next_marker.start())
+            heading_match = re.compile(r'(?m)^\s{0,3}#{1,6}\s+').search(raw, m_end)
+            if heading_match:
+                next_stop = min(next_stop, heading_match.start())
             return {
                 'found': True,
                 'via': 'marker',
-                'text': hit_blocks[0].get('text') or '',
+                'text': raw[m_end:next_stop],
                 'structured': True,
             }
-        if len(hit_blocks) > 1:
-            return {'found': False, 'via': 'ambiguous_marker', 'text': '', 'structured': True}
         if marker_ids:
             # Chapter uses explicit markers but none belongs to this clause.
             return {'found': False, 'via': None, 'text': '', 'structured': True}
 
-    if heading_hits and len(heading_hits) == 1:
+    if len(heading_hits) == 1:
         return {
             'found': True,
             'via': 'heading',
@@ -258,8 +307,16 @@ def clause_response_problem(
     *,
     requirement_id: str | None = None,
     requirement_title: str | None = None,
+    requirement_text: str | None = None,
+    category: str | None = None,
 ) -> str | None:
     """Return a stable problem code for a clause's own response block, or None."""
+    from bid_agent.core.clause_substance import (
+        clause_response_text,
+        clause_substance,
+        response_template_only,
+    )
+
     raw = str(body or '')
     if not raw.strip():
         return 'missing_body'
@@ -279,6 +336,23 @@ def clause_response_problem(
         return 'placeholder_clause_block' if block['via'] != 'whole_body' else 'placeholder_body'
     if has_unresolved_placeholder(text):
         return 'pending_placeholder'
+    clause_source = str(requirement_text or '').strip()
+    is_star = category != 'scoring' and is_mandatory_marker_text(
+        requirement_title, requirement_text,
+    )
+    if is_star and (requirement_title or clause_source):
+        item_view = {
+            'title': requirement_title or '',
+            'normalized_value': clause_source,
+            'raw_text': clause_source,
+        }
+        response_text = clause_response_text(text, item_view)
+        clause_text = f'{requirement_title or ""} {clause_source}'.strip()
+        if (
+            response_template_only(response_text, item_view)
+            or not clause_substance(clause_text, response_text, category=category)
+        ):
+            return 'non_substantive_clause'
     return None
 
 
@@ -287,6 +361,8 @@ def formal_body_problem(
     *,
     requirement_id: str | None = None,
     requirement_title: str | None = None,
+    requirement_text: str | None = None,
+    category: str | None = None,
     clause_required: bool = True,
 ) -> str | None:
     """Strict gate used for formal ``responded`` rows and review approvals."""
@@ -303,6 +379,8 @@ def formal_body_problem(
         raw,
         requirement_id=requirement_id,
         requirement_title=requirement_title,
+        requirement_text=requirement_text,
+        category=category,
     )
 
 
@@ -314,6 +392,7 @@ FORMAL_BODY_PROBLEM_LABELS: dict[str, str] = {
     'missing_clause_block': '未找到本条要求自身的响应区块',
     'placeholder_clause_block': '本条响应区块仅为占位内容',
     'ambiguous_clause_block': '本条响应区块定位不唯一',
+    'non_substantive_clause': '本条响应仍为通用写作提示、复述要求或未针对本条给出具体承诺值',
 }
 
 

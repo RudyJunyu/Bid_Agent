@@ -78,3 +78,24 @@ def resolve_llm_selection(
     base_url = resolve_llm_base_url(vendor)
 
     return resolved_model, base_url
+
+
+def infer_llm_vendor(base_url: str | None = None) -> str | None:
+    """Infer vendor key from explicit base_url or the configured ``LLM_BASE_URL``."""
+    url = str(base_url if base_url is not None else os.getenv('LLM_BASE_URL', '')).lower()
+    if 'siliconflow' in url:
+        return 'siliconflow'
+    if 'deepseek.com' in url:
+        return 'deepseek'
+    return None
+
+
+def default_llm_choice() -> tuple[str | None, str]:
+    """Return ``(vendor_or_None, display_or_model_id)`` from environment config."""
+    vendor = infer_llm_vendor()
+    model = (
+        os.getenv('LLM_MODEL_ID')
+        or os.getenv('LLM_MODEL_DISPLAY_NAME')
+        or 'DeepSeek V4.1 Flash'
+    )
+    return vendor, model

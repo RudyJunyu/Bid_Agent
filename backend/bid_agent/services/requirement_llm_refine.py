@@ -6,7 +6,7 @@ import os
 import re
 from typing import Any
 
-from bid_agent.core.model_config import resolve_llm_selection
+from bid_agent.core.model_config import infer_llm_vendor, resolve_llm_base_url, resolve_llm_selection
 from bid_agent.infrastructure.llm_client import LLM_Invoke
 from bid_agent.parsing.document_parser import BidDocumentSection
 from bid_agent.repositories.platform import new_id, now
@@ -86,14 +86,30 @@ def build_requirement_llm(
     vendor: str | None = None,
     model_name: str | None = None,
 ) -> LLM_Invoke:
-    vendor_name = vendor or 'deepseek'
-    display_or_id = model_name or os.getenv('LLM_MODEL_DISPLAY_NAME') or os.getenv('LLM_MODEL_ID') or 'DeepSeek V4.1 Flash'
-    try:
-        resolved_model, base_url = resolve_llm_selection(vendor_name, display_or_id)
-    except ValueError:
-        # Allow raw provider model ids already stored in env.
+    inferred_vendor = infer_llm_vendor()
+    vendor_name = vendor or inferred_vendor
+    display_or_id = (
+        model_name
+        or os.getenv('LLM_MODEL_ID')
+        or os.getenv('LLM_MODEL_DISPLAY_NAME')
+        or 'DeepSeek V4.1 Flash'
+    )
+    if vendor_name:
+        base_url_fallback = (
+            os.getenv('LLM_BASE_URL')
+            if not vendor and os.getenv('LLM_BASE_URL')
+            else resolve_llm_base_url(vendor_name)
+        )
+        try:
+            resolved_model, base_url = resolve_llm_selection(vendor_name, display_or_id)
+        except ValueError:
+            # Allow raw provider model ids (or custom LLM_BASE_URL gateway) not in preset list.
+            resolved_model = display_or_id
+            base_url = base_url_fallback
+    else:
+        # Custom OpenAI-compatible endpoint in LLM_BASE_URL: honour it directly.
         resolved_model = display_or_id
-        base_url = os.getenv('LLM_BASE_URL') or resolve_llm_selection('siliconflow', 'DeepSeek V4.1 Flash')[1]
+        base_url = os.getenv('LLM_BASE_URL') or ''
     return LLM_Invoke(
         model=resolved_model,
         base_url=base_url,

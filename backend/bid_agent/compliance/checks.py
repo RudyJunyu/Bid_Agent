@@ -245,6 +245,17 @@ def response_matrix_check(ctx: CheckContext) -> list[CheckFinding]:
         star = is_star_requirement(item_view_from_row(row))
         if not row.get('is_mandatory') and not star:
             continue
+        if status == 'responded' and row.get('formal_body_problem'):
+            from bid_agent.core.body_validity import formal_body_problem_label
+            findings.append(CheckFinding(
+                check_name='response_matrix',
+                severity='critical' if star else 'high',
+                title=f'正式响应正文未通过校验：{title}',
+                detail=formal_body_problem_label(row.get('formal_body_problem')),
+                requirement_item_id=row.get('requirement_item_id'),
+                section_key=row.get('section_key'),
+            ))
+            continue
         if status in {'responded', 'drafted'} and not (
             star and star_response_pending(row)
         ):

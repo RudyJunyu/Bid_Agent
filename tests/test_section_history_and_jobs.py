@@ -213,11 +213,11 @@ def test_restore_version_creates_new_version_and_revokes_approval(client):
     section = _section(bid, 'technical')
     first = client.patch(
         f'/v1/bid-sections/{section["id"]}',
-        json={'body_markdown': '旧稿：技术方案完整性响应。【历史原文】'},
+        json={'body_markdown': '旧稿：技术方案完整性响应。【历史原文】我方承诺故障响应时间不超过2小时，提供7×24小时值守。'},
     ).json()
     second = client.patch(
         f'/v1/bid-sections/{section["id"]}',
-        json={'body_markdown': '新稿：技术方案完整性响应，增加值班安排。【当前原文】'},
+        json={'body_markdown': '新稿：技术方案完整性响应，增加值班安排。【当前原文】我方承诺故障响应时间不超过2小时。'},
     ).json()
     assert second['version'] == 2
 
@@ -231,7 +231,7 @@ def test_restore_version_creates_new_version_and_revokes_approval(client):
     assert payload['restored'] is True
     assert payload['version'] == 3
     assert payload['restored_from_version_id'] == first['section_version_id']
-    assert payload['section']['body_markdown'] == '旧稿：技术方案完整性响应。【历史原文】'
+    assert payload['section']['body_markdown'] == '旧稿：技术方案完整性响应。【历史原文】我方承诺故障响应时间不超过2小时，提供7×24小时值守。'
     assert payload['approvals_revoked'] == 1
     assert payload['check_reopened'] is True
 
@@ -1376,11 +1376,11 @@ def test_export_uses_current_section_body_not_history(client):
     technical = _section(bid, 'technical')
     first = client.patch(
         f'/v1/bid-sections/{technical["id"]}',
-        json={'body_markdown': '历史快照正文：【旧稿不应导出】', 'mark_generate_gate': True},
+        json={'body_markdown': '历史快照正文：【旧稿不应导出】我方承诺故障响应时间不超过2小时。', 'mark_generate_gate': True},
     ).json()
     second = client.patch(
         f'/v1/bid-sections/{technical["id"]}',
-        json={'body_markdown': '当前正文：【最新稿应导出】', 'mark_generate_gate': True},
+        json={'body_markdown': '当前正文：【最新稿应导出】我方承诺故障响应时间不超过2小时。', 'mark_generate_gate': True},
     ).json()
     assert first['version'] == 1 and second['version'] == 2
 

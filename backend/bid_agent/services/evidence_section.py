@@ -175,6 +175,88 @@ def _has_effective_content(body: str) -> bool:
     return has_substantive_content(cleaned_markup)
 
 
+def _append_clause_binding_block(
+    lines: list[str],
+    *,
+    index: int,
+    item: dict,
+    body_text: str,
+) -> None:
+    raw_title = str(item.get('title') or '要求').strip()
+    marker_char = '★' if ('★' in raw_title) else ('▲' if '▲' in raw_title else '')
+    display_title = _short_text(re.sub(r'^[★▲\s]+', '', raw_title) or raw_title, 48)
+    req_id = str(item.get('id') or '').strip()
+    lines.extend([
+        f'### {index}. {marker_char + " " if marker_char else ""}{display_title}',
+        '',
+    ])
+    bind = _evidence_bind_marker(item)
+    if bind:
+        lines.extend([bind, ''])
+    content = (body_text or '').strip()
+    lines.append(content or '【待补充】请在此补充本条针对招标要求的具体响应。')
+    lines.append('')
+
+
+def _preserve_clause_bindings(cleaned: str, evidence: dict) -> str:
+    """Ensure every clause keeps a unique ``evidence-bind`` block after LLM rewrite.
+
+    The model is free to rewrite prose, but internal bind markers are managed by
+    the application rather than trusted to model output (and stripped by strict
+    comment cleanup).  Markers are placed under matching headings in the model
+    output when unambiguous, or appended as explicit placeholder blocks so no
+    requirement silently disappears or shares another clause's prose.
+    """
+    from bid_agent.core.body_validity import _match_heading_titles, _split_heading_blocks
+
+    items = [
+        item for item in (evidence.get('items') or [])
+        if str(item.get('id') or '').strip()
+        and (
+            item.get('is_clause')
+            or item.get('category') == 'scoring'
+            or str(item.get('title') or '').lstrip().startswith(('★', '▲'))
+        )
+    ]
+    if not items:
+        return cleaned
+
+    lines = cleaned.splitlines()
+    claimed: set[int] = set()
+    fallback_blocks: list[tuple[int, dict, str]] = []
+
+    # Pre-compute heading blocks on current lines each time (insertions shift lines,
+    # so we rebuild block positions from the updated list).
+    for index, item in enumerate(items, start=1):
+        joined = '\n'.join(lines)
+        blocks = _split_heading_blocks(joined)
+        hits = _match_heading_titles(blocks, str(item.get('title') or ''))
+        # Filter out headings already claimed by another clause.
+        available = []
+        for block in hits:
+            start_idx = joined[:block['body_start']].count('\n')
+            if start_idx not in claimed:
+                available.append((start_idx, block))
+        if len(available) == 1:
+            start_idx = available[0][0]
+            claimed.add(start_idx)
+            bind = _evidence_bind_marker(item)
+            insert_at = start_idx + 1
+            if insert_at < len(lines) and not lines[insert_at].strip():
+                lines.insert(insert_at, bind)
+            else:
+                lines[insert_at:insert_at] = ['', bind]
+            continue
+        fallback_blocks.append((index, item, ''))
+
+    if fallback_blocks:
+        if lines and lines[-1].strip():
+            lines.append('')
+        for index, item, body_text in fallback_blocks:
+            _append_clause_binding_block(lines, index=index, item=item, body_text=body_text)
+    return '\n'.join(lines).strip()
+
+
 def draft_section_with_llm(title: str, evidence: dict, llm) -> str:
     base = _compose_markdown(title=title, evidence=evidence)
     messages = [
@@ -189,6 +271,9 @@ def draft_section_with_llm(title: str, evidence: dict, llm) -> str:
                 '不要另列通用“待补充清单”，不要为凑数量生成空白表格行，不要复述输入中的说明性段落。'
                 '不得新增材料中没有的量化承诺或指标（如小时数、响应时限、年份、百分比、金额）；'
                 '需要承诺时沿用材料原文口径，材料没有时限要求时不要自行编造具体数值。'
+                '请保留每个逐条响应的“### 序号. 标题”小节标题，不要合并或删减这些小节标题，'
+                '并在每个小节下直接写针对该条的具体响应正文，不要写“逐项给出响应值”等写作提示；'
+                'HTML 注释形式的内部标记无需保留，系统会自动重新绑定。'
                 '输出 Markdown，不要代码围栏。'
             ),
         },
@@ -197,12 +282,12 @@ def draft_section_with_llm(title: str, evidence: dict, llm) -> str:
     raw = llm.think(messages, temperature=0, stream=False)
     cleaned = clean_internal_markup_strict(str(raw or ''))
     cleaned = scrub_unsupported_facts(cleaned, base)
-    if not _has_effective_content(cleaned):
+    if not _has_effective_content(cleaned) or find_internal_markup_tokens(cleaned):
         raise ValueError(
             '模型返回空内容或无效正文（仅空白、Markdown 标记、标题或占位符），'
             '已拒绝写入并保留原有章节正文'
         )
-    return cleaned
+    return _preserve_clause_bindings(cleaned, evidence)
 
 
 def generate_from_evidence(
@@ -515,7 +600,7 @@ def compose_section_body(title: str, evidence: dict, *, use_llm: bool = False) -
         if not llm_configured():
             raise ValueError('未配置 LLM_API_KEY，无法用模型成章')
         try:
-            llm = build_requirement_llm(vendor='siliconflow', model_name='DeepSeek V4.1 Flash')
+            llm = build_requirement_llm()
             body = draft_section_with_llm(title, evidence, llm)
         except ValueError:
             raise

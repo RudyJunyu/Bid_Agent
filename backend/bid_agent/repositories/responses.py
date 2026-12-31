@@ -135,10 +135,18 @@ def _section_body_has_content(body: Any) -> bool:
 def _apply_body_validity(item: dict, body: Any) -> dict:
     item['section_has_body'] = _section_body_has_content(body)
     if item.get('section_id'):
+        requirement_text = ' '.join(dict.fromkeys(
+            str(value).strip()
+            for value in (item.get('requirement_value'), item.get('requirement_raw_text'))
+            if value and str(value).strip()
+        )) or None
         item['formal_body_problem'] = formal_body_problem(
             body,
             requirement_id=item.get('requirement_item_id'),
             requirement_title=item.get('requirement_title'),
+            requirement_text=requirement_text,
+            category=item.get('requirement_category'),
+            clause_required=item.get('requirement_category') != 'scoring',
         )
     elif str(item.get('response_status') or '') == 'responded':
         item['formal_body_problem'] = 'missing_section'
@@ -931,6 +939,12 @@ def update_response(
                 next_section_body,
                 requirement_id=row['requirement_item_id'],
                 requirement_title=row.get('requirement_title'),
+                requirement_text=' '.join(filter(None, [
+                    str(row.get('requirement_value') or '').strip(),
+                    str(row.get('requirement_raw_text') or '').strip(),
+                ])),
+                category=row.get('requirement_category'),
+                clause_required=row.get('requirement_category') != 'scoring',
             )
             if problem:
                 from bid_agent.core.body_validity import formal_body_problem_label

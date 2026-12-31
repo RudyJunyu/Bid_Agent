@@ -526,7 +526,7 @@ def test_reextract_after_hybrid_and_mixed_conflict_keeps_matrix_rows_stable(clie
     ]
     assert len(first_rows) == 5
 
-    human_item = clauses[0]
+    human_item = next(item for item in clauses if '原厂授权书' in item['title'])
     reviewed = client.post(
         f'/v1/requirements/{human_item["id"]}/review',
         json={'review_status': 'confirmed'},
@@ -540,7 +540,7 @@ def test_reextract_after_hybrid_and_mixed_conflict_keeps_matrix_rows_stable(clie
     )
     saved_body = client.patch(
         f'/v1/bid-sections/{human_section_id}',
-        json={'body_markdown': '我方已按条款要求提交完整响应措施与证明材料，供人工复核。'},
+        json={'body_markdown': '我方郑重承诺：中标后合同签订前提供制造商出具的原厂授权书原件扫描件并加盖公章。'},
     )
     assert saved_body.status_code == 200, saved_body.text
     responded = client.patch(

@@ -42,6 +42,10 @@ _BULLET_RE = re.compile(r'^(\s*)[-*+•]\s+(.*)$')
 _ORDERED_RE = re.compile(r'^(\s*)(\d+)[.)]\s+(.*)$')
 _HR_RE = re.compile(r'^\s*([-*_])(\s*\1){2,}\s*$')
 _SEP_RE = re.compile(r'^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$')
+_DASH_CELL_RE = re.compile(r'\s*:?-{2,}:?\s*')
+_PIPE_GAP_RE = re.compile(r'(?:\s*\|){2,}')
+_PAGE_FOOTER_RE = re.compile(r'《[^》\n]{1,40}》\s*第\s*\d+\s*页\s*共\s*\d+\s*页')
+_CHAPTER_PART_HEADING_RE = re.compile(r'^第[0-9一二三四五六七八九十百]+(?:章|部分|节)[ \t\u3000]+(\S.*)$')
 
 
 def _is_truncated_marker_span(value: str, match: re.Match[str], close: int) -> bool:
@@ -352,6 +356,172 @@ def _is_table_start(lines: list[str], index: int) -> bool:
     return '|' in header and bool(_SEP_RE.match(separator))
 
 
+
+def _clean_page_footer(text: str) -> str:
+    return _PAGE_FOOTER_RE.sub(' ', text or '')
+
+
+def _clean_pipes_to_text(text: str) -> str:
+    """Turn flattened pipe fragments without a valid table into readable prose."""
+    value = _clean_page_footer(text or '')
+    value = re.sub(r'\|\s*:?-{2,}:?\s*(?=\|)', '|', value)
+    value = _PIPE_GAP_RE.sub(' ', value)
+    value = value.replace('|', '　')
+    value = re.sub(r'(?<![\d.])-{3,}(?![\d])', ' ', value)
+    value = re.sub(r'[ \t\u3000]{2,}', ' ', value)
+    return value.strip(' ；;，,|')
+
+
+def _expand_single_flat_pipe_line(line: str) -> list[str]:
+    """Recover a native markdown table from a PDF-flatted pipe line.
+
+    MinerU/PDF extraction often flattens an entire table onto one prose line:
+    ``prose | H1 | H2 | | --- | --- | | r1c1 | r1c2 | | | r2c1 ...``.  Detect the
+    inline ``---`` separator run, recover ``K`` header cells and stride-based rows
+    (separated by ``| |`` / merged empty cells), and emit canonical multi-line
+    markdown so ``_is_table_start`` renders a real Word table.  Unreliable table
+    headers or very wide fragments degrade to pipe-free text lines instead of raw
+    pipe paragraphs.
+    """
+    if '|' not in line:
+        return [line]
+    cleaned = _clean_page_footer(line)
+    tokens = cleaned.split('|')
+    dash_run = None
+    idx = 0
+    while idx < len(tokens):
+        if _DASH_CELL_RE.fullmatch(tokens[idx] or ''):
+            start = idx
+            while idx < len(tokens) and _DASH_CELL_RE.fullmatch(tokens[idx] or ''):
+                idx += 1
+            if idx - start >= 2:
+                dash_run = (start, idx)
+                break
+        else:
+            idx += 1
+    if dash_run is None:
+        prose_only = _clean_pipes_to_text(cleaned)
+        return [prose_only] if prose_only else []
+
+    s0, e0 = dash_run
+    col_count = e0 - s0
+    he = s0
+    while he > 0 and not tokens[he - 1].strip():
+        he -= 1
+    hs = max(0, he - col_count)
+    header = [' '.join(tokens[k].split()) for k in range(hs, he)]
+    while len(header) < col_count:
+        header.insert(0, '')
+    prose = _clean_pipes_to_text('|'.join(tokens[:hs])) if hs > 0 else ''
+
+    non_empty_header = sum(1 for c in header if c)
+    max_header_len = max((len(c) for c in header), default=0)
+    header_ok = non_empty_header >= 2 and max_header_len <= 40
+
+    pos = e0
+    if pos < len(tokens) and not tokens[pos].strip():
+        pos += 1
+    rows: list[list[str]] = []
+    tail_parts: list[str] = []
+    while pos < len(tokens):
+        chunk = tokens[pos:pos + col_count]
+        if len(chunk) < col_count:
+            tail = _clean_pipes_to_text(' '.join(chunk))
+            if tail:
+                tail_parts.append(tail)
+            break
+        clean_row: list[str] = []
+        for cell in chunk:
+            c = ' '.join(_clean_page_footer(cell).split())
+            if _DASH_CELL_RE.fullmatch(c):
+                c = ''
+            clean_row.append(c.replace('|', '／'))
+        non_empty = sum(1 for c in clean_row if c)
+        if non_empty:
+            rows.append(clean_row)
+        pos += col_count
+        if pos < len(tokens) and not tokens[pos].strip():
+            pos += 1
+
+    if not rows:
+        fallback = _clean_pipes_to_text(cleaned)
+        return [fallback] if fallback else []
+
+    dedup_rows: list[list[str]] = []
+    for row in rows:
+        if row == header and dedup_rows:
+            continue
+        dedup_rows.append(row)
+
+    # Strip repeated header rows inside body (cross-page PDF table headers).
+    header_key = tuple(header)
+    body_rows = [r for i, r in enumerate(dedup_rows) if not (i > 0 and tuple(r) == header_key)]
+    if not body_rows:
+        body_rows = dedup_rows[:1]
+
+    out: list[str] = []
+    if prose and len(prose) >= 2:
+        out.extend([prose, ''])
+
+    use_native_table = (
+        header_ok
+        and 2 <= col_count <= 8
+        and sum(sum(1 for c in r if c) for r in body_rows) >= max(2, len(body_rows))
+    )
+    if use_native_table:
+        out.append('| ' + ' | '.join(c or '' for c in header) + ' |')
+        out.append('| ' + ' | '.join(['---'] * col_count) + ' |')
+        for row in body_rows:
+            out.append('| ' + ' | '.join(row) + ' |')
+        out.append('')
+    else:
+        for row in body_rows:
+            text_line = '　'.join(c for c in row if c).strip()
+            if text_line:
+                out.extend([text_line, ''])
+
+    for extra in tail_parts:
+        if extra:
+            out.extend([extra, ''])
+    if not out:
+        fallback = _clean_pipes_to_text(cleaned)
+        return [fallback] if fallback else []
+    return out
+
+
+def _expand_flattened_pipe_lines(lines: list[str]) -> list[str]:
+    """Pre-process flattened pipe tables while leaving normal tables/fences intact."""
+    out: list[str] = []
+    i = 0
+    total = len(lines)
+    while i < total:
+        line = lines[i]
+        stripped = line.strip()
+        if stripped.startswith(('```', '~~~')):
+            fence = stripped[:3]
+            out.append(line)
+            i += 1
+            while i < total:
+                out.append(lines[i])
+                done = lines[i].strip().startswith(fence)
+                i += 1
+                if done:
+                    break
+            continue
+        if _is_table_start(lines, i):
+            j = i + 2
+            while j < total and lines[j].strip() and '|' in lines[j]:
+                j += 1
+            out.extend(lines[i:j])
+            i = j
+            continue
+        if '|' in line:
+            out.extend(_expand_single_flat_pipe_line(line))
+        else:
+            out.append(line)
+        i += 1
+    return out
+
 def _list_style(base: str, indent: int) -> str:
     level = min(3, max(1, indent // 2 + 1))
     return base if level == 1 else f'{base} {level}'
@@ -447,7 +617,7 @@ def _dotted_heading_number_is_protected(number: str, space: str, rest: str) -> b
     return False
 
 
-def _clean_heading_title(title: str) -> str:
+def _clean_heading_title_once(title: str) -> str:
     """Remove hand-written numbering now that Word supplies heading numbers.
 
     Technical values (``2.4GHz 无线通信`` / ``3.3 V 电源`` / ``1.5 MPa 设计压力``)
@@ -459,6 +629,9 @@ def _clean_heading_title(title: str) -> str:
     stripped = raw.strip()
     if not stripped:
         return raw
+    part = _CHAPTER_PART_HEADING_RE.match(stripped)
+    if part:
+        return _clean_heading_title_once(part.group(1).strip()) or raw
     cn_cleaned = _MANUAL_CN_HEADING_PREFIX_RE.sub('', stripped, count=1).strip()
     if cn_cleaned != stripped:
         return cn_cleaned or stripped
@@ -483,11 +656,35 @@ def _clean_heading_title(title: str) -> str:
     return raw
 
 
+_LEADING_LABEL_PREFIX_RE = re.compile(r'^专项响应[：:]\s*')
+
+
+def _clean_heading_title(title: str) -> str:
+    """Strip stacked manual numbering prefixes and trailing colons until stable.
+
+    Clause composers often prepend their own sequence number onto a source title
+    that already carries one (``1. 3.4 详细评审`` or ``专项响应：9.网上电子交易提示：``).
+    Peeling one prefix per pass (max 5) removes all stacked numbering while unit
+    and date protections in ``_clean_heading_title_once`` leave values unchanged.
+    """
+    raw = str(title or '')
+    current = raw
+    for _ in range(5):
+        without_label = _LEADING_LABEL_PREFIX_RE.sub('', current).strip()
+        nxt = _clean_heading_title_once(without_label)
+        trimmed = (nxt or '').rstrip('：:').strip() or (nxt or '')
+        if not trimmed or trimmed == current:
+            break
+        current = trimmed
+    return current or raw
+
+
 def render_markdown_body(
     doc,
     markdown: str | None,
     *,
     section_title: str | None = None,
+    base_heading_level: int | None = None,
 ) -> int:
     """Render a section body into *doc* and return paragraphs added.
 
@@ -500,7 +697,7 @@ def render_markdown_body(
         raise ValueError(
             f'正文包含未清理的内部标记（{", ".join(sorted(set(residue)))}），已阻断导出'
         )
-    lines = text.splitlines()
+    lines = _expand_flattened_pipe_lines(text.splitlines())
     paragraphs_added = 0
     i = 0
     in_fence = False
@@ -560,22 +757,36 @@ def render_markdown_body(
             flush_plain()
             level = min(6, len(heading.group(1)))
             title = inline_plain_text(heading.group(2))
+            cleaned_title = _clean_heading_title(title)
+            plain_sec = (
+                _clean_heading_title(inline_plain_text(section_title))
+                if section_title else ''
+            )
             if (
-                level == 1
-                and section_title
-                and title == inline_plain_text(section_title)
+                section_title
+                and cleaned_title
+                and plain_sec
+                and cleaned_title == plain_sec
                 and not skipped_title
+                and (paragraphs_added == 0 or level == 1)
             ):
                 skipped_title = True
                 i += 1
                 continue
             if title:
-                cleaned_title = _clean_heading_title(title)
+                target_level = level
+                if base_heading_level is not None:
+                    # Body headings sit strictly below their owning section
+                    # heading while keeping their markdown heading level.
+                    target_level = min(6, max(base_heading_level + 1, level))
+                display_title = cleaned_title
+                if re.fullmatch(r'\d+(?:\.\d+)*', cleaned_title or ''):
+                    display_title = f'条款 {cleaned_title}'
                 try:
-                    doc.add_heading(cleaned_title, level=level)
+                    doc.add_heading(display_title, level=target_level)
                 except KeyError:
                     # Custom shells missing a specific Heading N style fall back gracefully.
-                    doc.add_heading(cleaned_title, level=min(3, level))
+                    doc.add_heading(display_title, level=min(3, target_level))
                 paragraphs_added += 1
             i += 1
             continue

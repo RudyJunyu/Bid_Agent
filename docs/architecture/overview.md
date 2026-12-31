@@ -42,20 +42,22 @@ FastAPI 使用单进程，Worker 是独立进程且同一时间只跑一个后�
 |---|---|---|
 | `api/routes` | 参数、HTTP 返回、文档上传、项目与知识库入口、只读投标分析三视图（`analysis.py`） | 新业务规则进入 service；路由不写新 SQL |
 | `schemas` | Pydantic 请求／响应 | 输入上限、业务枚举、版本兼容集中定义 |
-| `services` | 统一分析引擎、后台任务编排、证据检索与投标闭环、评分表结构化解析与规范化同步（`scoring_table.py`／`scoring_requirements.py`）与投标分析三视图（`bid_analysis.py`） | HTTP 只负责协议适配；解析／精抽／导出／章节生成共用数据库任务 |
+| `services` | 统一分析引擎、后台任务编排、证据检索与投标闭环、评分表结构化解析与规范化同步（`scoring_table.py`／`scoring_requirements.py`）、投标分析三视图（`bid_analysis.py`）、权威材料缺口纯计算（`material_readiness.py`）与评分身份覆盖（`score_coverage.py`） | HTTP 只负责协议适配；解析／精抽／导出／章节生成共用数据库任务 |
 | `repositories` | 项目、知识库、权限、版本、任务和 outbox 数据访问 | 经 db_connection 统一选择 SQLite／PostgreSQL，禁止业务旁路直连 |
 | `parsing` | 文档格式识别、PDF／Word 解析、图像信息 | 产出统一 ParsedDocument，不直接调用页面逻辑 |
 | `analysis` | 规则候选、Prompt、JSON Schema、清洗、预筛 | 证据引用与业务字段分开，不将推测写成事实 |
 | `rag` | 章节召回、关键词／向量融合、重排 | 查询必须携带项目／租户范围；索引允许重建 |
 | `generation` | 规则目录、证据上下文、章节初稿 | 后续加版本、待补材料、响应矩阵及导出 |
 | `review` | 关键词覆盖、原文对照、溯源评分 | 评分是辅助信号，不表示法律或投标合规结论 |
-| `infrastructure` | 数据库连接／迁移／离线导入、对象存储、LLM／MinerU | SDK 和外部协议不外溢到领域模型 |
-| `core` | 项目路径、环境变量、模型名称映射 | 不保留请求级全局可变模型配置 |
+| `infrastructure` | 数据库连接／迁移／离线导入、对象存储、LLM／MinerU、Word 渲染（`docx_export.py`／`docx_markdown.py` 负责编号/层级/管道表清洗与预写缓存 TOC） | SDK 和外部协议不外溢到领域模型 |
+| `core` | 项目路径、环境变量、模型名称映射、正文实质与量化主语判定（`body_validity`／`clause_substance`）、材料缺口与豁免/硬门禁规则（`material_gaps`／`waivers`） | 不保留请求级全局可变模型配置；核心纯规则不直接依赖 HTTP 路由 |
 | `agents` | 顺序 Plan-and-Solve 示例 | 目前不负责主业务流程，不宣称已接入主链路 |
 | `frontend/web` | 阶段式文档工作台 + 原分析界面；共享认证状态 | 原生 JS 统一项目／请求代次状态，SSE 为主、活动任务轮询兜底 |
 | `frontend/desktop` | 可选网页窗口 | 无本地 Python 拉起、无 Node 渲染权限 |
 
 这是模块化单体的持续收敛，而非严格领域隔离。`services/analysis_engine.py` 已统一旧同步分析、上传流式分析与编辑后流式分析；`documents.py` 只保留 HTTP／上传／NDJSON 适配。`database.py` 仍同时包含旧业务建表、数据访问和清洗，解析器文件也仍承担多种格式，后续拆分须先固定回归契约，避免用目录搬迁代替职责解耦。
+
+补充边界（2027-01-01 第八轮）：权威材料缺口以 `services/material_readiness.py` 纯计算为准，由 `repositories/responses.py` 读取时挂载到 `authoritative_material_gaps` 与 `missing_materials`，供审批、`check` 与导出共享，路由与前端不再作为缺材料事实源。正式验收脚本入库至 `scripts/run_three_sample_acceptance.py` 与 `scripts/acceptance_report.py`（只编排公开 HTTP API 与 Worker 执行器，不直接写业务库；只读重算使用 `mode=ro`），`human_review_completed` 与 `business_acceptance_passed` 在技术上与脚本模拟行为隔离。
 
 ## 4. 实际数据链路
 

@@ -1,5 +1,27 @@
 # 0.3.0 验证记录
 
+## 2027-01-01 07:29 第八轮复核修复（硬门禁去假绿、验收脚本规范化、Word 页码归零）
+
+> **对下方 `2027-01-01 02:40` 条目的勘误更正**：该条目及对应报告中“人工补正/人工处置/人工接受”的措辞经外部独立复核证实为**自动化外部脚本模拟操作**（`final_zero_force_finalize.py` 循环调用 `decide(accepted)` 并在 notes 写“业务负责人书面复核”，03 的 `rejection_alignment:high` 与 `score_coverage:high` 2 条即为脚本自动接受；正文补写与 `PATCH responded`、批量确认要求同样来自脚本）。当时所记“三份零 force 通过”不能视为高风险真实解决或真实人工复核完成；最终落盘的旧 `final_acceptance_summary.json` 还残留旧轮 `star_before_approve`（03 为 19/20 且预算项 `non_substantive_clause`）与新一轮审批成功混用。历史原文保留不删改，最新结论以下方本轮记录和 [第八轮复核修复验收报告](evaluation/2027-01-01-round8-review-fixes.md) 为准。
+
+- **自动化与静态检查（最终代码快照实测）**：
+  - 前台全量 pytest（清空 `DATABASE_URL`/`BID_TEST_DATABASE_URL`/`LLM_API_KEY`/`MINERU_API_TOKEN`，重定向 `TMP/TEMP` 到 `.work/pytest-tmp` 并用全新 `--basetemp` 子目录，不加任何 `EXCLUSIVE` 补丁）：`python -m pytest -q` **582 passed、4 skipped、1 warning in 138.30s**（exit 0；较上一轮 550 净增 32 项新专项测试；4 skipped 均为未设 `BID_TEST_DATABASE_URL` 的 PostgreSQL 集成用例；1 warning 为 Starlette/httpx 弃用警告）。
+  - `ruff check backend tests scripts`：All checks passed!（exit 0）；6 个前端 JS `node --check`：全部 exit 0；`node tests/workspace_matrix_dom.test.mjs`：`{"ok":true,"patches":17}`（exit 0）；`git diff --check`：exit 0；根目录无遗留 `tmp*` 临时目录。
+- **关键功能回归覆盖（3 个新测试文件，32 项）**：
+  - 量化主语 5 个复核案例与正例；包装 1 小时冒充故障响应 2 小时在「标 responded」「先标后改正文→审查→审批（含 `force=True`）→`decide(accepted)`→check（含 `force_skip_high_risk=True`）→正式导出（含 `force_skip_gate=True`）」全链 400 拦截；`故障响应2h+故障修复8h` 正例零 force 走完审批/check/正式 Word 导出并下载校验正文。
+  - 非★强制材料缺口：客户端 `missing_materials=[]` 清不掉服务端权威缺口，`approve`/`decide(accepted)`/`check`/正式导出即使带 force 参数也全部 400，链接带附件的可用资产后权威缺口清零；非强制、驳回、评分项豁免及合法 `waived` 豁免规则验证。
+  - 伪评分过滤（即使 `review_status='confirmed'` 的 `7.1` 等无字段无分值粗块也排除）、无 `7.1分` 伪标题、单包 `（第2包）` 标题标签与跨包冲突保护的身份映射覆盖；评分行自身区块占位写入 400 与事后改正文触发 `response_matrix` `high` 阻断审批/accepted；评分材料缺口产 `required_materials` `high` 且不适用非★硬材料门禁（可人工承担失分）。
+  - `export_mode='draft'` 未经审批即可经 `POST /export-jobs` + Worker 执行成功（任务 `options_json` 记录 `export_mode='draft'`、`force_skip_gate=False`、文件名含 `draft`、封面有草稿警示、保留 `【待补充】` 无 HTML 注释），正式导出即使 `force_skip_gate=True` 也拦占位与空正文，非法 `export_mode` 422。
+  - Word 叠层编号 `1. 3.4` 剥离、纯数字章节与正文小标题显示 `条款 N`、章节层级 `1,3,3,1,2→1,2,2,1,2` 连续、拍平管道行还原原生表且无竖线/页脚残留、TOC 域为 `1-2` 且缓存条目数等于 1–2 级标题数、内置样式 `w:styleId="TOC1"` 且 `w:name="toc 1"`、`BidSecBookmark` 与 `updateFields` 存在。
+  - 脚本单测：角色冒充拒绝、人工凭据必填、`performed=False` 禁带残留 `metrics`、默认零风险决策计划、模拟决策 notes 明确标注非人工、技术管线全绿但 `human_review_completed=false` 且 `business_acceptance_passed=false`、跨轮次 `snapshot_id`/`compliance_run_id`/`bid_version_id`/`star_items` 篡改全部被拒绝、旧格式 `19/20` 矛盾精确检出、原子写与 CLI 退出码。
+- **三样例实测（严格区分数据来源，不宣称正式业务验收通过）**：
+  - **正式脚本默认离线全新运行**（`scripts/run_three_sample_acceptance.py`，`generation_mode='rule_offline'`，不调用 LLM，20 项显式虚构夹具资产，保留要求抽取默认 `review_status`，零脚本正文补写、零模拟风险决策）：汇总 `.work/three_sample_acceptance_official_offline/final_acceptance_summary.json` 通过一致性校验（`pipeline_run_id='run-9ff067a600c3'`）。三样本初始=最终 `open_high` 15/36/34（含 `required_materials` 13/11/14 高风险，未被脚本 accepted），`force` 审计 `verified=true`（未用 force），但接口非 force 审批/check/正式导出全部 HTTP 400（`all_high_risks_genuinely_resolved=false`、`api_flow_completed_normally=false`、`real_human_review_completed=false`）。草稿 `export_mode='draft'` 独立导出成功，占位 0、管道段落 0、数字前缀 Heading 0、暗标泄漏 0。`ai_original`（此处如实标为离线规则原始稿）冻结采集，`script_adjusted.performed=false`，`human_reviewed.performed=false`。
+  - **第 7 轮真实 LLM 库副本迁移干净目录**（只在每次由 `backup` 重拷的隔离副本操作，不调 LLM、不把行改标 `responded`）：干净目录章节 14/24/12（评分章节 8/15/4，伪评分章节 0），`score_coverage` 发现均为 `[]`（03 原 `5/9` 误报消除），Word 管道段落与数字前缀 Heading 均为 0；草稿保留旧正文原有的 50/21/7 处 `【待补充】`；非 force 审批与正式导出预检均被 ★/材料硬门禁如实阻断。
+  - **旧运行目录只读重算**：`python scripts/acceptance_report.py --check .work/three_sample_acceptance/final_acceptance_summary.json` 返回 **exit 2、7 条错误**（含 `03-customs-docx 跨轮次字段混用矛盾：star_before_approve 记录 19/20 ... formal_body_problem=non_substantive_clause ... 同一汇总却写 approve_zero_force HTTP 200`）。`--from-run-dir` 只读生成 `.work/three_sample_acceptance/reverified_consistent_summary.json`（当前快照 `star_items` 重算为 1/1、25/25、20/20，历史字段只放 `history`；旧库正文含历史脚本干预故 `ai_original.performed=false`、`script_adjusted` 标历史补正来源、`human_reviewed.performed=false`；`review_distinction` 前三项为 `null` 表示无法据此确认；非结构化伪评分候选排除 14/12/5）；`--check` 返回 **`valid: true, error_count: 0`**（exit 0）。重算前后 3 个原库 `bid_agent.db` SHA-256 逐一比对**完全不变**。
+- **Word COM 渲染验证（最终代码）**：两组共 6 份 DOCX 在独立 `Word.Application` 中打开并先 `Repaginate()`，`Fields.Update()`+`TablesOfContents.Update()`+`Repaginate()` 后页数变化与正文首 H1 页码偏移**全部为 0**：LLM 正文迁移草稿 `284→284 / 295→295 / 190→190`（首 H1 均 `3→3`），离线全新草稿 `276→276 / 305→305 / 199→199`（首 H1 `4→4`/`4→4`/`3→3`），6 份 PDF 均导出成功，仅清理本次新启 Word 进程。（`TablesOfContents.Range.Paragraphs.Count` 显示 +1 为 Word 域结束符空段计入 Range 的正常现象，非空目录行与分页均一致。）
+- **未覆盖 / 边界**：未调用付费 LLM 重跑三份模型新首稿（`--use-llm` 已实现但未实跑）；未执行真实业务负责人人工复核与逐页肉眼排版校对；未设 `BID_TEST_DATABASE_URL` 跑 PostgreSQL 实库与迁移（无新增表/列，SQLite 仍 v15 / PG `b08_0007`）；接口测试基于 `TestClient` 本地管理员未做浏览器多角色点击；未在 macOS/Linux 实机执行；虚构夹具资产非真实企业资质业绩，公开样例仅供评测。`AGENTS.md` 已同步「开发前阅读」表，长期约定无变化。
+
+
 ## 2027-01-01 02:40 GPT 复核缺陷修复与三样例零 force 全链路验收（最终 v3 代码）
 
 - **报告与范围**：[GPT 复核缺陷修复与三样例零 force 全链路验收](evaluation/2027-01-01-gpt-review-acceptance.md)。修复量化达标值掩盖冲突值（含局部窗口冒号/编号边界、日历年份与时刻分钟过滤、含以上/回溯窗口保护）、普通非 ★ 条款被套话或无关正文放行及 `response_matrix_check` 前移拦截「标 responded 后改坏正文」、写入 PATCH 与矩阵列表 `requirement_text` 拼接及 `clause_parts` 去重一致性；去掉 `test_formal_response_contract.py` 的 `or True` 恒真断言；正式收回早前口头汇报把 A2（含 2 小时达标承诺与 7×24 值班措施）称为「无实质套话」的夸大表述。

@@ -20,7 +20,7 @@ from bid_agent.core.proof_materials import (
     required_materials_for_text,
 )
 from bid_agent.repositories import assets, bids, requirements as requirement_repo, responses, stages
-from bid_agent.services import enterprise_assets
+from bid_agent.services import enterprise_assets, material_readiness
 from bid_agent.services.score_coverage import (
     clause_chapter,
     compute_score_coverage,
@@ -65,10 +65,13 @@ def rebuild_matrix(bid_version_id: str, user: Principal, *, include_orphans: boo
         items = requirement_repo.list_for_version(
             version_id, user, extractor_version=extractor,
         )
+    from bid_agent.services.score_coverage import is_structured_scoring_item
+
     eligible = [
         item for item in items
         if item.get('category') in MATRIX_CATEGORIES
         and is_active_for_generation(item)
+        and (item.get('category') != 'scoring' or is_structured_scoring_item(item))
     ]
     sections = bid.get('sections') or []
     section_by_key = {str(item.get('section_key') or ''): item for item in sections}
@@ -179,43 +182,22 @@ def _compute_response_fields(
         status = 'mapped'
     else:
         status = 'uncovered'
-    matches_all = enterprise_assets.match_assets_for_requirement(item, usable_assets)
-    matches = [asset for asset in matches_all if has_evidence_attachment(asset)]
-    metadata_only = [asset for asset in matches_all if not has_evidence_attachment(asset)]
-    missing = _infer_missing(
-        item, status=status, has_body=has_body, has_matches=bool(matches),
+    assessment = material_readiness.compute_material_assessment(
+        item, usable_assets=usable_assets, expired_assets=expired_assets,
     )
-    category = item.get('category')
-    expired_hits: list[dict] = []
-    if not matches and category in {'qualification', 'commercial'}:
-        expired_hits = enterprise_assets.match_assets_for_requirement(
-            item, [{**asset, 'usable': True} for asset in expired_assets],
-        )
-        for hit in expired_hits[:2]:
-            missing.append(f'关联资产已过期不可用：{hit.get("title")}')
-            status = 'missing_material' if status in {'uncovered', 'mapped'} else status
-    text = ' '.join(str(item.get(key) or '') for key in ('title', 'normalized_value', 'raw_text'))
-    proof_materials = []
-    for spec in required_materials_for_text(text):
-        supported = bool(material_coverage(matches, spec, requirement_scope(item)))
-        proof_materials.append({'label': spec['label'], 'matched': supported})
-        if not supported:
-            missing.append(f'待补证明材料：{spec["label"]}')
-    if not matches and metadata_only:
-        missing.append(
-            '关联资产仅有元数据未上传附件：'
-            + '、'.join(str(a.get('title') or '') for a in metadata_only[:3])
-        )
-    if not matches and not proof_materials and not expired_hits and not metadata_only and category in {'qualification', 'commercial'}:
-        missing.append('未匹配到可用企业资产')
+    if assessment['expired_hits'] and status in {'uncovered', 'mapped'}:
+        status = 'missing_material'
+    missing = list(dict.fromkeys([
+        *_infer_missing(
+            item, status=status, has_body=has_body, has_matches=assessment['has_matches'],
+        ),
+        *assessment['tail_material_missing'],
+    ]))
     return {
         'response_status': status,
-        'response_summary': (
-            f'可用资产：{", ".join(asset.get("title") or "" for asset in matches[:3])}'
-            if matches else ''
-        ),
-        'missing_materials': list(dict.fromkeys(missing)),
-        'proof_materials': proof_materials,
+        'response_summary': assessment['response_summary'],
+        'missing_materials': missing,
+        'proof_materials': assessment['proof_materials'],
     }
 
 
@@ -605,20 +587,8 @@ def _is_mandatory(item: dict) -> bool:
     return any(token in text for token in markers)
 
 
-_PERFORMANCE_PROOF_TOKENS = (
-    '业绩', '类似项目', '同类项目', '中标通知书', '成交通知书', '验收证明', '验收报告',
-    '合同复印件', '合同扫描件', '合同副本', '合同原件', '采购合同', '供货合同',
-    '合同及发票', '合同和发票', '项目合同', '服务合同', '合同关键页',
-)
-
-
-def _requires_performance_contract_proof(text: str) -> bool:
-    """Only explicit performance/contract-proof demands trigger this missing item.
-
-    Generic uses of the word “合同” (合同金额、合同签订、履约保证金、合同双方
-    权利义务等) are contract terms, not requests for a past-performance proof.
-    """
-    return any(token in str(text or '') for token in _PERFORMANCE_PROOF_TOKENS)
+_PERFORMANCE_PROOF_TOKENS = material_readiness._PERFORMANCE_PROOF_TOKENS
+_requires_performance_contract_proof = material_readiness.requires_performance_contract_proof
 
 
 def _infer_missing(

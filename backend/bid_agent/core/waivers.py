@@ -71,6 +71,7 @@ def item_view_from_row(row: dict[str, Any]) -> dict[str, Any]:
         'title': row.get('requirement_title') or row.get('title'),
         'normalized_value': row.get('requirement_value') or row.get('normalized_value'),
         'raw_text': row.get('requirement_raw_text') or row.get('raw_text'),
+        'field_key': row.get('requirement_field_key') or row.get('field_key'),
         'source_refs': row.get('requirement_source_refs') or row.get('source_refs') or [],
     }
 
@@ -189,14 +190,19 @@ def star_response_pending(row: dict) -> bool:
 
 
 def require_formal_response_bodies(items: list[dict], rows: list[dict]) -> None:
-    """Every ``responded`` row must point at substantive chapter prose.
+    """Every ``responded`` row must point at substantive, placeholder-free prose.
 
     This is the shared gate for review approval, the check stage and export
     preflight: a seeded placeholder body cannot be marked as a formal response
-    and then slip through by accepting findings.  Mandatory clauses must also
-    have their own response block when the chapter has per-clause blocks.
+    and then slip through by accepting findings.  Non-scoring mandatory clauses
+    must have their own aligned response block, and scoring rows must have a
+    substantive own response block without unresolved placeholders.
+
+    Rows belonging to requirements absent from ``items`` are checked directly
+    via their matrix ``formal_body_problem`` / ``section_has_body`` fields.
     """
     by_id = {row.get('requirement_item_id'): row for row in rows}
+    item_by_id = {item.get('id'): item for item in items}
     problems: list[str] = []
     for item in items:
         if item.get('review_status') == 'rejected' or item.get('category') == 'scoring':
@@ -210,9 +216,69 @@ def require_formal_response_bodies(items: list[dict], rows: list[dict]) -> None:
         if problem:
             title = item.get('title') or item['id']
             problems.append(f'{title}（{formal_body_problem_label(problem)}）')
+    # Scoring rows also require substantive own-block bodies; ``items`` in some
+    # direct callers omits scoring rows, so match via row category too.
+    for row in rows or []:
+        category = row.get('requirement_category') or row.get('category')
+        if category != 'scoring':
+            continue
+        item = item_by_id.get(row.get('requirement_item_id')) or {}
+        if row.get('requirement_review_status') == 'rejected' or item.get('review_status') == 'rejected':
+            continue
+        if str(row.get('response_status') or '') != 'responded':
+            continue
+        problem = row.get('formal_body_problem')
+        if problem is None and not row.get('section_has_body'):
+            problem = 'placeholder_body'
+        if problem:
+            title = row.get('requirement_title') or row.get('title') or row.get('requirement_item_id')
+            problems.append(f'{title}（{formal_body_problem_label(problem)}）')
     if problems:
         raise ValueError(
             f'{len(problems)} 条标记为正式响应的要求缺少实质性正文：'
+            + '；'.join(problems[:3])
+        )
+
+
+def require_non_star_mandatory_materials(items: list[dict], rows: list[dict]) -> None:
+    """Non-★ ``is_mandatory`` rows marked ``responded`` must have no material gaps.
+
+    Runs in the same hard-gate family as ``require_star_responses``: review
+    ``accepted`` decisions, stage ``force_skip_high_risk`` and export
+    ``force_skip_gate`` cannot waive a formal response that lacks its proof files.
+    Only genuinely waivable non-star rows with a valid deviation approval
+    (``response_status == 'waived'``) are exempt; rejected requirement items and
+    scoring rows are not part of this gate.
+    """
+    from bid_agent.core.material_gaps import is_material_gap_entry
+
+    item_by_id = {item.get('id'): item for item in items or [] if item.get('id')}
+    problems: list[str] = []
+    for row in rows or []:
+        if not row.get('is_mandatory'):
+            continue
+        if row.get('requirement_review_status') == 'rejected':
+            continue
+        item = {**item_view_from_row(row), **(item_by_id.get(row.get('requirement_item_id')) or {})}
+        if item.get('category') == 'scoring' or is_star_requirement(item):
+            continue
+        status = str(row.get('response_status') or '')
+        if status == 'waived':
+            valid, _reasons = validate_waiver(item, row)
+            if valid:
+                continue
+        if status != 'responded':
+            continue
+        if 'authoritative_material_gaps' in row:
+            gaps = list(row.get('authoritative_material_gaps') or [])
+        else:
+            gaps = [m for m in (row.get('missing_materials') or []) if is_material_gap_entry(m)]
+        if gaps:
+            title = item.get('title') or item.get('id')
+            problems.append(f"{title}（{'、'.join(str(g) for g in gaps[:2])}）")
+    if problems:
+        raise ValueError(
+            f'{len(problems)} 条非★强制要求正式响应缺少证明材料，须补齐关联证明材料或修正要求（风险接受不可代替材料）：'
             + '；'.join(problems[:3])
         )
 

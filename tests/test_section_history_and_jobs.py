@@ -107,6 +107,13 @@ def _close_open_high_findings(client, findings):
 
 
 def _approve_review_and_pass_check(client, project_id, bid_version_id, version_id):
+    for s in client.get(f'/v1/bid-versions/{bid_version_id}').json()['sections']:
+        if not (s.get('body_markdown') or '').strip():
+            r = client.patch(
+                f'/v1/bid-sections/{s["id"]}',
+                json={'body_markdown': f'{s["title"]}：本章已按招标文件要求编制完整说明，内容完整。'},
+            )
+            assert r.status_code == 200, r.text
     rebuild = client.post(f'/v1/bid-versions/{bid_version_id}/response-matrix/rebuild')
     assert rebuild.status_code == 200, rebuild.text
     sections = client.get(f'/v1/bid-versions/{bid_version_id}').json()['sections']

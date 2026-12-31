@@ -13,6 +13,7 @@ class CheckContext:
     linked_assets: list[dict] = field(default_factory=list)
     outline_markdown: str = ''
     bid_text: str = ''
+    score_coverage: dict = field(default_factory=dict)
     use_llm: bool = False
     llm: Any = None
 

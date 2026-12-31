@@ -92,6 +92,18 @@ def _execute_export(response):
     return jobs.get_result(job['id'], Principal('local', '__local__', True))
 
 
+def _fill_blank_sections(client, bid_id):
+    """Fill only still-blank outline sections so formal export has no empty chapters."""
+    sections = client.get(f'/v1/bid-versions/{bid_id}').json()['sections']
+    for s in sections:
+        if not (s.get('body_markdown') or '').strip():
+            r = client.patch(
+                f'/v1/bid-sections/{s["id"]}',
+                json={'body_markdown': f'{s["title"]}：本章已按招标文件要求编制完整说明，内容完整。'},
+            )
+            assert r.status_code == 200, r.text
+
+
 def _confirm_star(client, bid_id):
     sections = client.get(f'/v1/bid-versions/{bid_id}').json()['sections']
     section = next(s for s in sections if s['section_key'] == 'technical')
@@ -399,6 +411,7 @@ def test_full_pipeline_outline_review_export(client):
         json={'bid_version_id': bid_id},
     )
     assert export_blocked.status_code == 400
+    _fill_blank_sections(client, bid_id)
 
     review = client.post(
         f'/v1/projects/{project_id}/review-runs',
@@ -604,6 +617,7 @@ def test_section_edit_revokes_approval_and_blocks_export(client):
 
     client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
     _confirm_star(client, bid_id)
+    _fill_blank_sections(client, bid_id)
     review = client.post(
         f'/v1/projects/{project_id}/review-runs',
         json={'bid_version_id': bid_id, 'document_version_id': version_id, 'use_llm': False},
@@ -916,6 +930,7 @@ def _prepare_approved_bid(client):
     matrix = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
     assert matrix.status_code == 200, matrix.text
     _confirm_star(client, bid_id)
+    _fill_blank_sections(client, bid_id)
     review = client.post(
         f'/v1/projects/{project_id}/review-runs',
         json={'bid_version_id': bid_id, 'document_version_id': version_id, 'use_llm': False},

@@ -38,7 +38,7 @@ Bid_Agent/
 │   └── agents/                 # Plan-and-Solve 示例（未接入主链路）
 ├── deploy/                     # Dockerfile 与 Nginx 配置
 ├── requirements/               # 基础／完整依赖与锁文件
-├── scripts/                    # 启动、备份、索引维护与离线验收（offline_quality.py）
+├── scripts/                    # 启动、备份、索引维护与离线评测验收（eval_quality_metrics.py、run_three_sample_acceptance.py、acceptance_report.py）
 ├── tests/                      # pytest 回归与旧路由契约
 ├── docs/                       # 方案、架构、实施、部署、验证、样例招标文件
 ├── archives/                   # 历史迁移包（非开发基线）

@@ -2380,13 +2380,15 @@ $("exportDocx").addEventListener("click", async () => {
   const selectedBid = state.bidVersions.find((item) => item.id === bidVersionId);
   $("exportDocx").disabled = true;
   try {
+    const exportMode = $("exportMode")?.value || "formal";
     const data = await api.request(`/v1/projects/${projectId}/export-jobs`, {
       method: "POST",
       body: {
         bid_version_id: bidVersionId,
         document_version_id: selectedBid?.document_version_id || undefined,
         request_id: requestKey(),
-        force_skip_gate: Boolean($("forceExport").checked),
+        export_mode: exportMode,
+        force_skip_gate: exportMode === "draft" ? false : Boolean($("forceExport").checked),
         notes: $("exportNotes").value.trim(),
         bidder_name: $("bidderName").value.trim(),
         template_id: $("exportTemplate")?.value || "full",
@@ -2395,7 +2397,9 @@ $("exportDocx").addEventListener("click", async () => {
     });
     if (!data.job) throw new Error("导出接口未返回任务，请刷新后检查任务中心");
     state.selectedJob = data.job.id;
-    notify("导出任务已提交，可在任务中心查看进度；完成后下载记录会自动更新。");
+    notify(exportMode === "draft"
+      ? "草稿预览导出任务已提交（带草稿标识，不作为正式投标文件）。"
+      : "正式导出任务已提交，可在任务中心查看进度；完成后下载记录会自动更新。");
     showView("source");
     await refreshProject();
   } catch (error) { handleError(error); }

@@ -85,7 +85,8 @@ PostgreSQL overlay 增加 postgres 与一次性 migrate；应用账号和 schema
 | 第五轮离线验收（2026-12-20，审批阻断、按包建章与证据复算） | [第五轮离线验收](docs/evaluation/2026-12-20-round5-offline-acceptance.md) |
 | 第六轮复核修复（2026-12-20，评测口径、豁免两段确认、标题边界与隔离回放） | [第六轮复核修复](docs/evaluation/2026-12-20-round6-review-fixes.md) |
 | 第七轮复核修复（2026-12-20，统一正文有效性、偏离审批身份、量化否认识别、证据版本强绑定与矩阵统计） | [第七轮复核修复](docs/evaluation/2026-12-20-round7-review-fixes.md) |
-| GPT 复核缺陷修复与三样例零 force 全链路验收（2027-01-01，量化冲突与非★实质校验、A2 更正、预设虚构资产与残余业务风险） | [GPT 复核验收报告](docs/evaluation/2027-01-01-gpt-review-acceptance.md) |
+| GPT 复核缺陷修复与三样例零 force 全链路验收（2027-01-01，量化冲突与非★实质校验、A2 更正、预设虚构资产与残余业务风险；含第八轮人工定性勘误） | [GPT 复核验收报告](docs/evaluation/2027-01-01-gpt-review-acceptance.md) |
+| 第八轮复核修复与三阶段质量独立报告（2027-01-01，量化主语与非★材料硬门禁、验收脚本去冒充人工与单快照汇总校验、伪评分过滤、草稿/正式导出分离、Word 修复） | [第八轮复核修复验收报告](docs/evaluation/2027-01-01-round8-review-fixes.md) |
 | 解析评测样例招标文件 | [docs/samples](docs/samples/README.md) |
 | 结构化入库目标表设计（后续） | [库表设计](docs/database/schema-design.md) |
 

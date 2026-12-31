@@ -259,6 +259,8 @@ def _check_stars(conn, bid_id, user, *, document_id=None, requirement_id=None):
     rows = responses.list_for_bid(bid_id, user, conn=conn, include_orphans=False) if bid_id else []
     require_star_responses(items, rows)
     require_formal_response_bodies(items, rows)
+    from bid_agent.core.waivers import require_non_star_mandatory_materials
+    require_non_star_mandatory_materials(items, rows)
 
 
 def check_project_stars(

@@ -237,6 +237,13 @@ def test_http_ordinary_clause_bad_bodies_blocked_at_write_and_after_body_edit(cl
         json={'body_markdown': '我方承诺故障响应时间不超过1.5小时，实际响应时间为1小时，安排专人7×24小时值班。'},
     )
     assert restored.status_code == 200
+    for other in client.get(f'/v1/bid-versions/{bid_id}').json()['sections']:
+        if not (other.get('body_markdown') or '').strip():
+            filled = client.patch(
+                f'/v1/bid-sections/{other["id"]}',
+                json={'body_markdown': f'{other["title"]}：本章已按招标文件要求编制完整说明，内容完整。'},
+            )
+            assert filled.status_code == 200, filled.text
     review2 = client.post(
         f'/v1/projects/{project_id}/review-runs',
         json={'bid_version_id': bid_id, 'use_llm': False},

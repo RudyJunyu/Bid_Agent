@@ -34,16 +34,29 @@ def validate_export(
     user: Principal,
     *,
     bid_version_id: str,
+    export_mode: str = 'formal',
+    template_id: str = 'full',
     force_skip_gate: bool = False,
     notes: str = '',
     snapshot: dict | None = None,
 ) -> dict:
     """Validate gates when queuing and again when the worker executes.
 
+    ``export_mode='formal'`` (default) enforces formal response, material and
+    zero-placeholder hard gates (not bypassable by ``force_skip_gate`` or risk
+    acceptance) plus stage-gate/approval/content-hash binding.
+    ``export_mode='draft'`` produces a clearly-labelled preview export without
+    those gates so incomplete bids can be inspected without faking closure.
+
     A caller that has already collected ``snapshot`` (the worker does) gets
     validation against that same immutable snapshot; otherwise a fresh
     transaction-bound snapshot is collected here.
     """
+    from bid_agent.core.body_validity import has_unresolved_placeholder
+    from bid_agent.infrastructure.export_templates import filter_sections
+
+    if export_mode not in {'formal', 'draft'}:
+        raise ValueError('export_mode 必须是 formal（正式导出）或 draft（草稿预览）')
     stages.ensure_project_exists(project_id, user)
     if snapshot is None:
         snapshot = approval_content.build_export_snapshot(
@@ -56,6 +69,8 @@ def validate_export(
         raise ValueError('标书版本不存在')
     if bid['project_id'] != project_id:
         raise ValueError('标书版本不属于当前项目')
+    if export_mode == 'draft':
+        return bid
     invalid_waivers = collect_invalid_waivers(snapshot.get('responses') or [])
     if invalid_waivers:
         detail = '；'.join(
@@ -70,10 +85,29 @@ def validate_export(
         raise ValueError(
             f'响应矩阵存在 {len(invalid_waivers)} 条无效豁免，已阻断正式导出：{detail}'
         )
+    from bid_agent.core.waivers import require_non_star_mandatory_materials
+
     require_star_responses(snapshot.get('requirements') or [], snapshot.get('responses') or [])
     require_formal_response_bodies(
         snapshot.get('requirements') or [], snapshot.get('responses') or [],
     )
+    require_non_star_mandatory_materials(
+        snapshot.get('requirements') or [], snapshot.get('responses') or [],
+    )
+    template = get_template(template_id)
+    selected_sections = filter_sections(bid.get('sections') or [], template)
+    placeholder_titles = [
+        str(section.get('title') or section.get('section_key') or '未命名章节')
+        for section in selected_sections
+        if has_unresolved_placeholder(section.get('body_markdown') or '')
+        or not str(section.get('body_markdown') or '').strip()
+    ]
+    if placeholder_titles:
+        raise ValueError(
+            f'正式导出检测到 {len(placeholder_titles)} 个导出范围内章节正文为空或含未消除占位符（【待补充】等），'
+            '已阻断正式导出；请先消除占位符并重新审查批准，或改用草稿预览导出（export_mode=draft）：'
+            + '；'.join(placeholder_titles[:5])
+        )
     if force_skip_gate:
         if not (user.is_admin or notes.strip()):
             raise ValueError('强制跳过检查闸门需要管理员身份或填写备注')
@@ -198,6 +232,7 @@ def export_docx(
     user: Principal,
     *,
     bid_version_id: str,
+    export_mode: str = 'formal',
     force_skip_gate: bool = False,
     notes: str = '',
     bidder_name: str = '',
@@ -214,6 +249,8 @@ def export_docx(
         project_id,
         user,
         bid_version_id=bid_version_id,
+        export_mode=export_mode,
+        template_id=template_id,
         force_skip_gate=force_skip_gate,
         notes=notes,
         snapshot=snapshot,
@@ -240,8 +277,14 @@ def export_docx(
         matrix_rows=matrix_rows,
         template_id=template['id'],
         identity_terms=dark_identity_terms,
+        export_mode=export_mode,
     )
     structure = inspect_docx_structure(content, forbidden_terms=dark_identity_terms)
+    if export_mode == 'formal' and structure.get('placeholder_count', 0) > 0:
+        raise ValueError(
+            f'正式导出渲染结果仍含 {structure["placeholder_count"]} 处【待补充】占位符，已阻断导出；'
+            '请改用草稿预览导出（export_mode=draft）预览未完成内容'
+        )
     if template.get('dark_bid') and structure.get('identity_leak_count', 0) > 0:
         raise ValueError(
             f'暗标导出检测到投标人身份信息泄漏（{structure["identity_leak_count"]} 处），已阻断导出'
@@ -252,6 +295,8 @@ def export_docx(
         'missing_count': len(missing),
         'matrix_rows': len(matrix_rows),
         'section_count': len(bid.get('sections') or []),
+        'export_mode': export_mode,
+        'draft_preview': export_mode == 'draft',
         'structure': structure,
         'pdf_requested': convert_pdf,
         'pdf_converter_available': libreoffice_available(),
@@ -272,7 +317,9 @@ def export_docx(
                 '如只需 Word 文件，请取消勾选 PDF 转换后重试'
             )
 
-    stored = object_store.put(io.BytesIO(content), f'{bid_version_id}-{template["id"]}.docx')
+    effective_force_skip = bool(force_skip_gate and export_mode == 'formal')
+    file_stem = f'{bid_version_id}-{template["id"]}' + ('-draft' if export_mode == 'draft' else '')
+    stored = object_store.put(io.BytesIO(content), f'{file_stem}.docx')
     artifact = exports.create_artifact(
         project_id,
         user,
@@ -282,7 +329,7 @@ def export_docx(
         sha256=stored['sha256'],
         size_bytes=stored['size_bytes'],
         kind='docx',
-        force_skip_gate=force_skip_gate,
+        force_skip_gate=effective_force_skip,
         notes=notes,
         template_id=template['id'],
         template_version=template['template_version'],
@@ -293,7 +340,7 @@ def export_docx(
     if convert_pdf and pdf_status.get('ok'):
         pdf_stored = object_store.put(
             io.BytesIO(pdf_status['pdf_bytes']),
-            f'{bid_version_id}-{template["id"]}.pdf',
+            f'{file_stem}.pdf',
         )
         pdf_artifact = exports.create_artifact(
             project_id,
@@ -304,7 +351,7 @@ def export_docx(
             sha256=pdf_stored['sha256'],
             size_bytes=pdf_stored['size_bytes'],
             kind='pdf',
-            force_skip_gate=force_skip_gate,
+            force_skip_gate=effective_force_skip,
             notes=notes,
             template_id=template['id'],
             template_version=template['template_version'],

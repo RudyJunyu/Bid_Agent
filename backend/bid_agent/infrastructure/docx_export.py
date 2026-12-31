@@ -9,6 +9,7 @@ from urllib.parse import unquote
 from xml.etree import ElementTree
 
 from bid_agent.infrastructure.docx_markdown import (
+    _clean_heading_title,
     clean_internal_markup_strict,
     find_internal_markup_residue,
     find_internal_markup_tokens,
@@ -667,6 +668,20 @@ def _suppress_heading_numbering(paragraph: Any) -> None:
         ppr.insert(0, num_pr)
 
 
+def _export_heading_text(value: str) -> str:
+    """Strip source numbering / trailing colons so Word auto-numbering never doubles."""
+    raw = inline_plain_text(str(value or '')).strip()
+    text = _clean_heading_title(raw).strip()
+    stripped_colon = re.sub(r'[：:]\s*$', '', text).strip()
+    result = stripped_colon or text
+    # Pure clause-number titles (e.g. "2.4" / "7.1") would otherwise read like a
+    # second chapter number next to Word's automatic numbering.
+    if re.fullmatch(r'\d+(?:\.\d+)*', result):
+        result = f'条款 {result}'
+    return result
+
+
+
 def build_bid_docx(
     *,
     project_name: str,
@@ -677,7 +692,10 @@ def build_bid_docx(
     matrix_rows: list[dict] | None = None,
     template_id: str | None = 'full',
     identity_terms: list[str] | None = None,
+    export_mode: str = 'formal',
 ) -> bytes:
+    if export_mode not in {'formal', 'draft'}:
+        raise ValueError('export_mode 必须是 formal（正式导出）或 draft（草稿预览）')
     from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
     from docx.oxml.ns import qn
@@ -734,10 +752,11 @@ def build_bid_docx(
         title = _redact_identity(title, dark_terms)
     if template.get('dark_bid'):
         bidder = '（暗标：不填写投标人名称）'
-        subtitle = f'{template.get("label") or "技术标"}（暗标）'
+        subtitle = f'{template.get("label") or "技术标"}' + ('（暗标·草稿预览）' if export_mode == 'draft' else '（暗标）')
     else:
         bidder = cover_data.get('bidder_name') or '（填写投标人名称）'
-        subtitle = template.get('label') or '投 标 文 件'
+        subtitle = (f'{template.get("label") or "投 标 文 件"}（草稿预览·非正式）'
+                    if export_mode == 'draft' else template.get('label') or '投 标 文 件')
     for text, size, bold in (
         (title, 22, True),
         (subtitle, 18, True),
@@ -752,26 +771,48 @@ def build_bid_docx(
         run.font.size = Pt(size)
         run.font.name = '黑体'
         run.element.rPr.rFonts.set(qn('w:eastAsia'), '黑体')
+    if export_mode == 'draft':
+        warn = doc.add_paragraph()
+        warn.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        wrun = warn.add_run('草稿预览文件：可能包含未解决占位符或未闭环条款，禁止直接作为正式投标文件提交。')
+        wrun.bold = True
+        wrun.font.size = Pt(12)
+        wrun.font.color.rgb = RGBColor(0xC0, 0x00, 0x00)
+        wrun.font.name = '黑体'
+        wrun.element.rPr.rFonts.set(qn('w:eastAsia'), '黑体')
     doc.add_page_break()
 
     selected = filter_sections(sections or [], template)
+    toc_anchor = None
     if template.get('include_toc'):
-        _append_toc(doc, selected, outline_tree if not selected else None)
+        toc_anchor = _append_toc(doc, selected, outline_tree if not selected else None)
         doc.add_page_break()
 
     written_keys: set[str] = set()
     if selected:
+        level_stack: list[tuple[int, int]] = []
         for section in sorted(selected, key=lambda item: int(item.get('sort_order') or 0)):
-            level = min(max(int(section.get('level') or 1), 1), 3)
+            raw_level = min(max(int(section.get('level') or 1), 1), 9)
+            while level_stack and level_stack[-1][0] >= raw_level:
+                level_stack.pop()
+            # Continuous hierarchy: never skip levels (e.g. 1 -> 3 becomes 1 -> 2),
+            # and template-filtered parents do not leave orphaned deep levels.
+            level = 1 if not level_stack else min(3, level_stack[-1][1] + 1)
+            level_stack.append((raw_level, level))
             section_title = _redact_identity(
-                _clean_export_text(section.get('title') or '章节', label='章节标题'),
+                _export_heading_text(_clean_export_text(section.get('title') or '章节', label='章节标题')),
                 dark_terms,
             )
             doc.add_heading(inline_plain_text(section_title), level=level)
             body = clean_internal_markup_strict(section.get('body_markdown')).strip()
             if dark_terms:
                 body = _redact_identity(body, dark_terms)
-            rendered = render_markdown_body(doc, body, section_title=section_title) if body else 0
+            rendered = (
+                render_markdown_body(
+                    doc, body, section_title=section_title, base_heading_level=level,
+                )
+                if body else 0
+            )
             if rendered == 0:
                 doc.add_paragraph('【待补充】')
             written_keys.add(str(section.get('section_key') or ''))
@@ -819,10 +860,13 @@ def build_bid_docx(
     if template.get('include_missing_appendix') and scoped_missing:
         _append_missing_materials(doc, scoped_missing, redact_terms=dark_terms)
 
+    if toc_anchor is not None:
+        _finalize_toc(doc, toc_anchor)
+
     core = doc.core_properties
     core.title = title
-    core.subject = f'Bid Agent export ({template["id"]})'
-    core.comments = f'template={template["id"]};version={template["template_version"]}'
+    core.subject = f'Bid Agent export ({template["id"]}, {export_mode})'
+    core.comments = f'template={template["id"]};version={template["template_version"]};mode={export_mode}'
     if template.get('dark_bid'):
         core.author = ''
         core.last_modified_by = ''
@@ -980,13 +1024,23 @@ def inspect_docx_structure(
     }
 
 
-def _append_toc(doc: Any, sections: list[dict], outline_tree: dict | list | None) -> None:
-    # Only the real Word TOC field is emitted; a static copy after the field
-    # duplicated the table of contents once Word refreshed it.
-    toc_heading = doc.add_heading('目录', level=1)
-    _suppress_heading_numbering(toc_heading)
-    _add_toc_field(doc)
-    doc.add_paragraph('（打开 Word 后如目录未自动刷新，请右键选择「更新域」生成目录与页码。）')
+def _append_toc(doc: Any, sections: list[dict], outline_tree: dict | list | None) -> Any:
+    # 目录 title uses Normal with direct bold formatting (not Heading 1) so the
+    # TOC field does not list the TOC itself.  The anchor paragraph marks where
+    # the cached TOC field paragraphs will be inserted once headings exist.
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml.ns import qn
+    from docx.shared import Pt
+
+    toc_heading = doc.add_paragraph()
+    toc_heading.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run = toc_heading.add_run('目录')
+    run.bold = True
+    run.font.size = Pt(16)
+    run.font.name = '黑体'
+    if run.element.rPr is not None and run.element.rPr.rFonts is not None:
+        run.element.rPr.rFonts.set(qn('w:eastAsia'), '黑体')
+    return doc.add_paragraph()
 
 
 _STATUS_LABELS = {
@@ -1122,32 +1176,222 @@ def _append_matrix(doc: Any, matrix_rows: list[dict]) -> None:
     _add_table(doc, ['序号', '约束', '类别', '要求', '关联章节', '响应状态'], rows)
 
 
-def _add_toc_field(doc: Any) -> None:
+def _ensure_toc_styles(doc: Any, content_width_emu: int) -> dict[int, Any]:
+    """Ensure built-in TOC 1 / TOC 2 styles exist with compact deterministic layout.
+
+    Built-in OOXML style names are lowercase (``toc 1`` / ``toc 2``) with styleIds
+    ``TOC1`` / ``TOC2``.  Both cached entries and Word-refreshed TOC entries bind
+    to these exact styles, so line heights and wrapping do not change on refresh.
+    """
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls, qn
+
+    width_twips = int(round(content_width_emu / 635))
+    result: dict[int, Any] = {}
+    specs = (
+        (1, 'TOC1', 'toc 1', 0),
+        (2, 'TOC2', 'toc 2', 420),
+    )
+    for level, style_id, builtin_name, indent_twips in specs:
+        existing = None
+        for style_el in doc.styles.element.findall(qn('w:style')):
+            if style_el.get(qn('w:styleId')) == style_id:
+                existing = style_el
+                break
+            name_el = style_el.find(qn('w:name'))
+            if name_el is not None and name_el.get(qn('w:val')) == builtin_name:
+                existing = style_el
+                break
+        if existing is not None:
+            # Point it at the canonical built-in styleId/name Word expects.
+            existing.set(qn('w:styleId'), style_id)
+            name_el = existing.find(qn('w:name'))
+            if name_el is not None:
+                name_el.set(qn('w:val'), builtin_name)
+            old_ppr = existing.find(qn('w:pPr'))
+            if old_ppr is not None:
+                existing.remove(old_ppr)
+            ppr = parse_xml(
+                f'<w:pPr {nsdecls("w")}>'
+                f'<w:spacing w:before="0" w:after="40" w:line="240" w:lineRule="auto"/>'
+                f'<w:ind w:left="{indent_twips}"/>'
+                f'<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="{width_twips}"/></w:tabs>'
+                f'</w:pPr>'
+            )
+            rpr_el = existing.find(qn('w:rPr'))
+            if rpr_el is not None:
+                existing.insert(list(existing).index(rpr_el), ppr)
+            else:
+                existing.append(ppr)
+        else:
+            style_xml = (
+                f'<w:style {nsdecls("w")} w:type="paragraph" w:styleId="{style_id}">'
+                f'<w:name w:val="{builtin_name}"/>'
+                f'<w:basedOn w:val="Normal"/>'
+                f'<w:uiPriority w:val="39"/>'
+                f'<w:unhideWhenUsed/>'
+                f'<w:pPr>'
+                f'<w:spacing w:before="0" w:after="40" w:line="240" w:lineRule="auto"/>'
+                f'<w:ind w:left="{indent_twips}"/>'
+                f'<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="{width_twips}"/></w:tabs>'
+                f'</w:pPr>'
+                f'<w:rPr>'
+                f'<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="宋体"/>'
+                f'<w:sz w:val="21"/><w:szCs w:val="21"/>'
+                f'</w:rPr>'
+                f'</w:style>'
+            )
+            existing = parse_xml(style_xml)
+            doc.styles.element.append(existing)
+        style_obj = doc.styles.get_by_id(style_id, 1) if hasattr(doc.styles, 'get_by_id') else None
+        if style_obj is None:
+            # python-docx resolves styles by styleId through styles element lookup.
+            from docx.styles.style import ParagraphStyle
+            style_obj = ParagraphStyle(existing, doc.styles)
+        result[level] = style_obj
+    return result
+
+
+def _append_simple_field_run(paragraph: Any, kind: str) -> None:
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
 
-    paragraph = doc.add_paragraph()
     run = paragraph.add_run()
-    r = run._r
-    begin = OxmlElement('w:fldChar')
-    begin.set(qn('w:fldCharType'), 'begin')
+    fld = OxmlElement('w:fldChar')
+    fld.set(qn('w:fldCharType'), kind)
+    run._r.append(fld)
+
+
+def _append_instr_run(paragraph: Any, code: str) -> None:
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    run = paragraph.add_run()
     instr = OxmlElement('w:instrText')
     instr.set(qn('xml:space'), 'preserve')
-    instr.text = ' TOC \\o "1-4" \\h \\z \\u '
-    separate = OxmlElement('w:fldChar')
-    separate.set(qn('w:fldCharType'), 'separate')
-    placeholder = OxmlElement('w:t')
-    placeholder.text = '目录将在 Word 中更新域后生成。'
-    end = OxmlElement('w:fldChar')
-    end.set(qn('w:fldCharType'), 'end')
-    for node in (begin, instr, separate, placeholder, end):
-        r.append(node)
-    # Ask Word to refresh fields (including the TOC) when the document opens.
+    instr.text = code
+    run._r.append(instr)
+
+
+def _finalize_toc(doc: Any, toc_anchor: Any) -> None:
+    r"""Populate the real TOC field with cached level 1-2 entries and bookmarks.
+
+    Word updates ``TOC \o "1-2"`` on field refresh into the exact same number of
+    ``TOC 1``/``TOC 2`` paragraphs (heading text + tab + PAGEREF page field), so
+    body pagination no longer shifts by 11-15 pages after TOC expansion.
+    """
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    toc_anchor_p = toc_anchor._p
+    if toc_anchor_p.getparent() is None:
+        return
+
+    all_paras = list(doc.paragraphs)
+    # Collect explicit page-break paragraph indexes to estimate cached pages.
+    page_break_indices: list[int] = []
+    for idx, para in enumerate(all_paras):
+        if para._p.findall('.//' + qn('w:br')):
+            has_page = any(
+                br.get(qn('w:type')) in (None, 'page')
+                for br in para._p.findall('.//' + qn('w:br'))
+            )
+            if has_page:
+                page_break_indices.append(idx)
+
+    entries: list[tuple[int, Any, str]] = []
+    counters = [0] * 6
+    for para in all_paras:
+        style = getattr(para, 'style', None)
+        name = str(getattr(style, 'name', '') or '')
+        match = re.match(r'^Heading\s+([1-6])$', name, re.IGNORECASE)
+        if not match:
+            continue
+        level = int(match.group(1))
+        counters[level - 1] += 1
+        for deeper in range(level, 6):
+            counters[deeper] = 0
+        if level > 2:
+            continue
+        text = (para.text or '').strip()
+        if text:
+            # Match Word's refreshed TOC text which prepends the heading's
+            # automatic number plus space (w:suff="space"), so cached line
+            # wrapping matches refreshed line wrapping character-for-character.
+            num_prefix = '.'.join(str(counters[j]) for j in range(level))
+            entries.append((level, para, f'{num_prefix} {text}'))
+
+    toc_pages = max(1, (len(entries) + 39) // 40)
+    body_start_page = 2 + toc_pages
+
+    existing_ids = [
+        int(el.get(qn('w:id')))
+        for el in doc.element.body.findall('.//' + qn('w:bookmarkStart'))
+        if (el.get(qn('w:id')) or '').isdigit()
+    ]
+    base_bid = max(existing_ids, default=100) + 1
+
+    first_body_idx = page_break_indices[1] + 1 if len(page_break_indices) >= 2 else 0
+    prepared: list[tuple[str, int, str, str, int]] = []
+    for seq, (level, para, text) in enumerate(entries):
+        bookmark_id = str(base_bid + seq)
+        bookmark_name = f'BidSecBookmark{base_bid + seq}'
+        p = para._p
+        b_start = OxmlElement('w:bookmarkStart')
+        b_start.set(qn('w:id'), bookmark_id)
+        b_start.set(qn('w:name'), bookmark_name)
+        ppr = p.find(qn('w:pPr'))
+        if ppr is not None:
+            ppr.addnext(b_start)
+        else:
+            p.insert(0, b_start)
+        b_end = OxmlElement('w:bookmarkEnd')
+        b_end.set(qn('w:id'), bookmark_id)
+        p.append(b_end)
+
+        # Estimate page: explicit page breaks since body start + char budget.
+        body_breaks = sum(1 for b in page_break_indices if first_body_idx <= b < all_paras.index(para))
+        chars_before = sum(len(all_paras[j].text or '') for j in range(first_body_idx, all_paras.index(para)))
+        est_page = body_start_page + body_breaks + (chars_before // 850)
+        prepared.append((text, level, bookmark_name, str(max(body_start_page, est_page)), seq))
+
+    section0 = doc.sections[0]
+    content_width_emu = int(section0.page_width) - int(section0.left_margin) - int(section0.right_margin)
+    toc_styles = _ensure_toc_styles(doc, content_width_emu)
+
+    last_idx = len(prepared) - 1
+    for idx, (text, level, bname, page_text, _seq) in enumerate(prepared):
+        p = doc.add_paragraph()
+        p.style = toc_styles[level]
+        if idx == 0:
+            _append_simple_field_run(p, 'begin')
+            _append_instr_run(p, ' TOC \\o "1-2" \\h \\z \\u ')
+            _append_simple_field_run(p, 'separate')
+        p.add_run(text)
+        r_tab = p.add_run()
+        from docx.oxml import OxmlElement as _OE
+        r_tab._r.append(_OE('w:tab'))
+        _append_simple_field_run(p, 'begin')
+        _append_instr_run(p, f' PAGEREF {bname} \\h ')
+        _append_simple_field_run(p, 'separate')
+        p.add_run(page_text)
+        _append_simple_field_run(p, 'end')
+        if idx == last_idx:
+            _append_simple_field_run(p, 'end')
+        # Move paragraph element right before the anchor (preserving order).
+        toc_anchor_p.addprevious(p._p)
+
+    parent = toc_anchor_p.getparent()
+    if parent is not None:
+        parent.remove(toc_anchor_p)
+
     try:
         settings = doc.settings.element
-        update = OxmlElement('w:updateFields')
+        update = settings.find(qn('w:updateFields'))
+        if update is None:
+            update = OxmlElement('w:updateFields')
+            settings.append(update)
         update.set(qn('w:val'), 'true')
-        settings.append(update)
     except Exception:
         pass
 
@@ -1161,17 +1405,23 @@ def _add_tree(
 ) -> None:
     terms = redact_terms or []
     for chapter in chapters or []:
-        title = inline_plain_text(_redact_identity(
+        title = inline_plain_text(_export_heading_text(_redact_identity(
             _clean_export_text(chapter.get('title') or '章节', label='章节标题'),
             terms,
-        ))
-        doc.add_heading(title, level=min(level, 3))
+        )))
+        chapter_level = min(level, 3)
+        doc.add_heading(title, level=chapter_level)
         key = str(chapter.get('id') or title)
         written_keys.add(key)
         body = clean_internal_markup_strict(chapter.get('body_markdown')).strip()
         if terms:
             body = _redact_identity(body, terms)
-        rendered = render_markdown_body(doc, body, section_title=title) if body else 0
+        rendered = (
+            render_markdown_body(
+                doc, body, section_title=title, base_heading_level=chapter_level,
+            )
+            if body else 0
+        )
         if rendered == 0:
             doc.add_paragraph('【待补充】')
         children = chapter.get('children') or []
@@ -1198,7 +1448,9 @@ def _append_missing_materials(
         ))
         status = item.get('response_status') or ''
         mandatory = '强制' if item.get('is_mandatory') else '普通'
-        doc.add_heading(f'{index}. [{mandatory}] {title}', level=2)
+        item_para = doc.add_paragraph()
+        item_run = item_para.add_run(f'[{mandatory}] {_export_heading_text(title)}')
+        item_run.bold = True
         if status:
             doc.add_paragraph(f'状态：{status}')
         if item.get('section_title'):

@@ -171,13 +171,20 @@ def mandatory_star_check(ctx: CheckContext) -> list[CheckFinding]:
 
 
 def scoring_coverage_check(ctx: CheckContext) -> list[CheckFinding]:
-    from bid_agent.services.score_coverage import compute_score_coverage, scoring_matrix_from_requirements
+    from bid_agent.services.score_coverage import (
+        apply_identity_score_mappings,
+        compute_score_coverage,
+        scoring_matrix_from_requirements,
+    )
 
     rows = scoring_matrix_from_requirements([
         item for item in ctx.requirements
         if item.get('review_status') not in {'rejected', 'conflict'}
     ])
     coverage = compute_score_coverage(rows, ctx.bid_sections or [])
+    coverage = apply_identity_score_mappings(
+        coverage, rows, ctx.bid_sections or [], ctx.score_coverage,
+    )
     findings: list[CheckFinding] = []
     if coverage['total'] and coverage['coverage_rate'] < 0.7:
         findings.append(CheckFinding(
@@ -226,10 +233,43 @@ def response_matrix_check(ctx: CheckContext) -> list[CheckFinding]:
     if not rows:
         return findings
     for row in rows:
-        if row.get('requirement_category') == 'scoring' or row.get('category') == 'scoring':
-            continue
         status = row.get('response_status') or 'uncovered'
         title = row.get('requirement_title') or '未命名要求'
+        if row.get('requirement_category') == 'scoring' or row.get('category') == 'scoring':
+            # Scoring items must not silently sail through formal review with
+            # placeholder / missing own-block bodies or unflagged proof gaps.
+            if status == 'responded' and row.get('formal_body_problem'):
+                from bid_agent.core.body_validity import formal_body_problem_label
+
+                findings.append(CheckFinding(
+                    check_name='response_matrix',
+                    severity='high',
+                    title=f'评分项正式响应正文未通过校验：{title}',
+                    detail=formal_body_problem_label(row.get('formal_body_problem')),
+                    requirement_item_id=row.get('requirement_item_id'),
+                    section_key=row.get('section_key'),
+                ))
+            if status in {'responded', 'drafted', 'missing_material'}:
+                from bid_agent.core.material_gaps import is_material_gap_entry
+
+                scoring_gaps = (
+                    list(row.get('authoritative_material_gaps') or [])
+                    if 'authoritative_material_gaps' in row
+                    else [m for m in (row.get('missing_materials') or []) if is_material_gap_entry(m)]
+                )
+                if scoring_gaps:
+                    findings.append(CheckFinding(
+                        check_name='required_materials',
+                        severity='high',
+                        title=f'评分项缺少证明材料：{title}',
+                        detail=(
+                            '；'.join(str(g) for g in scoring_gaps[:4])
+                            + '；请关联有效企业证明材料，或由业务负责人确认是否接受该项失分风险'
+                        ),
+                        requirement_item_id=row.get('requirement_item_id'),
+                        section_key=row.get('section_key'),
+                    ))
+            continue
         if status == 'waived':
             waiver_valid, waiver_reasons = validate_waiver(
                 item_view_from_row(row), row,
@@ -262,6 +302,27 @@ def response_matrix_check(ctx: CheckContext) -> list[CheckFinding]:
             continue
         if not row.get('is_mandatory') and not star:
             continue
+        if not star and row.get('is_mandatory') and status in {'responded', 'drafted', 'missing_material'}:
+            from bid_agent.core.material_gaps import is_material_gap_entry
+
+            material_gaps = (
+                list(row.get('authoritative_material_gaps') or [])
+                if 'authoritative_material_gaps' in row
+                else [m for m in (row.get('missing_materials') or []) if is_material_gap_entry(m)]
+            )
+            if material_gaps:
+                findings.append(CheckFinding(
+                    check_name='required_materials',
+                    severity='high',
+                    title=f'非★强制要求缺少证明材料：{title}',
+                    detail=(
+                        '；'.join(str(g) for g in material_gaps[:4])
+                        + '；须补齐关联企业证明材料，或驳回非真实要求/调整非强制属性'
+                    ),
+                    requirement_item_id=row.get('requirement_item_id'),
+                    section_key=row.get('section_key'),
+                ))
+                continue
         if status in {'responded', 'drafted'} and not (
             star and star_response_pending(row)
         ):

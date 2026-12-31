@@ -51,6 +51,7 @@ class ExportBody(BaseModel):
     bid_version_id: str
     document_version_id: str | None = None
     request_id: str | None = Field(default=None, max_length=128)
+    export_mode: Literal['formal', 'draft'] = 'formal'
     force_skip_gate: bool = False
     notes: str = Field(default='', max_length=2000)
     bidder_name: str = Field(default='', max_length=200)

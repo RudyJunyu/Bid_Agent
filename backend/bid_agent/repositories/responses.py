@@ -24,7 +24,7 @@ from bid_agent.core.waivers import (
     validate_waiver,
     waiver_error_message,
 )
-from bid_agent.repositories import reviews
+from bid_agent.repositories import assets as asset_repo, reviews
 from bid_agent.repositories.platform import ConflictError, NotFoundError, new_id, now, transaction
 from bid_agent.repositories.workspace import check_access
 
@@ -38,21 +38,13 @@ RESPONSE_STATUSES = (
 )
 DEVIATION_STATUSES = ('pending_review', 'no_deviation', 'positive', 'negative')
 PRESERVED_STATUSES = {'responded', 'waived', 'missing_material'}
-_AUTO_MISSING_PREFIXES = (
-    '待映射响应章节',
-    '章节正文待补充',
-    '未匹配到可用企业资产',
-    '关联资产已过期不可用：',
-    '企业资质／证明材料：',
-    '业绩／合同证明：',
-    '待补证明材料：',
-)
 _AUTO_SUMMARY_PREFIXES = ('可用资产：',)
 
 
 def _is_auto_missing_material(value: str) -> bool:
-    text = str(value or '').strip()
-    return any(text == prefix or text.startswith(prefix) for prefix in _AUTO_MISSING_PREFIXES)
+    from bid_agent.core.material_gaps import is_auto_missing_material
+
+    return is_auto_missing_material(value)
 
 
 def _is_auto_summary(value: str) -> bool:
@@ -146,7 +138,7 @@ def _apply_body_validity(item: dict, body: Any) -> dict:
             requirement_title=item.get('requirement_title'),
             requirement_text=requirement_text,
             category=item.get('requirement_category'),
-            clause_required=item.get('requirement_category') != 'scoring',
+            clause_required=True,
         )
     elif str(item.get('response_status') or '') == 'responded':
         item['formal_body_problem'] = 'missing_section'
@@ -616,20 +608,48 @@ def _list_for_bid_conn(
             params: list = [document_version_id]
             if latest_extractor is not None:
                 params.append(latest_extractor)
+            from bid_agent.services.score_coverage import is_structured_scoring_item
+
+            candidate_rows = conn.execute(
+                f'''SELECT id, category, field_key, normalized_value, title
+                    FROM requirement_items
+                    WHERE document_version_id=?
+                      AND category IN ('qualification','rejection','commercial','technical','scoring')
+                      AND COALESCE(review_status,'draft') <> 'rejected'
+                      AND NOT (category='scoring' AND review_status='conflict')
+                      {ext_sql}''',
+                tuple(params),
+            ).fetchall()
             active_ids = {
-                row['id']
-                for row in conn.execute(
-                    f'''SELECT id FROM requirement_items
-                        WHERE document_version_id=?
-                          AND category IN ('qualification','rejection','commercial','technical','scoring')
-                          AND COALESCE(review_status,'draft') <> 'rejected'
-                          AND NOT (category='scoring' AND review_status='conflict')
-                          {ext_sql}''',
-                    tuple(params),
-                ).fetchall()
+                row['id'] for row in candidate_rows
+                if row['category'] != 'scoring' or is_structured_scoring_item(dict(row))
             }
         rows = [row for row in rows if row['requirement_item_id'] in active_ids]
-    return _shape_matrix_rows(rows)
+    shaped = _shape_matrix_rows(rows)
+    _attach_authoritative_material_gaps(shaped, bid['project_id'], user, conn=conn)
+    return shaped
+
+
+def _attach_authoritative_material_gaps(items: list[dict], project_id: str, user: Principal, *, conn=None) -> None:
+    """Attach live material gaps recomputed from current linked assets.
+
+    Every reader (matrix UI, review run, approval/check gate, export snapshot)
+    goes through this so cleared ``missing_materials_json`` cannot hide missing
+    proof files.  Never reads uncommitted nested transactions.
+    """
+    if not items:
+        return
+    from bid_agent.services.material_readiness import authoritative_row_material_gaps
+
+    linked_assets = asset_repo.list_for_project(
+        project_id, user, usable_only=False, conn=conn,
+    )
+    for item in items:
+        gaps = authoritative_row_material_gaps(item, linked_assets)
+        item['authoritative_material_gaps'] = gaps
+        item['missing_materials'] = list(dict.fromkeys([
+            *(item.get('missing_materials') or []), *gaps,
+        ]))
 
 
 def list_for_bid(
@@ -882,6 +902,9 @@ def get_response(response_id: str, user: Principal) -> dict:
         )
         body = item.pop('section_body_markdown', None)
         _apply_body_validity(item, body)
+        _attach_authoritative_material_gaps(
+            [item], item['project_id'], user, conn=conn,
+        )
         return _decorate_clause_trace(_decorate_section_link(item))
 
 
@@ -1002,7 +1025,6 @@ def update_response(
             status == 'responded'
             and not confirm_deviation
             and (status_changed or section_touched)
-            and row.get('requirement_category') != 'scoring'
         ):
             if not next_section:
                 raise ValueError('正式响应需要关联包含实质性正文的响应章节，请先完善章节正文')
@@ -1015,7 +1037,7 @@ def update_response(
                     str(row.get('requirement_raw_text') or '').strip(),
                 ])),
                 category=row.get('requirement_category'),
-                clause_required=row.get('requirement_category') != 'scoring',
+                clause_required=True,
             )
             if problem:
                 from bid_agent.core.body_validity import formal_body_problem_label
@@ -1024,21 +1046,44 @@ def update_response(
                     + '；请先完善本章正文（不能使用占位正文），再标记为已响应'
                 )
 
-        if missing_materials is not None:
-            materials = json.dumps(missing_materials, ensure_ascii=False)
-        elif derived_missing_materials is not None:
-            try:
-                previous_materials = json.loads(row['missing_materials_json'] or '[]')
-            except (TypeError, ValueError):
-                previous_materials = []
-            custom_missing = [
-                material for material in previous_materials
-                if not _is_auto_missing_material(material)
+        from bid_agent.services.material_readiness import authoritative_row_material_gaps
+
+        live_row_view = {**row, 'missing_materials': []}
+        live_material_gaps = authoritative_row_material_gaps(
+            live_row_view,
+            asset_repo.list_for_project(row['project_id'], user, usable_only=False, conn=conn),
+        )
+        previous_materials: list = []
+        try:
+            previous_materials = json.loads(row['missing_materials_json'] or '[]')
+        except (TypeError, ValueError):
+            previous_materials = []
+        source_for_custom = missing_materials if missing_materials is not None else previous_materials
+        custom_missing = [
+            material for material in (source_for_custom or [])
+            if material and not _is_auto_missing_material(material)
+        ]
+        if derived_missing_materials is not None:
+            section_flags = [
+                entry for entry in derived_missing_materials
+                if entry in ('待映射响应章节', '章节正文待补充')
             ]
-            merged = list(dict.fromkeys([*derived_missing_materials, *custom_missing]))
-            materials = json.dumps(merged, ensure_ascii=False)
         else:
-            materials = row['missing_materials_json']
+            # Recompute section reminders from the post-update state; never
+            # resurrect stale '待映射响应章节' from before section_id was set.
+            section_flags = []
+            if status == 'uncovered' or not next_section:
+                if status in {'uncovered', 'mapped'}:
+                    section_flags.append('待映射响应章节')
+            elif status == 'mapped' and not has_substantive_content(next_section_body or ''):
+                section_flags.append('章节正文待补充')
+        # Persist live material gaps into missing_materials_json on every write so
+        # client PATCH missing_materials=[] or SQL-auditing tools cannot observe
+        # an artificially cleared material-gap column.
+        merged_materials = list(dict.fromkeys([
+            *section_flags, *live_material_gaps, *custom_missing,
+        ]))
+        materials = json.dumps(merged_materials, ensure_ascii=False)
 
         next_summary = row['response_summary'] if response_summary is None else response_summary
         next_notes = row['notes'] if notes is None else notes

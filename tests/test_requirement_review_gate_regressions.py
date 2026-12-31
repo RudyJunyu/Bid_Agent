@@ -357,6 +357,14 @@ def test_compliance_review_rejects_mismatched_doc_version_and_hash_matches_expor
     assert mismatch.status_code == 400, mismatch.text
     assert '版本不一致' in mismatch.json()['detail']
 
+    for s in client.get(f'/v1/bid-versions/{bid_id}').json()['sections']:
+        if not (s.get('body_markdown') or '').strip():
+            filled = client.patch(
+                f'/v1/bid-sections/{s["id"]}',
+                json={'body_markdown': f'{s["title"]}：本章已按招标文件要求编制完整说明，内容完整。'},
+            )
+            assert filled.status_code == 200, filled.text
+
     review = client.post(
         f'/v1/projects/{pid}/review-runs',
         json={'bid_version_id': bid_id, 'document_version_id': vid, 'use_llm': False},

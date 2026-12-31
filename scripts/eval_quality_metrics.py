@@ -2308,6 +2308,9 @@ def evaluate_sample(
     current_doc_version = result.get('document_version_id')
     today = _today_utc8()
     conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+    # Use in-memory temp store so read-only analytics sorting never needs to create
+    # OS temp files (restricted Temp directories / AV folder protection).
+    conn.execute('PRAGMA temp_store = MEMORY')
     conn.row_factory = sqlite3.Row
     try:
         section_columns = _table_columns(conn, 'bid_sections')

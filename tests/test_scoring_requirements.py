@@ -385,6 +385,11 @@ def test_outline_preview_is_read_only_and_protects_linked_legacy_responses(clien
     assert len(legacy_rows) == 2
     legacy_ids = {row['requirement_item_id'] for row in legacy_rows}
     for row in legacy_rows:
+        seeded = client.patch(
+            f'/v1/bid-sections/{row["section_id"]}',
+            json={'body_markdown': f'{row["requirement_title"]}响应正文：按评分标准编制完整方案并附对应说明材料。'},
+        )
+        assert seeded.status_code == 200, seeded.text
         patched = client.patch(
             f'/v1/requirement-responses/{row["id"]}',
             json={

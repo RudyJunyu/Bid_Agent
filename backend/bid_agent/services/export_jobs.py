@@ -23,17 +23,21 @@ def start(project_id: str, body, user) -> dict:
     version = get_version(version_id, user, write=True)
     if version['project_id'] != project_id:
         raise ConflictError('文档版本不属于当前项目')
+    export_mode = getattr(body, 'export_mode', 'formal') or 'formal'
     bid_export.validate_export(
         project_id,
         user,
         bid_version_id=body.bid_version_id,
+        export_mode=export_mode,
+        template_id=body.template_id,
         force_skip_gate=body.force_skip_gate,
         notes=body.notes,
     )
     options = {
         'bid_version_id': body.bid_version_id,
         'template_id': body.template_id,
-        'force_skip_gate': body.force_skip_gate,
+        'export_mode': export_mode,
+        'force_skip_gate': body.force_skip_gate if export_mode == 'formal' else False,
         'notes': body.notes,
         'bidder_name': body.bidder_name,
         'convert_pdf': body.convert_pdf,
@@ -63,6 +67,7 @@ def execute_job(job_id: str, lease_token: str) -> bool:
                 user,
                 bid_version_id=options['bid_version_id'],
                 template_id=options['template_id'],
+                export_mode=options.get('export_mode', 'formal'),
                 force_skip_gate=options['force_skip_gate'],
                 notes=options['notes'],
                 bidder_name=options['bidder_name'],

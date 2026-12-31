@@ -508,41 +508,65 @@ def unlink_from_project(project_id: str, asset_id: str, user: Principal) -> dict
     return {'project_id': project_id, 'asset_id': asset_id, 'linked': False}
 
 
+def _list_for_project_read_conn(
+    conn, project_id: str, *, usable_only: bool = False, decorate: bool = False,
+) -> list[dict]:
+    """Read-only linked-asset query on a caller-owned connection.
+
+    Skips nested write transactions and ``_refresh_all_expired`` writes (``usable``
+    and ``expired`` are already computed from current date fields), and fetches
+    latest version rows in one batched query instead of N+1 decorated lookups.
+    """
+    rows = conn.execute(
+        '''SELECT a.*, l.linked_at, l.linked_by
+           FROM project_asset_links l
+           JOIN enterprise_assets a ON a.id=l.asset_id
+           WHERE l.project_id=?
+           ORDER BY l.linked_at DESC''',
+        (project_id,),
+    ).fetchall()
+    result: list[dict] = []
+    for row in rows:
+        item = _public_asset(row)
+        item['linked_at'] = row['linked_at']
+        item['linked_by'] = row['linked_by']
+        item['usable'] = _is_usable(item)
+        if usable_only and not item['usable']:
+            continue
+        result.append(item)
+    asset_ids = [str(item['id']) for item in result]
+    latest_by_asset: dict[str, dict] = {}
+    if asset_ids:
+        placeholders = ','.join('?' for _ in asset_ids)
+        for vrow in conn.execute(
+            f'''SELECT id,asset_id,version,file_name,media_type,sha256,size_bytes,
+                       created_by,created_at,notes
+                FROM enterprise_asset_versions
+                WHERE asset_id IN ({placeholders})
+                ORDER BY asset_id, version DESC''',
+            tuple(asset_ids),
+        ).fetchall():
+            latest_by_asset.setdefault(str(vrow['asset_id']), dict(vrow))
+    for item in result:
+        raw_latest = latest_by_asset.get(str(item['id']))
+        item['latest_version'] = _decorate_version(conn, dict(raw_latest)) if (decorate and raw_latest) else raw_latest
+    return result
+
+
 def list_for_project(
     project_id: str,
     user: Principal,
     *,
     usable_only: bool = False,
+    conn=None,
 ) -> list[dict]:
+    if conn is not None:
+        check_access(conn, project_id, user)
+        return _list_for_project_read_conn(conn, project_id, usable_only=usable_only)
     with transaction(immediate=True) as conn:
         check_access(conn, project_id, user)
         _refresh_all_expired(conn, 'default')
-        rows = conn.execute(
-            '''SELECT a.*, l.linked_at, l.linked_by
-               FROM project_asset_links l
-               JOIN enterprise_assets a ON a.id=l.asset_id
-               WHERE l.project_id=?
-               ORDER BY l.linked_at DESC''',
-            (project_id,),
-        ).fetchall()
-        result = []
-        for row in rows:
-            item = _public_asset(row)
-            item['linked_at'] = row['linked_at']
-            item['linked_by'] = row['linked_by']
-            latest = conn.execute(
-                '''SELECT id,asset_id,version,file_name,media_type,sha256,size_bytes,
-                          created_by,created_at,notes
-                   FROM enterprise_asset_versions WHERE asset_id=?
-                   ORDER BY version DESC LIMIT 1''',
-                (item['id'],),
-            ).fetchone()
-            item['latest_version'] = _decorate_version(conn, dict(latest)) if latest else None
-            item['usable'] = _is_usable(item)
-            if usable_only and not item['usable']:
-                continue
-            result.append(item)
-        return result
+        return _list_for_project_read_conn(conn, project_id, usable_only=usable_only, decorate=True)
 
 
 def _decorate_version(conn, version: dict) -> dict:

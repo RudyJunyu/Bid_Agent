@@ -290,6 +290,13 @@ def test_http_boilerplate_blocked_but_completed_clause_passes_zero_force(client)
     )
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()['row']['formal_body_problem'] is None
+    for other in client.get(f'/v1/bid-versions/{bid_id}').json()['sections']:
+        if not (other.get('body_markdown') or '').strip():
+            filled = client.patch(
+                f'/v1/bid-sections/{other["id"]}',
+                json={'body_markdown': f'{other["title"]}：本章已按招标文件要求编制完整说明，内容完整。'},
+            )
+            assert filled.status_code == 200, filled.text
 
     review = client.post(
         f'/v1/projects/{project_id}/review-runs',

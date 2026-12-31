@@ -319,6 +319,11 @@ def _local_context_bounds(
     return start, end
 
 
+# Two-char bigrams that are too generic to prove two phrases refer to the same
+# metric subject (e.g. 故障响应 vs 故障修复 share "故障" but are different metrics).
+_NON_DISCRIMINATIVE_SUBJECT_BIGRAMS = {'故障'}
+
+
 def _subject_terms_in_window(
     segment: str, start: int, end: int, match_start: int, match_end: int,
 ) -> frozenset[str]:
@@ -454,23 +459,28 @@ def _quantity_condition_status(
     unit_items = [o for o in offered_values if o['value'][0] == req_unit]
     if not unit_items:
         return 'fail'
+    req_pkgs = {s for s in subjects if _PACKAGE_TAG_RE.match(s)}
     primary: list[dict[str, Any]] = []
     for o in unit_items:
-        overlap = bool(subjects and (subjects & o['subjects']))
+        off_subjects = set(o['subjects'])
+        off_pkgs = {s for s in off_subjects if _PACKAGE_TAG_RE.match(s)}
+        # Package-labelled values only belong to a condition carrying the same
+        # package tag (never borrowed for an un-packaged total or another package).
+        if off_pkgs and not (req_pkgs & off_pkgs):
+            continue
+        overlap = bool((subjects & off_subjects) - _NON_DISCRIMINATIVE_SUBJECT_BIGRAMS)
         if overlap:
             primary.append(o)
             continue
-        # Explicit actual-value assertions enter the pool when single-condition or
-        # unattributed; unrelated subject-bound metrics do not cross-contaminate.
-        if ACTUAL_ASSERTION_RE.search(o['ctx']) and (
-            is_single_condition or not subjects or not o['subjects']
-        ):
+        # Offered value states its own non-package metric subject (e.g. 包装完成,
+        # 配送, 午餐休息, 故障修复): never bind it by unit + bound fallback or an
+        # ACTUAL keyword alone. Only genuinely unattributed values ("实际为8小时",
+        # bare "不超过2小时") may use modal/actual context without overlap.
+        off_non_pkg_subjects = off_subjects - off_pkgs
+        if off_non_pkg_subjects:
+            continue
+        if ACTUAL_ASSERTION_RE.search(o['ctx']) or (is_single_condition and o.get('has_bound')):
             primary.append(o)
-    if not primary and is_single_condition:
-        primary = [
-            o for o in unit_items
-            if o.get('has_bound') or ACTUAL_ASSERTION_RE.search(o['ctx'])
-        ]
     if not primary:
         return 'fail'
     satisfying = [o['value'] for o in primary if _meets_quantity(required_value, o['value'])]

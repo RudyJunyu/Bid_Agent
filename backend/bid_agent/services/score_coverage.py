@@ -18,17 +18,19 @@ from bid_agent.core.package_scope import (
 )
 
 
-def parse_score_value(text: str | None) -> float | None:
+def parse_score_value(text: str | None, *, allow_bare: bool = True) -> float | None:
     """Parse a score from human-confirmed values, criteria, or titles.
 
     Returns ``None`` only when no numeric score exists; ``0`` is a valid score
     and callers must check ``is None`` instead of truthiness.
+    ``allow_bare=False`` disables the bare-number fullmatch branch so section
+    numbers in titles (``7.1`` / ``2.2.2``) are never read as score points.
     """
     raw = str(text or '').strip()
     if not raw:
         return None
-    direct = re.fullmatch(r'(\d+(?:\.\d+)?)\s*分?', raw)
-    if direct:
+    direct = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(分?)', raw)
+    if direct and (allow_bare or direct.group(2) == '分'):
         return float(direct.group(1))
     for pattern in (
         r'满分\s*[:：]?\s*(\d+(?:\.\d+)?)\s*分?',
@@ -50,6 +52,32 @@ def format_score(score: float | int | None) -> str:
         return ''
     number = int(value) if value.is_integer() else round(value, 2)
     return f'{number}分'
+
+
+def is_structured_scoring_item(item: dict) -> bool:
+    """Whether a ``category=scoring`` record is an actionable scoring item.
+
+    Canonical scoring-table items carry ``field_key=score:...``.  Non-table items
+    (manual or LLM/refined entries) must carry an explicit score in their
+    ``normalized_value`` or title.  Coarse section snippets classified as scoring
+    (``field_key=None``, ``normalized_value=None``, e.g. ``7.1`` or ``1. 评标方法``)
+    are chapter-level noise, not scoring criteria: keeping them out of scoring
+    matrices, outlines and score coverage prevents fake scores like ``7.1分`` and
+    keeps them from bypassing requirement checks as ``category='scoring'``.
+    """
+    category = item.get('category')
+    if category is None:
+        category = item.get('requirement_category')
+    if category != 'scoring':
+        return False
+    field_key = str(item.get('field_key') or item.get('requirement_field_key') or '').strip()
+    if field_key.startswith('score:'):
+        return True
+    value = item.get('normalized_value') if item.get('normalized_value') is not None else item.get('requirement_value')
+    if parse_score_value(value) is not None:
+        return True
+    title = item.get('title') if item.get('title') is not None else item.get('requirement_title')
+    return parse_score_value(title, allow_bare=False) is not None
 
 
 def normalize_group(value: str | None) -> str:
@@ -115,14 +143,16 @@ def scoring_matrix_from_requirements(items: list[dict]) -> list[dict]:
         # confirmation (conflict) must not enter auto-generated outlines.
         if item.get('review_status') in {'rejected', 'conflict'}:
             continue
+        if not is_structured_scoring_item(item):
+            continue
         title = (item.get('title') or item.get('field_key') or f'评分项{index + 1}').strip()
         value = (item.get('normalized_value') or '').strip()
         criteria = (item.get('raw_text') or value).strip()
         score = parse_score_value(value)
         if score is None:
-            score = parse_score_value(criteria)
+            score = parse_score_value(criteria, allow_bare=False)
         if score is None:
-            score = parse_score_value(title)
+            score = parse_score_value(title, allow_bare=False)
         rows.append({
             'seq': len(rows) + 1,
             'requirement_item_id': item.get('id'),
@@ -180,9 +210,20 @@ def build_aligned_outline(
         child_id = f"score_{row['seq']}"
         score = row.get('score')
         score_suffix = f"（{format_score(score)}）" if score is not None else ''
+        item_scope = requirement_scope({
+            'field_key': row.get('field_key'),
+            'title': row.get('item'),
+            'category': 'scoring',
+        })
+        display_item = str(row['item'])
+        if item_scope.get('scope') == SCOPE_SINGLE and item_scope.get('packages'):
+            pkg_label = str(item_scope['packages'][0])
+            title_packages = set(section_scope_info(display_item).get('packages') or [])
+            if pkg_label not in title_packages:
+                display_item = f'{display_item}（{pkg_label}）'
         parent['children'].append({
             'id': child_id,
-            'title': f"{row['item']}{score_suffix}",
+            'title': f"{display_item}{score_suffix}",
             'level': 2,
             'children': [],
             'scoring_item': row['item'],
@@ -311,6 +352,102 @@ def compute_score_coverage(scoring_rows: list[dict], sections: list[dict]) -> di
         'mapping': mapping,
         'section_titles': titles,
     }
+
+
+def apply_identity_score_mappings(
+    coverage: dict[str, Any],
+    scoring_rows: list[dict],
+    sections: list[dict],
+    score_coverage: dict | None,
+) -> dict[str, Any]:
+    """Overlay persisted identity mappings onto title-based score coverage.
+
+    Title matching alone cannot recognise a package-scoped item whose generated
+    section title omitted ``（第X包）``.  Persisted ``requirement_mapping`` and
+    ``field_key_mapping`` resolve such rows when the target section still exists
+    and does not explicitly belong to a conflicting package.
+    """
+    from bid_agent.core.package_scope import section_conflicts_scope
+
+    result = dict(coverage)
+    section_list = list(sections or [])
+    section_by_key = {
+        str(section.get('section_key') or section.get('id') or ''): section
+        for section in section_list
+        if (section.get('section_key') or section.get('id'))
+    }
+    title_to_key: dict[str, str] = {}
+    for section in section_list:
+        title = str(section.get('title') or '')
+        if title:
+            title_to_key.setdefault(title, str(section.get('section_key') or title))
+
+    title_mapping = dict(coverage.get('mapping') or {})
+    previous_uncovered = {
+        str(item.get('item') or ''): item
+        for item in (coverage.get('uncovered') or [])
+    }
+    req_mapping = (score_coverage or {}).get('requirement_mapping') or {}
+    fk_mapping = (score_coverage or {}).get('field_key_mapping') or {}
+
+    merged_mapping: dict[str, str] = {}
+    uncovered: list[dict] = []
+    covered = 0
+    for row in scoring_rows or []:
+        label = str(row.get('item') or '')
+        req_id = str(row.get('requirement_item_id') or '')
+        fk = str(row.get('field_key') or '')
+        row_scope = requirement_scope({
+            'field_key': row.get('field_key'),
+            'title': label,
+            'category': 'scoring',
+        })
+
+        chosen_key = None
+        # Prefer persisted identity mapping over fuzzy title mapping when valid.
+        candidate_key = ''
+        if req_id and str(req_mapping.get(req_id) or '') in section_by_key:
+            candidate_key = str(req_mapping[req_id])
+        elif fk and str(fk_mapping.get(fk) or '') in section_by_key:
+            candidate_key = str(fk_mapping[fk])
+        if candidate_key:
+            sec_info = section_scope_info(str(section_by_key[candidate_key].get('title') or ''))
+            if not section_conflicts_scope(row_scope, sec_info):
+                chosen_key = candidate_key
+
+        if chosen_key is None:
+            existing = title_mapping.get(label)
+            existing_key = str(existing or '')
+            if existing_key in section_by_key:
+                sec_info = section_scope_info(str(section_by_key[existing_key].get('title') or ''))
+            elif existing_key in title_to_key:
+                existing_key = title_to_key[existing_key]
+                sec_info = section_scope_info(str(section_by_key[existing_key].get('title') or ''))
+            else:
+                existing_key = ''
+                sec_info = None
+            if existing_key and sec_info is not None and not section_conflicts_scope(row_scope, sec_info):
+                chosen_key = existing_key
+
+        if chosen_key:
+            covered += 1
+            merged_mapping[label] = chosen_key
+        else:
+            prev = previous_uncovered.get(label) or {}
+            uncovered.append({
+                'item': label,
+                'score': row.get('score'),
+                'best_score': prev.get('best_score', 0.0),
+            })
+
+    total = int(coverage.get('total') or len(scoring_rows or []))
+    result.update({
+        'mapping': merged_mapping,
+        'covered': covered,
+        'uncovered': uncovered,
+        'coverage_rate': round((covered / total) if total else 1.0, 4),
+    })
+    return result
 
 
 def _suggest_section(title: str, criteria: str) -> str:

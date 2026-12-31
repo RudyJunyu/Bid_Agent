@@ -13,9 +13,9 @@
 
 | 能力 | 落点 | 说明 |
 |---|---|---|
-| 阶段闸门 | `services/stage_gates.py` | check 受高风险未闭环拦截 |
+| 阶段闸门 | `services/stage_gates.py` | check 受高风险未闭环拦截；另在 `force_skip_high_risk` 分支前强制执行 `_check_stars`（★ 正式响应与材料、全部 `responded` 行正文/评分自身区块实质无占位、非★ `is_mandatory` 且 `responded` 行权威材料无缺口），不可强制跳过 |
 | 评分对齐目录／章节 | `bid_outline`／`bid_sections` | 目录自动 outline；正文就地保存；`build_aligned_outline` 的 `score_coverage`（`covered`／`uncovered`／`coverage_rate`）按真实身份映射与有效章节集合推导，不再写死 100% |
-| 响应矩阵（B13） | `response_matrix`／`requirement_responses` | 可提示可用／过期企业资产；矩阵内容变化（含偏离字段）同事务撤销审批并重开 check；PATCH 支持 `expected_updated_at` 乐观锁（冲突 409）；按章查询严格按 `section_id` 精确匹配；偏离状态独立建模且人工备注不导出。默认 `rows` 保留人工历史行可追溯（标 `is_orphan`／`requirement_review_status`），传 `?include_orphans=false` 只返回活跃行；`summary`、`missing_materials`、`warnings` 与导出／审查／合规／投标分析只按活跃行计算（rejected／评分 conflict／旧 `extractor_version` 行不混入汇总） |
+| 响应矩阵（B13） | `response_matrix`／`requirement_responses`／`material_readiness`／`core/material_gaps.py` | 权威材料缺口按当前项目已关联可用/过期企业资产（`usable`、有附件版本、`material_coverage` 与包号）实时重算为 `authoritative_material_gaps` 并合并进 `missing_materials`（客户端 `missing_materials=[]` 清不掉自动缺口）；评分行标 `responded` 同样要求自身区块实质无 `【待补充】`（评分材料缺口产 `required_materials` `high` 供人工承担，评分正文问题为不可接受硬门禁）；非结构化伪评分（无 `score:` 字段且无显式 `分` 值的 `category=scoring` 粗块）不进活跃行与自动重建；矩阵可提示可用／过期企业资产；矩阵内容变化（含偏离字段）同事务撤销审批并重开 check；PATCH 支持 `expected_updated_at` 乐观锁（冲突 409）；按章查询严格按 `section_id` 精确匹配；偏离状态独立建模且人工备注不导出。默认 `rows` 保留人工历史行可追溯（标 `is_orphan`／`requirement_review_status`），传 `?include_orphans=false` 只返回活跃行；`summary`、`missing_materials`、`warnings` 与导出／审查／合规／投标分析只按活跃行计算（rejected／评分 conflict／旧 `extractor_version` 行不混入汇总） |
 | 企业资产（B09） | `enterprise_assets`／`repositories/asset_parsing.py`／`services/asset_parsing.py` | 过期不可用于生成；附件版本可异步解析、抽取 9 类字段并人工确认；仅最新附件版本的确认字段同步主数据并记录来源，历史附件字段只留校对记录；上传新附件版本使已审核资产转 `pending_review`；确认字段生成证据块 |
 | 企业资产附件解析 | `services/asset_parse_jobs.py` | `kind=asset_parse`；复用 `parse_version`／`ParsedDocument`；结果写 `enterprise_asset_parses`，字段写 `enterprise_asset_fields`；阶段 `asset_verifying/asset_parsing/asset_normalizing/asset_extracting/asset_saving` |
 | 证据检索（B10） | `evidence_search`／`index_versions` | 项目内关键词；Recall@K；企业资产按附件版本切块，已确认字段单独成块，过期／停用不可检索 |
@@ -25,7 +25,7 @@
 | 审查审批（B15） | `compliance_*`／`audit_logs` | 高风险必填备注；任务批准。标题或正文变化、响应矩阵内容变化、发现状态变更后，该标书版本的批准失效，check 需重新通过；`compliance-v4` 含跨章节一致性检查（仅跨章冲突触发、金额/期限归一化、姓名边界识别） |
 | 评分表结构化解析 | `services/scoring_table.py`／`services/scoring_requirements.py` | 从解析表块确定性抽评分项（title／criteria／score／dimension／clause／group／tiers／proofs）；多包分组；跨页 `pending_row` 合并与页碎片续行拼接；评分身份含维度／条款号／occurrence，同名歧义项分别保留并标记待核对；无打分列按“名称（N分）”子项拆分；规范化 `field_key` 要求项并同步进目录/矩阵/成章；目录持久化 `field_key_mapping`／`requirement_mapping`；预览只读，旧候选与关联响应草稿保护为 `conflict` 待核对；直接重新抽取复用同一合并规则 |
 | 投标分析三视图 | `services/bid_analysis.py`／`api/routes/analysis.py` | 只读组合、无新表：`scoring-analysis`（评分表为主源、稳定评分行 id、分组小计/完整性 warnings/未匹配旧评分项/驳回记录、人工确认分值优先并保留原表分值）、`risk-checklist`（qualification+rejection 条款 + 资产匹配）、`material-gaps`（按独立 id 去重、透传评分警告并排除驳回项） |
-| 导出模板（B14） | `export_templates`／`custom_templates`／`docx_export`／`pdf_convert` | full／technical／commercial／dark_technical 及管理员上传的 DOCX 外壳模板（支持 `dark_bid` 选项，默认清空模板示例正文保留页面设置/页眉页脚/样式）；页码／目录 TOC 域（1-4 级）／评分索引／商务与技术偏离表／全量响应矩阵；正文 Markdown `#`–`######` 映射 Heading 1–6；可选 LibreOffice PDF（PDF 失败整体阻断且不产生半套记录，结果写入 DOCX checklist）；始终导出当前已保存正文 |
+| 导出模板（B14） | `export_templates`／`custom_templates`／`docx_export`／`pdf_convert` | full／technical／commercial／dark_technical 及管理员上传的 DOCX 外壳模板（支持 `dark_bid` 选项，默认清空模板示例正文保留页面设置/页眉页脚/样式）；页码／目录 TOC 域（1-2 级，预填带自动编号前缀与估算页码的真实缓存条目、标准内置小写 `toc 1`/`toc 2` 样式 `TOC1`/`TOC2`、`BidSecBookmark*` 书签与 `PAGEREF` 域，`目录` 标题为 Normal 样式不入目录，Word 刷新后正文页码偏移为 0）／评分索引／商务与技术偏离表／全量响应矩阵；正文 Markdown `#`–`######` 在所属章节层级映射（保留 H4–H6 映射契约）；章节标题与正文标题剥离叠层编号，纯数字标题渲染为 `条款 N`；PDF 拍平单行管道表还原原生表并清理页脚；导出支持 `export_mode=formal`（默认）与 `draft`；可选 LibreOffice PDF（PDF 失败整体阻断且不产生半套记录，结果写入 DOCX checklist）；始终导出当前已保存正文 |
 | 统一后台任务 | `repositories/jobs.py`／`refine_jobs.py`／`export_jobs.py`／`section_jobs.py`／`asset_parse_jobs.py` | `kind=parse/requirement_refine/export/section_generation/asset_parse`；精抽、导出、章节批量生成与附件解析返回 202；非解析结果存成功任务事件；导出排队前与执行前均校验闸门 |
 | 运维演练（B16） | `scripts/drill_*`、`docs/operations/drills.md` | 备份哈希／健康延迟探测，非生产 RTO 签字 |
 | MinerU 状态 | `/v1/integrations/mineru` | 只读返回 `configured`／脱敏 token，绝不返回明文 token |
@@ -102,6 +102,20 @@ GET /v1/bid-versions/{id}/material-gaps
 - `material-gaps`：按 `priority`（high／medium）、`category`、`status` 聚合缺口；评分缺口优先取评分表项；`asset_gap_count` 为过期／缺失资产提示数。
 - 上下文加载：`_load_context` 通过 `jobs.latest_version_job(version_id, user, kind='parse')` 与 `jobs.get_result` 读取最新解析 `blocks`，异常时降级为空列表（分析仍基于要求与章节运行）。
 - 前端：`frontend/web/workspace.{html,css,js}` 的「投标分析」视图，摘要显示来源、评分表张数、总项数／可识别分值／已映射／已起草／待处理，项内附 `group`、`dimension` 标签。
+
+## 2027-01-01 第八轮硬门禁、导出模式与验收脚本边界补充
+
+- **硬门禁层级（正式路径 `export_mode='formal'`，均不可被 force 参数绕过）**：
+  - 评审/审批/闸门共享 `_check_stars`（`repositories/reviews.py`）：无效豁免（另有检查）、`require_star_responses`（全部活跃 ★ 行 `responded` 且有正文、无 `formal_body_problem`、无 `missing_materials` 与章节包冲突）、`require_formal_response_bodies`（所有 `responded` 非评分行与 `responded` 评分行正文/自身区块实质且无 `【待补充】`）、`require_non_star_mandatory_materials`（`is_mandatory=True` 非星标非评分且 `responded` 的行 `authoritative_material_gaps` 必须为空；合法 `waived` 豁免、驳回项与非强制行除外）。
+  - `approve_run` 中上述硬门禁先于 `force` 高风险跳过逻辑执行；`stage_gates.mark_stage('check')` 中 `check_project_stars` 先于 `force_skip_high_risk` 分支执行；`bid_export.validate_export` 中上述硬门禁与**模板范围内章节非空/无占位检查**均先于 `force_skip_gate` 分支执行。因此脚本把非★强制 `responded` 缺材料行调用 `/decide` 接受风险会返回 400。
+  - 未标 `responded`（如 `drafted`）的非★行材料发现不属于上述硬门禁，仍可由人通过 `/review-findings/{id}/decide` 做风险接受（写入 `decided_by`/notes/审计）；所以“open_high 清零 + 接口 200”本身绝不等于真实人工复核完成。
+- **导出模式 `export_mode`**：`POST /v1/projects/{id}/export-jobs` 与 `bid_export.export_docx`/`validate_export` 接受 `export_mode='formal'|'draft'`（默认 `formal`，非法值 422）。任务选项持久化于既有 `jobs.options_json`（无 schema 迁移）；`draft` 在 `export_jobs.start` 强制写入 `force_skip_gate=False`，文件名在模板名后追加 `-draft`，封面有副标题 `（草稿预览·非正式）` 与红色警示段，正文保留可见 `【待补充】` 并清理 HTML 注释内部标记。工作台导出面板提供 `#exportMode` 下拉选择。
+- **伪评分与评分覆盖**：`score_coverage.is_structured_scoring_item` 判定可进入评分矩阵/自动目录/活跃评分行的评分要求（`field_key` 以 `score:` 开头，或 `normalized_value`/标题含显式 `分` 值）；非结构化粗块即使被确认也不生成伪评分项与伪章节（历史旧版本已落库的 `score_*` 伪章节不物理删除，重建目录新版本起生效）。单包评分项标题无包号时补 `（第X包）`；`scoring_coverage_check` 在标题匹配后应用 `apply_identity_score_mappings`（基于持久化 `field_key_mapping`/`requirement_mapping` 并拒绝跨包冲突章节）。
+- **正式三样例验收脚本**：
+  - `python scripts/run_three_sample_acceptance.py --work-dir <目录> [--use-llm] [--allow-script-body-edits] [--simulate-risk-decisions]`：默认离线规则成章（不读 `.env` LLM Key），不批量确认要求、不补写正文、不自动接受风险；`ai_original` 在成章刚结束即冻结 SQLite 快照，`script_adjusted` 与 `human_reviewed` 独立成段（默认 `performed=false, metrics=null`）；正式导出（`export-*.docx`）与草稿预览（`draft-*.docx`）分开保存，草稿永不计入正式通过。
+  - `python scripts/acceptance_report.py --check <summary.json>` / `--from-run-dir <运行目录>` / `--capture-human-snapshot ...`：校验单快照一致性（拒绝跨轮次混用），只读重算既有目录（`mode=ro` + `temp_store=MEMORY`），或供真实复核人凭 `--reviewer`/`--attestation` 采集 `human_reviewed` 阶段。
+  - 验收结论恒区分 `pipeline_zero_force_passed`（技术链路未用 force 且零模拟决策/零脚本补写地通过）、`human_review_completed`（真实人工复核完成）与 `business_acceptance_passed`（两者皆真才为 true）。详见 [第八轮复核修复报告](../evaluation/2027-01-01-round8-review-fixes.md)。
+
 
 ## 6. 验证
 

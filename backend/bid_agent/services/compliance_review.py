@@ -67,6 +67,7 @@ def create_review_run(
         linked_assets=linked_assets,
         outline_markdown=outline_markdown,
         bid_text=bid_text,
+        score_coverage=(bid or {}).get('score_coverage') or {},
         use_llm=use_llm,
         llm=llm,
     )

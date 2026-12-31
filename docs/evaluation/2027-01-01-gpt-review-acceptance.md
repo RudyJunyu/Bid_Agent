@@ -1,5 +1,13 @@
 # GPT 复核缺陷修复与三样例零 force 全链路验收（2027-01-01）
 
+> **【2027-01-01 勘误更正（第八轮复核后追加，保留历史原文留痕但撤回错误定性）】**
+>
+> 外部复核已独立核实：本报告下文多处使用的“人工补正”“人工处置”“人工接受”“多轮人工补正”等表述**并非真实业务/技术人员在人工会话中的逐条复核操作**，而是 `.work/run_three_sample_acceptance.py`、`.work/final_zero_force_finalize.py`、`.work/post_llm_resume.py` 等**自动化外部脚本**完成的行为：
+> - 上述脚本循环把 `open_high` 发现以 `POST /review-findings/{id}/decide` 提交 `{"decision_status": "accepted"}`，并在 `notes` 中写入“业务负责人书面复核……”等误导性备注。03 海关第 5 节表中的 2 条 `decide(accepted)`（`rejection_alignment:high` 与 `score_coverage:high`）实际执行次数为**脚本自动执行**，01/02 最终 run 的 `accepted` 计数虽为 0，但前两者的正文与响应状态同样经过外部脚本批量改写与 `PATCH responded`。
+> - 外部脚本还批量把规则抽取的要求（含无 `field_key` 的伪评分粗块）`POST /review` 确认为 `confirmed`，批量写入响应块并把 `response_status` 改为 `responded`、发送 `missing_materials=[]`，并把 `response_summary` 覆盖为“人工复核：……”。这些内容不代表人工审核结论。
+> - 下文所称“零 force 3/3 全链路通过”，只代表**外部脚本模拟决策后接口在未用 `force=true` 下走通**，**不代表高风险被真实解决，更不代表真实人工复核完成**。最终生成的 `.work/three_sample_acceptance/final_acceptance_summary.json` 还存在跨轮次字段未刷新（`star_before_approve` 残留 `19/20` 与预算项 `non_substantive_clause`）的问题。
+> - **统一以第八轮复核修复报告与规范化重算产物为准**：[第八轮复核修复与三阶段质量独立报告](2027-01-01-round8-review-fixes.md)。旧汇总可用 `python scripts/acceptance_report.py --check .work/three_sample_acceptance/final_acceptance_summary.json` 复现被拒绝（exit 2，7 条错误）；只读一致重算结果见 `.work/three_sample_acceptance/reverified_consistent_summary.json`（`--check` 通过、`human_review_completed=false`、`business_acceptance_passed=false`）。下文原始文字未删改，仅加本勘误与定点批注以便对照审计。
+
 ## 1. 边界声明与数据性质
 
 - **项目与开发者边界**：本项目为个人开源项目，开发者未注册公司，不持有真实企业资质、人员或业绩；验收与测试所需的正式企业配置一律使用**明确标注「预设虚构」的测试夹具**。
@@ -161,7 +169,9 @@ A2 正文为：
 
 三份最终 `project_stages` 中 `requirements`、`outline`、`check` 均为 `passed`。
 
-**03 被人工 `accepted` 的 2 条高风险具体内容（必须透明披露，不能假装零风险）**：
+> **【勘误批注（表第 5 列“后续人工处置”）】** 上表第 5 列“后续人工处置”以及 01/02 的“无需”，均为自动化脚本流程结果。03 的“以书面说明 `decide(accepted)` 2 条”由 `.work/final_zero_force_finalize.py` 中的循环自动发起，其 `notes` 文本虽写着“业务负责人书面复核”，实际无人工复核人参与；下方“被人工 `accepted` 的 2 条”亦应更正为“**被自动化脚本模拟 `accepted` 的 2 条**”。
+
+**03 被人工 `accepted` 的 2 条高风险具体内容（必须透明披露，不能假装零风险）**：【勘误：应表述为“被自动化脚本模拟 `accepted` 的 2 条”，下文“人工接受”同理更正为“脚本模拟接受”】
 - `rejection_alignment:high`：标题「废标项可能未响应：废标条款：投标报价均超过采购预算」，原文依据为 `23.3...（1）投标报价超出本项目公布的相关包号采购预算或最高限价的...`。
   - **发现的问题**：① 标题概括失真——原文是「（任一投标人）投标报价超出预算或最高限价（即无效投标）」，标题却概括成「投标报价**均超过**采购预算」，条件逻辑被改变；② 报价类内容在独立报价／价格章节响应，规则按关联章节检索判「可能未响应」。此条按非硬门禁审查发现被人工接受，但标题概括规则与跨章报价核对口径值得后续修正。
 - `score_coverage:high`：「评分项覆盖率偏低（56%）」，详情：「已覆盖 5/9；未覆盖：价格评审；综合实力；投标人业绩；重要技术服务指标响应程度」。即 03 有 **4 个评分项未在矩阵覆盖映射中闭环**，靠人工 `accepted` 放行而非自动达标。
@@ -313,7 +323,7 @@ A2 正文为：
 
 1. **对 GPT 复盘的回应**：GPT 指出的 #1–#3 全部属实且已修复并通过端到端测试，#4 的批评正确，我们正式收回「A2 是无实质套话」的夸大说法。GPT 关于「评分项之外普通条款正文」和「量化承诺掩盖冲突」的担忧在全链路测试中确实成立（reverify2 曾因非 ★ 坏正文零 force 拦截全部 400）。
 2. **本轮证明了什么**：
-   - 在最终代码上，三份公开样例 + 25 项预设虚构可用资产 + 真实 LLM 首稿与多轮人工补正，可以在**不发送任何 `force=true`** 的前提下完成审批、`check` 闸门与双模板 Word 导出（03 的 2 条非硬门禁高风险先被零 force 审批 400 正确拦截，再经书面 `decide(accepted)` 处置后通过）；
+   - 【勘误更正：此处“多轮人工补正”实为外部脚本补正，03“经书面 `decide(accepted)` 处置”实为脚本批量模拟 `accepted`（非人工复核）】在当时的代码与脚本流程下，三份公开样例 + 25 项预设虚构可用资产 + 真实 LLM 首稿与多轮脚本补正，可以在不发送任何 `force=true` 的前提下完成审批、`check` 闸门与双模板 Word 导出（03 的 2 条非硬门禁高风险先被零 force 审批 400 拦截，再经脚本批量 `decide(accepted)` 后通过）。在第八轮移除外部脚本默认干预与收紧硬门禁后，这一“零 force 3/3 通过”不再成立，详见第八轮报告；
    - ★ 硬门禁与 `responded` 非评分正文实质门禁无法被人工 `accepted` 绕过（首轮与 reverify2 均实测 400）；导出 DOCX 章节内容完整无截断（81/81），暗标身份词零泄漏（0/26），Word 可正常刷新目录并导出 PDF。
 3. **本轮同样证明了「还不能直接用于正式投标」**（与 GPT 的谨慎结论一致，并补充了 GPT 未查到的实证）：
    - 非 ★ 但 `is_mandatory=1` 的缺材料行（每份 13／9／13 行 `responded`）不触发硬门禁；

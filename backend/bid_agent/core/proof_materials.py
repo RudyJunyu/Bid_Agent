@@ -26,6 +26,39 @@ _ASCII_GAP_RE = re.compile(r'(?<=[0-9A-Za-z])\s+(?=[0-9A-Za-z])')
 _GRADE_TOKEN_RE = re.compile(r'(?:[A-Ca-c]|[一二三四五六七八九十]{1,3}|\d{1,2})\s*级')
 _OR_CONNECTOR_RE = re.compile(r'或者|或|任一|任一项|任一种|任选')
 _AND_CONNECTOR_RE = re.compile(r'并且|同时|以及|和|及|与')
+# Explicit exemption of the *provision/submission* act itself (never bare "无需盖章").
+PROOF_EXEMPTION_RE = re.compile(
+    r'(?:无需|无须|不需要|不需|不必|不用|免于|不再要求|不要求)\s*(?:提供|提交|出具|附送|随附|上传)'
+)
+_NON_DEMAND_SPLIT_RE = re.compile(
+    r'([，,。；;！!？?\n]+|但(?:是)?|然而|而(?=须|应|需|可))'
+)
+_PROHIBITED_FALSE_PROOF_RE = re.compile(r'(?:不得|禁止|严禁)\s*(?:提供|提交|出具|使用)')
+
+
+def mask_non_demand_segments(text: Any) -> str:
+    """Blank out explicitly exempted or falsification-prohibition sub-clauses.
+
+    Equal-length replacement preserves offsets and ``或``/``和`` grouping.  A
+    rejection condition such as ``未提供ISO9001的投标无效`` is NOT masked: absence
+    leading to invalid bid is still a proof obligation.  ``无需盖章`` is likewise
+    not masked because it waives the seal, not the document.
+    """
+    raw = compact_ascii(text)
+    parts = _NON_DEMAND_SPLIT_RE.split(raw)
+    for index in range(0, len(parts), 2):
+        part = parts[index]
+        exempt = PROOF_EXEMPTION_RE.search(part) is not None
+        false_proof = bool(_PROHIBITED_FALSE_PROOF_RE.search(part)) and (
+            '虚假' in part or '伪造' in part
+        )
+        if exempt or false_proof:
+            parts[index] = ' ' * len(part)
+    return ''.join(parts)
+
+
+def has_proof_exemption(text: Any) -> bool:
+    return PROOF_EXEMPTION_RE.search(str(text or '')) is not None
 
 
 def compact_ascii(text: Any) -> str:
@@ -274,7 +307,7 @@ def required_materials_for_text(text: str) -> list[dict]:
     raw = str(text or '')
     if not raw:
         return []
-    compact = compact_ascii(raw)
+    compact = mask_non_demand_segments(raw)
     compact_lower = compact.lower()
     matched: list[tuple[int, dict]] = []
     for rule in REQUIRED_MATERIAL_RULES:

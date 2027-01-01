@@ -407,6 +407,8 @@ Electron 默认连接 `http://127.0.0.1:8080`，使用其他端口时通过 `BID
 
 ## 开发进度
 
+第十轮正式投标门禁与验收可信度专项重构（2027-01-01，收口第九轮未闭合的变体绕过）：材料证明义务按 `explicit_proof`／`asset_hint`／`exempt` 三分离并与可改 `is_mandatory` 解耦；保护性要求驳回改为必填理由的普通驳回或申请人与独立审批人分离的双人流程（新增 `requirement_rejection_requests` 表，SQLite platform v16／PostgreSQL `b08_0008`，禁止自批，批准与要求变更同事务撤审批并重开 check，无凭据驳回不豁免）；量化校验改为指标对象、动作、包号、数值结构化绑定并修复简洁承诺与联合承诺误伤；验收汇总升级为 `acceptance-summary/v9`（构建与校验共用同一公式，人工指标与快照一致性、复核时间不早于快照），新增人工快照正式合并入口 `--merge-human-snapshot` 与 `--check --verify-db` 只读复核。实测 SQLite 全量 **667 passed、4 skipped**，一次性 PostgreSQL 17 全量 **671 passed、0 skipped**；三样例离线验收未关闭高风险 **15/36/34**，6 份正式导出全部 400 拦截、6 份草稿全部成功，工程门禁与验收一致性校验通过。**真实业务验收仍未通过**（本轮为离线规则成章、使用预设虚构夹具资产、未做真实人工签字与 Word 逐页验收，三样例仍待真实企业材料、真实模型首稿与人工复核）。详见[第十轮专项重构验收报告](docs/evaluation/2027-01-01-round10-gate-and-acceptance-refactor.md)、[投标闭环说明](docs/implementation/bid-pipeline.md)与[验证记录](docs/verification.md)。
+
 | 阶段       | 内容                                              | 状态   |
 | ---------- | ------------------------------------------------- | ------ |
 | B01–B03   | Repository、授权原件存储、文档版本与澄清附件关系  | 已实现 |

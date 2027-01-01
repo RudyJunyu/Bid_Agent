@@ -59,8 +59,24 @@ GET /api/v1/document-versions/{version_id}/requirements?extractor_version=all
 POST /api/v1/requirements/{item_id}/review
 Content-Type: application/json
 
-{"review_status": "confirmed", "normalized_value": "可选修正值"}
+{"review_status": "confirmed", "normalized_value": "可选修正值", "review_note": "驳回时必填非空理由"}
 ```
+
+- 直接设 `review_status='rejected'`：保护项（资格/否决分类、★/▲、含证明义务条款、不可豁免条款及含 `必须/应当/须提供/不得/严禁` 文本的非评分项）一律 **400**，必须走下方独立驳回申请；普通项（含评分项）缺非空 `review_note` 返回 400。
+- `review_status` 或 `normalized_value` 实际变化在同一事务撤销该文档版本下已批准的审查 run 并重开 `check` 阶段灯；内容不变的幂等保存不撤审批。
+- 保护项双人独立驳回（SQLite platform v16 / PG `b08_0008` 表 `requirement_rejection_requests`）：
+
+```http
+POST /api/v1/requirements/{item_id}/rejection-requests
+{"reason": "驳回理由（必填非空）"}
+
+POST /api/v1/requirement-rejection-requests/{request_id}/decide
+{"decision": "approved", "note": "审批意见"}  // decision 也可为 rejected
+
+GET /api/v1/document-versions/{version_id}/requirement-rejection-requests
+```
+
+审批人必须是项目 owner 或全局管理员且不能是申请人本人（自批 403，editor/viewer 非 owner 403）；批准驳回后才写入 `review_status='rejected'`、`rejection_request_id` 与合并理由，并在同一事务撤销已有批准、重开 check。`public_item` 与矩阵行返回 `requires_rejection_approval`、`rejection_approved`、`pending_rejection`、`requirement_review_note` 等字段。未获批的裸 `review_status='rejected'` 不能豁免 ★／材料门禁。
 
 重新抽取只会替换同一 `extractor_version` 下仍为 `draft` 的条目，**不会覆盖**已 `confirmed` 的人工确认。
 
@@ -89,7 +105,7 @@ Content-Type: application/json
 文档工作台将「要求清单」作为独立阶段；从文档版本或成功解析结果进入后加载最近抽取器草稿：
 
 - 「抽取／刷新」；可勾选「LLM 精抽（默认服务端模型）」（缺省按服务端 `LLM_BASE_URL`／`LLM_MODEL_ID` 解析）；异步精抽在任务中心显示进度与失败原因
-- 分类筛选；证据与编辑区默认收起，展开后可改 `normalized_value` 并确认／驳回／恢复草稿
+- 分类筛选；证据与编辑区默认收起，展开后可改 `normalized_value` 并确认／驳回／恢复草稿（普通项驳回弹窗填写理由并随 `review_note` 提交；保护项展示「提交驳回申请」理由输入与待审批申请卡，项目 owner／管理员可在卡片上批准或拒绝驳回申请）
 - 「跳到原文」切换到解析结果阶段，按 `section_index`／路径／摘录定位章节并高亮
 
 ## 7. 下一步

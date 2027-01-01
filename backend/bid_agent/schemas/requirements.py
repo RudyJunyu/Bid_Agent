@@ -63,3 +63,15 @@ class RequirementReviewBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
     review_status: ReviewStatus
     normalized_value: str | None = Field(default=None, max_length=20000)
+    review_note: str | None = Field(default=None, max_length=2000)
+
+
+class RequirementRejectionRequestBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class RequirementRejectionDecisionBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    decision: Literal['approved', 'rejected']
+    note: str = Field(default='', max_length=2000)

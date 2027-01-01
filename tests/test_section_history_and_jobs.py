@@ -616,7 +616,7 @@ def test_sqlite_v10_migration_is_idempotent_and_backfills_history(tmp_path, monk
     init_database(path)
     init_platform_schema(path)
     with sqlite3.connect(path) as conn:
-        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 15
+        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 16
         conn.execute("INSERT INTO users VALUES('local','__local__','disabled',1,'2026-12-16')")
         conn.execute(
             "INSERT INTO projects(id,project_name,created_at,updated_at) VALUES('prj','旧项目','2026-12-16','2026-12-16')"
@@ -665,6 +665,7 @@ def test_postgres_alembic_heads_match_schema_revision():
     assert revisions['b08_0005'] == 'b08_0004'
     assert revisions['b08_0006'] == 'b08_0005'
     assert revisions['b08_0007'] == 'b08_0006'
+    assert revisions['b08_0008'] == 'b08_0007'
 
 
 def test_get_section_state_reads_body_and_version_in_one_statement(client, monkeypatch):

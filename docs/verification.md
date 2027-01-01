@@ -1,5 +1,37 @@
 # 0.3.0 验证记录
 
+## 2027-01-01 17:16 第十轮正式投标门禁与验收可信度专项重构
+
+完整证据、反例正例对照与机制说明见 [第十轮专项重构验收报告](evaluation/2027-01-01-round10-gate-and-acceptance-refactor.md)。本轮在第九轮未提交代码（基线 HEAD `6f8cb4a`）之上做底层机制重构，SQLite schema 升至 **platform v16**，PostgreSQL Alembic 升至 **`b08_0008`**（新增 `requirement_rejection_requests` 表与 `requirement_items.rejection_request_id`）。
+
+- **双库全量 pytest（最终代码快照实测）**：
+  - SQLite（显式清空 `DATABASE_URL`、未设 `BID_TEST_DATABASE_URL`、`LLM_API_KEY`／`MINERU_API_TOKEN` 关闭，`--basetemp` 指向 `.work` 子目录）：`python -m pytest -q --tb=short` 结果为 **667 passed, 4 skipped, 1 warning in 181.52s**（exit 0；4 项 skipped 均为 PostgreSQL 迁移／离线迁库专属用例；1 warning 为既有 Starlette/httpx 弃用警告）。
+  - 一次性隔离 PostgreSQL 17（本地镜像 `postgres:17-alpine` ID `a77aa70e6414` 启动独立容器，超级用户 `bidtest_admin` 具备 `CREATEDB`／`CREATEROLE`，`BID_TEST_DATABASE_URL` 指向该容器空库，`finally` 中强制 `docker rm -f` 清理，未触碰宿主机既有容器）：**671 passed, 1 warning in 210.87s**（**0 failed、0 skipped**，exit 0；包含 SQLite 跳过的 4 项 PG 迁移与 v16 → PG 离线 transfer 校验、Alembic 链 `b08_0007 → b08_0008` 断言以及全部 62 项新增第十轮测试）。
+- **静态与前端**：`ruff check backend tests scripts` 输出 `All checks passed!`（exit 0）；`frontend/web` 与 `frontend/desktop` 共 6 个 `.js` 文件逐个 `node --check` 全部通过；`node tests/workspace_matrix_dom.test.mjs` 输出 `{"ok":true,"patches":17}`（exit 0）；`git diff --check` 退出码 0；变更与新增 Markdown 相对链接检查 **176 个 0 失效**。
+- **新增与恢复的永久回归**：新增 `tests/test_round10_formal_gate_and_acceptance_regressions.py`（62 项，覆盖材料证明义务正反边界、保护项与普通驳回理由/权限/双人独立审批/自批 403/撤审批重开 check/裸 `rejected` 不豁免、量化全部正反例单元与端到端正式 DOCX、汇总跨版本混用与人工指标/时间一致性、独立 SQLite 快照库上的合并 CLI 与 `--verify-db`）。`test_scoring_requirements.py` 中 `test_rebuild_preserves_manual_fields_on_mapped_response_rows` 从 `True→True` 恒真断言恢复为在非资格行上做 `False→True→False` 双向重建保留断言。
+- **三样例全新隔离库离线验收**（`--no-llm --fixture-assets --clean --work-dir .work/round10-offline`，未调付费 LLM，虚构测试夹具资产）：退出码 0。三份样例最终未关闭高风险依次 **15 / 36 / 34**（★ 正式有效响应 0/1、0/25、0/20），非 force 审批均 400、check 均 400，完整标与暗标正式导出共 **6 次全部 HTTP 400 拦截**，草稿预览共 **6 份全部 `succeeded` 并下载成功**（`draft-full.docx`／`draft-dark_technical.docx`）。脚本补写正文 0 次、模拟风险接受 0 次、`human_reviewed.performed=false`，`pipeline_zero_force_passed`／`human_review_completed`／`business_acceptance_passed` 三个标志全为 `false`。汇总 `--check` 为 **0 错误**，`--check --verify-db`（对三份隔离 SQLite 库 `mode=ro` 实时重算核验）同样 **0 错误、`db_verified=true`**。
+- **独立变体复核**：仓库外脚本在全新临时目录与隔离 SQLite 库上对**未写入回归测试字符串**的变体（安全生产许可证`出具`/technical、财务审计报告`随附`/commercial、3C 含`必须`标题降级、直接 SQL 伪造无凭据 `rejected`、双人批准驳回 ★ 后恢复正式 Word 导出、新指标对 `设备巡检vs维修`／省略主语`但一般需要30小时`／单位换算`120分钟`正例／`与`连接联合正例、付款条款与“不要求提交”改写免除措辞）实测 **11/11 通过**。
+- **真实业务验收仍未通过（未覆盖项）**：未调用付费 LLM 重新生成三份模型首稿（本轮为离线规则成章 `rule_offline`），仍使用预设虚构夹具资产而非真实企业材料；未执行真实业务负责人人工签字复核、浏览器多角色人工点击、Word COM/逐页目录刷新与版式校对；未在 macOS/Linux 实机运行；未执行生产 PostgreSQL 切流。`--verify-db` 面向隔离 SQLite 快照库，PostgreSQL 库可用纯 JSON `--check`。自然语言规则仍需人工兜底复核。
+
+> **对下方第九轮记录的勘误说明**：下方 `2027-01-01 15:50` 条目的测试数字、三样例数值及五个字面反例在当时代码上属实，但“三个问题均已修复”的完整性结论经外部与本地独立变体复核不成立；本轮已在保留第九轮未提交改动的基础上完成底层收口。历史记录保留不删改。
+
+## 2027-01-01 15:50 第九轮复核修复
+
+基线为 `6f8cb4a`。修复前的定向检查有 11 个失败、1 个通过，包含五个原始反例及人工快照字段拆分。回归沿用第八轮 HTTP、Worker 及汇总测试夹具。双库最终套件比第八轮净增 23 个用例。
+
+| 反例 | 当前验证 |
+| --- | --- |
+| ISO9001 强制资格行缺件，同时 PATCH `is_mandatory=false`、`responded`、空缺件列表 | 降级 400。保持强制时缺件仍拦风险接受、审批、检查与正式导出，关联有效附件后缺口解除。历史 false 与来源标记另有单测。 |
+| 投诉响应 1 小时代替故障响应 2 小时 | 直接标正式响应 400。先标后改正文时，审批、风险接受、检查、正式导出全部被拦。 |
+| 故障响应承诺 2 小时，实际耗时 8 小时 | 同上。另测实测 180 分钟、实际花了 8 小时和独立修复时长正例。 |
+| 第 1 包故障排查 1 小时代替同包故障响应 | 同上。包 1 与第 1 包等价，包 2 和包 11 均不能代用。 |
+| 人工记录引用其他版本、快照和内容且有 10 条未关高风险 | 构建汇总拒绝写出，已生成汇总复检报错。另测项目、审查批次、审批摘要、风险数分别异常。SQLite 真实测试库中分次读取不变状态得到相同 ID，编辑正文后 ID 和内容摘要均改变。 |
+
+- `python -m pytest -q -rs --tb=short` 在 SQLite 上 **605 passed, 4 skipped**（143.72 秒），在独立临时 PostgreSQL 17 空库上 **609 passed**（163.01 秒），包括 SQLite 环境跳过的四项迁移测试。均有一条 Starlette/httpx 弃用警告。临时容器已清理。
+- `ruff check backend tests scripts`、6 个 JS 文件逐个 `node --check`、`node tests/workspace_matrix_dom.test.mjs`（17 次 PATCH）通过。旧版矛盾汇总复检检出 7 处错误，第八轮无人值守汇总为 0 处。
+- 在新目录运行 `python scripts/run_three_sample_acceptance.py --no-llm --fixture-assets --work-dir <新目录>`，再用 `python scripts/acceptance_report.py --check <新目录>/final_acceptance_summary.json` 校验，错误数为 0。三个样例未关闭高风险依次 **15 / 36 / 34**。审批和 check 均返回 400，完整标与暗标正式导出共 6 次均返回 400，6 份草稿均成功生成。脚本补写正文与模拟风险决策均为 0。样例 03 解析时 docx2python 提示跳过注释标签、中文编号回退，未做 Word 逐页核验。
+- **业务验收未通过**。本轮使用虚构夹具资产和离线规则成章，未调用付费模型，未执行真实企业材料核验、人工签字、浏览器多角色或跨平台实机验收。快照一致性检查通过只说明汇总字段自洽。
+
 ## 2027-01-01 07:29 第八轮复核修复（硬门禁去假绿、验收脚本规范化、Word 页码归零）
 
 > **对下方 `2027-01-01 02:40` 条目的勘误更正**：该条目及对应报告中“人工补正/人工处置/人工接受”的措辞经外部独立复核证实为**自动化外部脚本模拟操作**（`final_zero_force_finalize.py` 循环调用 `decide(accepted)` 并在 notes 写“业务负责人书面复核”，03 的 `rejection_alignment:high` 与 `score_coverage:high` 2 条即为脚本自动接受；正文补写与 `PATCH responded`、批量确认要求同样来自脚本）。当时所记“三份零 force 通过”不能视为高风险真实解决或真实人工复核完成；最终落盘的旧 `final_acceptance_summary.json` 还残留旧轮 `star_before_approve`（03 为 19/20 且预算项 `non_substantive_clause`）与新一轮审批成功混用。历史原文保留不删改，最新结论以下方本轮记录和 [第八轮复核修复验收报告](evaluation/2027-01-01-round8-review-fixes.md) 为准。

@@ -608,7 +608,7 @@ def test_matrix_include_orphans_false_excludes_rejected_while_default_keeps_trac
     assert patched.status_code == 200
     assert client.post(
         f'/v1/requirements/{target["requirement_item_id"]}/review',
-        json={'review_status': 'rejected'},
+        json={'review_status': 'rejected', 'review_note': '人工核对非本项目适用要求'},
     ).status_code == 200
     rebuilt = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
     assert rebuilt.status_code == 200
@@ -642,7 +642,7 @@ def test_matrix_rebuild_drops_stale_pure_auto_row(client):
     target = rows[0]
     assert client.post(
         f'/v1/requirements/{target["requirement_item_id"]}/review',
-        json={'review_status': 'rejected'},
+        json={'review_status': 'rejected', 'review_note': '人工核对非本项目适用要求'},
     ).status_code == 200
     rebuilt = client.post(f'/v1/bid-versions/{bid_id}/response-matrix/rebuild')
     assert rebuilt.status_code == 200

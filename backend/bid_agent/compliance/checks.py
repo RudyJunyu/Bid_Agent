@@ -300,24 +300,51 @@ def response_matrix_check(ctx: CheckContext) -> list[CheckFinding]:
                 section_key=row.get('section_key'),
             ))
             continue
-        if not row.get('is_mandatory') and not star:
-            continue
-        if not star and row.get('is_mandatory') and status in {'responded', 'drafted', 'missing_material'}:
-            from bid_agent.core.material_gaps import is_material_gap_entry
+        from bid_agent.core.material_gaps import is_material_gap_entry
+        from bid_agent.core.material_obligations import is_hint_only_gap_label
 
-            material_gaps = (
+        if not star and 'unmatched_proof_materials' in row:
+            explicit_labels = list(row.get('unmatched_proof_materials') or [])
+        else:
+            raw_material_gaps = (
                 list(row.get('authoritative_material_gaps') or [])
                 if 'authoritative_material_gaps' in row
                 else [m for m in (row.get('missing_materials') or []) if is_material_gap_entry(m)]
             )
-            if material_gaps:
+            explicit_labels = [
+                label for label in raw_material_gaps
+                if is_material_gap_entry(label) and not is_hint_only_gap_label(label)
+            ]
+        if not star and explicit_labels:
+            findings.append(CheckFinding(
+                check_name='required_materials',
+                severity='high',
+                title=f'非★强制要求缺少证明材料：{title}',
+                detail=(
+                    '；'.join(f'待补证明材料：{label}' for label in explicit_labels[:4])
+                    + '；须补齐关联企业证明材料或经双人偏离审批豁免（不可取消强制标记、调整状态或风险接受代替材料）'
+                ),
+                requirement_item_id=row.get('requirement_item_id'),
+                section_key=row.get('section_key'),
+            ))
+            continue
+        if not row.get('is_mandatory') and not star:
+            continue
+        if not star and row.get('is_mandatory') and status in {'responded', 'drafted', 'missing_material', 'mapped'}:
+            hint_gaps = (
+                list(row.get('authoritative_material_gaps') or [])
+                if 'authoritative_material_gaps' in row
+                else [m for m in (row.get('missing_materials') or []) if is_material_gap_entry(m)]
+            )
+            hint_gaps = [g for g in hint_gaps if is_hint_only_gap_label(g)]
+            if hint_gaps:
                 findings.append(CheckFinding(
                     check_name='required_materials',
                     severity='high',
-                    title=f'非★强制要求缺少证明材料：{title}',
+                    title=f'非★强制要求材料匹配提示：{title}',
                     detail=(
-                        '；'.join(str(g) for g in material_gaps[:4])
-                        + '；须补齐关联企业证明材料，或驳回非真实要求/调整非强制属性'
+                        '；'.join(str(g) for g in hint_gaps[:4])
+                        + '；属普通资产匹配提示而非明确证明义务硬门禁，可由业务负责人核实后填写备注接受风险'
                     ),
                     requirement_item_id=row.get('requirement_item_id'),
                     section_key=row.get('section_key'),

@@ -99,7 +99,7 @@ CONDITION_FILLER_RE = re.compile(
     r'(?:含以上|含以下|及以上|及以下|不超过|不高于|不大于|至多|最多|不低于|不小于|不少于|至少|'
     r'大于|高于|超过|小于|低于|少于|以内|以下|以上|须|必须|应当|需要|要求|达到|承诺|保证|确保|提供|'
     r'具有|具备|人民币|其中|我方|我公司|本公司|投标人|供应商|中标人|本项目|项目|并且|同时|以及|'
-    r'和|与|及|且|并|对|按|按照|符合|为|内|的|时间|期限|周期|时长|能力|速率|指标|实际)+'
+    r'和|与|及|且|并|对|按|按照|符合|为|内|的|时间|期限|周期|时长|耗时|用时|历时|花费|花了|用掉|用了|能力|速率|指标|实际|实测|实为|目前为|现阶段为)+'
 )
 OFFER_NEGATION_RE = re.compile(
     r'无法|不能|未能|未提供|未承诺|不满足|不符合|达不到|不具备|没有|拒绝|不含|不包含|'
@@ -165,6 +165,16 @@ def _meaningful_residual_for_line(line: str, restatements: list[str]) -> str:
     return compact
 
 
+def _line_has_concrete_value(cleaned_line: str) -> bool:
+    if CLAUSE_CODE_RE.search(cleaned_line):
+        return True
+    normalized = _normalize_numeric_text(cleaned_line)
+    for match in CLAUSE_NUMERIC_RE.finditer(normalized):
+        if _quantity_tuple(normalized, match) is not None:
+            return True
+    return False
+
+
 def response_template_only(response_text: str, item: dict[str, Any]) -> bool:
     """True when every response line is a known boilerplate/writing prompt."""
     lines = [line.strip() for line in str(response_text or '').splitlines() if line.strip()]
@@ -172,8 +182,22 @@ def response_template_only(response_text: str, item: dict[str, Any]) -> bool:
         return False
     restatements = _restatements(item)
     for line in lines:
+        # A concise commitment with concrete numbers/codes outside quotes and
+        # parens is prose, not a writing prompt (even when restating the title).
+        cleaned = TEMPLATE_LEAD_LABEL_RE.sub(
+            '', re.sub(r'^[-*]\s*', '', line), count=1,
+        )
+        cleaned = TEMPLATE_PAREN_RE.sub('', cleaned)
+        cleaned = TEMPLATE_QUOTED_RE.sub('', cleaned)
+        for pattern in TEMPLATE_RESPONSE_PATTERNS:
+            cleaned = pattern.sub('', cleaned)
+        if _line_has_concrete_value(cleaned):
+            return False
         compact = _meaningful_residual_for_line(line, restatements)
-        if len(compact) >= 2 and not TEMPLATE_GENERIC_ONLY_RE.match(compact):
+        if len(compact) >= 2 and not (
+            TEMPLATE_GENERIC_ONLY_RE.match(compact)
+            or GENERIC_ACK_COMPACT_RE.match(compact)
+        ):
             return False
     return True
 
@@ -223,12 +247,11 @@ def _normalize_numeric_text(text: Any) -> str:
 
 
 def _normalize_package_tokens(text: str) -> str:
-    # Map ``包1``->``包A`` so package labels survive digit stripping as clean subject tags.
-    return re.sub(
-        r'包\s*(\d+)',
-        lambda m: '包' + m.group(1).translate(_PACKAGE_DIGIT_TO_ALPHA),
-        str(text or ''),
-    )
+    def tag(match: re.Match) -> str:
+        digits = re.search(r'\d+', match.group()).group()
+        return ' 包' + digits.translate(_PACKAGE_DIGIT_TO_ALPHA) + ' '
+
+    return PACKAGE_LABEL_RE.sub(tag, text)
 
 
 def _quantity_tuple(text: str, match: re.Match, *, ignore_score_points: bool = False):
@@ -319,38 +342,222 @@ def _local_context_bounds(
     return start, end
 
 
-# Two-char bigrams that are too generic to prove two phrases refer to the same
-# metric subject (e.g. 故障响应 vs 故障修复 share "故障" but are different metrics).
-_NON_DISCRIMINATIVE_SUBJECT_BIGRAMS = {'故障'}
+# Structured metric model: identity is (object, action, package tags), never
+# two-character bigram overlap.  Specific action nouns distinguish metrics such
+# as 备份/传输, 维修/清洁, 处理/响应, 响应/排查.
+_SUFFIX_ACTIONS = tuple(sorted({
+    '响应', '修复', '维修', '排查', '恢复', '备份', '传输', '处理', '处置',
+    '清洁', '保养', '巡检', '配送', '送货', '交货', '交付', '付款', '支付',
+    '培训', '验收', '质保', '保修', '休息', '开通', '安装', '调试', '授权',
+}, key=len, reverse=True))
+_DIRECT_ACTIONS = frozenset({
+    '响应', '修复', '维修', '排查', '恢复', '备份', '传输', '清洁', '保养', '巡检', '安装', '调试',
+})
+_ACTION_CANONICAL = {'保修': '质保'}
+_AUX_PREFIX_ON_ACTION = re.compile(r'^(?:完成|进行|开展|执行)')
+
+_GENERIC_LABELS = frozenset({
+    '', '指标', '参数', '数值', '要求', '标准', '响应值', '取值', '承诺指标', '指标值', '金额',
+})
+# Generic handling words with no domain object of their own: ``实际处理需8小时``
+# continues the preceding metric rather than defining a new metric.
+_GENERIC_CONTINUATION_LABELS = frozenset({
+    '处理', '处置', '服务', '办理', '执行', '操作', '工作', '情况', '事项',
+})
+
+_LABEL_SYNONYM_REPLACEMENTS = (
+    ('质保期', '质保'), ('保修期', '保修'), ('预算总额', '预算金额'),
+)
+_LEADING_LABEL_STRIP_RE = re.compile(
+    r'^(?:郑重承诺|我方承诺|我公司承诺|本公司承诺|我方|我公司|本公司|我司|投标人|供应商|中标人|采购人|'
+    r'本项目|该项目|其中|针对|关于|承诺|保证|确保|须|必须|应当|应该|应|需|需要|具有|具备|提供|在|'
+    r'按|按照|根据|自合同签订后|自合同签订|合同签订后|合同签订|从)+'
+)
+_ADVERB_PREFIX_RE = re.compile(
+    r'^(?:实际上|实际|实测|平均|通常|一般|往往|目前|现阶段|大致|约|大约|接近)+'
+)
+_DIRECTION_SUFFIX_RE = re.compile(
+    r'(?:不超过|不高于|不大于|至多|最多|含以下|及以下|低于|小于|少于|高于|大于|超过|'
+    r'不低于|不小于|不少于|至少|及以上|含以上|≥|≤|<=|>=|<|>)$'
+)
+_TRAILING_LABEL_STRIP_RE = re.compile(
+    r'(?:人民币|承诺|保证|确保|需要|提供|具有|具备|达到|均|都|皆|通常|平均|往往|大约|花了|花费|用掉|花)$'
+)
+_AUX_SINGLE_SUFFIX_RE = re.compile(r'(?:为|是|在|须|应|需|要|用|到|达|有|了)$')
+_CONNECTOR_PREFIX_RE = re.compile(r'^(?:但是|不过|然而|另外|但|而|且)+')
+_SUFFIX_ADVERB_RE = re.compile(r'(?:通常|平均|一般|往往|目前|现阶段)$')
+_TIME_SUFFIX_RE = re.compile(r'(?:时间|时长|时限|期限|周期|耗时|用时|历时)$')
+_RIGHT_LEAD_STRIP_RE = re.compile(
+    r'^(?:含以上|及以上|以内|含以下|及以下|以上|以下|之内|内|免费|的|约)+'
+)
+_RIGHT_LABEL_CUT_RE = re.compile(
+    r'[，,。；;、！!？?\n]|其中|并且|同时|以及|且|并|后|见'
+)
+_PACKAGE_TAG_IN_TEXT_RE = re.compile(r'包[A-J]+')
+_LEADING_SCOPE_PREFIX_RE = re.compile(r'^(?:售后|应急)(?=.{2,}$)')
+
+
+def _canonical_label_text(text: str) -> str:
+    cur = str(text or '').replace('人民币', '').replace('等同类', '').replace('相关', '')
+    for old, new in _LABEL_SYNONYM_REPLACEMENTS:
+        cur = cur.replace(old, new)
+    if '预算' in cur and ('总额' in cur or '金额' in cur):
+        return '预算金额'
+    return cur
+
+
+def _clean_left_label(raw: str) -> str:
+    text = _normalize_package_tokens(str(raw or '').replace('★', ' ').replace('▲', ' '))
+    text = re.sub(r'【[^】]*】', ' ', text)
+    text = _PACKAGE_TAG_IN_TEXT_RE.sub(' ', text)
+    colon_parts = re.split(r'[：:]', text)
+    if len(colon_parts) > 1:
+        after = colon_parts[-1]
+        after_dir = _DIRECTION_SUFFIX_RE.sub('', after)
+        if after.strip() and re.search(r'[\u4e00-\u9fffA-Za-z]', after_dir):
+            text = after
+        elif colon_parts[-2].strip():
+            text = colon_parts[-2]
+    text = re.sub(r'^.*?】', '', text, count=1)
+    text = re.split(r'(?:其中|并且|同时|以及|且|(?<!售)后|(?<!事)前)', text)[-1]
+    prev = None
+    cur = text
+    while cur != prev:
+        prev = cur
+        cur = _CONNECTOR_PREFIX_RE.sub('', cur)
+        cur = _LEADING_LABEL_STRIP_RE.sub('', cur)
+        cur = re.sub(r'^[方司](?=(?:郑重|特此)?(?:承诺|保证|确保))', '', cur)
+        cur = _ADVERB_PREFIX_RE.sub('', cur)
+        cur = re.sub(r'^(?:自|从)', '', cur)
+        cur = _DIRECTION_SUFFIX_RE.sub('', cur)
+        cur = _TRAILING_LABEL_STRIP_RE.sub('', cur)
+        cur = _SUFFIX_ADVERB_RE.sub('', cur)
+        if not any(cur.endswith(act) for act in _SUFFIX_ACTIONS):
+            cur = _AUX_SINGLE_SUFFIX_RE.sub('', cur)
+        cur = _TIME_SUFFIX_RE.sub('', cur)
+        cur = _SUBJECT_TERM_STRIP_RE.sub('', cur)
+    if cur in {'合同', '签订'}:
+        return ''
+    return _canonical_label_text(cur)
+
+
+def _clean_right_label(raw: str) -> str:
+    text = _normalize_package_tokens(str(raw or ''))
+    text = _PACKAGE_TAG_IN_TEXT_RE.sub(' ', text)
+    cut = _RIGHT_LABEL_CUT_RE.search(text)
+    if cut:
+        text = text[:cut.start()]
+    prev = None
+    cur = text
+    while cur != prev:
+        prev = cur
+        cur = _RIGHT_LEAD_STRIP_RE.sub('', cur)
+        cur = re.sub(r'(?:免费|的)+$', '', cur)
+        cur = _SUBJECT_TERM_STRIP_RE.sub('', cur)
+    return _canonical_label_text(cur)
+
+
+def _parse_label_descriptor(phrase: str, pkgs: frozenset[str]) -> dict[str, Any]:
+    label = str(phrase or '').strip()
+    if (
+        label in _GENERIC_LABELS
+        or label in _GENERIC_CONTINUATION_LABELS
+        or (label and all(part in _GENERIC_CONTINUATION_LABELS for part in re.split(r'[的与和及]', label) if part))
+    ):
+        return {
+            'obj': '', 'action': '', 'phrase': label, 'pkgs': pkgs, 'generic': True,
+        }
+    for act in _SUFFIX_ACTIONS:
+        if label.endswith(act):
+            prefix = label[:-len(act)]
+            if act in _DIRECT_ACTIONS:
+                prefix = _AUX_PREFIX_ON_ACTION.sub('', prefix)
+            else:
+                prefix = re.sub(r'^(?:提供|安排)', '', prefix)
+            return {
+                'obj': prefix,
+                'action': _ACTION_CANONICAL.get(act, act),
+                'phrase': label,
+                'pkgs': pkgs,
+                'generic': False,
+            }
+    return {'obj': label, 'action': '', 'phrase': label, 'pkgs': pkgs, 'generic': False}
+
+
+def _metric_descriptors_from_window(
+    segment: str, lstart: int, match: re.Match, matches: list[re.Match], index: int,
+    *, value_base: str = '',
+) -> list[dict[str, Any]]:
+    """Extract structured (obj, action, packages) descriptors for one number.
+
+    Handles Chinese word orders: label-before-value (``故障响应时间不超过2小时``),
+    duration/topic-after-value (``2小时内修复``, ``24个月售后服务``), value-first
+    subject (``1小时响应``) and coordinated shared-bound subjects (``A及B均≤1小时``).
+    """
+    prev_end = matches[index - 1].end() if index > 0 else 0
+    left_raw = segment[lstart:match.start()]
+    window_pkg_src = segment[lstart:match.end()]
+    pkgs = frozenset(
+        _PACKAGE_TAG_IN_TEXT_RE.findall(_normalize_package_tokens(window_pkg_src)),
+    )
+    next_start = matches[index + 1].start() if index + 1 < len(matches) else len(segment)
+    right_raw = segment[match.end():min(next_start, match.end() + 48)]
+    left_label = _clean_left_label(left_raw)
+    right_label = _clean_right_label(right_raw)
+
+    label = ''
+    if left_label and right_label:
+        right_core = _AUX_PREFIX_ON_ACTION.sub('', right_label)
+        # Duration units (months / working days) usually carry their topic
+        # after the number (5年工作经验, 24个月售后), with an agent tail on the left.
+        if value_base == '个月' or value_base == '工作日':
+            label = right_label
+        elif right_core in _SUFFIX_ACTIONS:
+            label = left_label + right_core
+        else:
+            label = left_label
+    else:
+        label = left_label or right_label
+
+    parts = [p for p in re.split(r'[及和与]', label) if p.strip()] if label else []
+    descriptors: list[dict[str, Any]] = []
+    seen: set[tuple] = set()
+    for part in (parts or ['']):
+        desc = _parse_label_descriptor(part, pkgs)
+        key = (desc['obj'], desc['action'], desc['phrase'], tuple(sorted(desc['pkgs'])))
+        if key not in seen:
+            seen.add(key)
+            descriptors.append(desc)
+    return descriptors
+
+
+class _Span:
+    def __init__(self, start_pos: int, end_pos: int):
+        self._start = start_pos
+        self._end = end_pos
+
+    def start(self) -> int:
+        return self._start
+
+    def end(self) -> int:
+        return self._end
 
 
 def _subject_terms_in_window(
     segment: str, start: int, end: int, match_start: int, match_end: int,
 ) -> frozenset[str]:
-    """Clean subject terms around one numeric expression (never whole-segment sharing)."""
+    """Compatibility helper returning structured subject labels in a window."""
+    descs = _metric_descriptors_from_window(segment, start, _Span(match_start, match_end), [_Span(match_start, match_end)], 0)
     terms: set[str] = set()
-    for raw_chunk in (segment[start:match_start], segment[match_end:end]):
-        chunk = _normalize_package_tokens(raw_chunk.replace('★', ' ').replace('▲', ' '))
-        for part in CONDITION_FILLER_RE.split(chunk):
-            cleaned = _SUBJECT_TERM_STRIP_RE.sub(' ', part)
-            for tok in cleaned.split():
-                if len(tok) < 2 or tok in CLAUSE_GENERIC_TERMS:
-                    continue
-                if tok.isdigit():
-                    continue
-                if re.search(r'\d', tok) and not _PACKAGE_TAG_RE.match(tok):
-                    continue
-                terms.add(tok)
-                if len(tok) >= 3 and not re.search(r'\d', tok):
-                    for index in range(len(tok) - 1):
-                        gram = tok[index:index + 2]
-                        if gram not in CLAUSE_GENERIC_TERMS and not re.search(r'\d', gram):
-                            terms.add(gram)
+    for d in descs:
+        for key in ('obj', 'action', 'phrase'):
+            if d.get(key):
+                terms.add(d[key])
     return frozenset(terms)
 
 
 def _quantity_conditions(text: str, *, ignore_score_points: bool = False) -> list[dict[str, Any]]:
-    """Numeric conditions paired with their own local metric subject terms."""
+    """Numeric conditions paired with structured metric identity."""
     cleaned = re.sub(r'(?<=\d)[,，](?=\d{3}(?:\D|$))', '', str(text or '').replace('％', '%'))
     conditions: list[dict[str, Any]] = []
     seen: set[tuple] = set()
@@ -362,14 +569,18 @@ def _quantity_conditions(text: str, *, ignore_score_points: bool = False) -> lis
             if value is None:
                 continue
             lstart, lend = _local_context_bounds(segment, match, matches, index)
-            subjects = _subject_terms_in_window(
-                segment, lstart, lend, match.start(), match.end(),
+            descs = _metric_descriptors_from_window(
+                segment, lstart, match, matches, index, value_base=value[0],
             )
-            key = (*value, tuple(sorted(subjects)))
-            if key in seen:
-                continue
-            seen.add(key)
-            conditions.append({'value': value, 'subjects': subjects})
+            for desc in descs:
+                key = (*value, desc['obj'], desc['action'], tuple(sorted(desc['pkgs'])))
+                if key in seen:
+                    continue
+                seen.add(key)
+                subjects = frozenset(
+                    term for term in (desc['obj'], desc['action'], desc['phrase']) if term
+                )
+                conditions.append({'value': value, 'subjects': subjects, 'metric': desc})
     return conditions
 
 
@@ -392,7 +603,7 @@ def _offered_text(response_text: str) -> str:
     return TEMPLATE_QUOTED_RE.sub('', str(response_text or ''))
 
 
-ACTUAL_ASSERTION_RE = re.compile(r'实际|实测|实为|目前为|现阶段为')
+ACTUAL_ASSERTION_RE = re.compile(r'实际|实测|实为|目前为|现阶段为|平均|通常|往往')
 BOUND_OFFER_MARKER_RE = re.compile(
     r'不超过|不高于|不大于|至多|最多|≥|<=|不低于|不小于|不少于|至少|≤|>=|'
     r'以内|含以上|含以下|及以上|及以下|以下|以上|承诺|保证|达到'
@@ -439,47 +650,110 @@ def _qualitative_relevant(clause_text: str, response_plain: str) -> bool:
     return bool(clause_features & _feature_set(response_plain))
 
 
+def _canon_object(obj: str) -> str:
+    return _LEADING_SCOPE_PREFIX_RE.sub('', str(obj or ''))
+
+
+def _metrics_compatible(cond_metric: dict[str, Any], off_metric: dict[str, Any], *, is_single_condition: bool) -> bool:
+    if cond_metric['pkgs'] != off_metric['pkgs']:
+        return False
+    req_pkgs = cond_metric['pkgs']
+    # Package-only condition (e.g. 包1人民币600万元) matches values in that package.
+    if req_pkgs and cond_metric['generic'] and not cond_metric['obj'] and not cond_metric['action']:
+        return True
+    # Generic/unattributed offered values bind to the sole condition on that unit.
+    if off_metric['generic']:
+        return is_single_condition or cond_metric['generic']
+    if cond_metric['generic']:
+        return is_single_condition
+
+    req_obj, req_act = cond_metric['obj'], cond_metric['action']
+    off_obj, off_act = off_metric['obj'], off_metric['action']
+    left_phrase = cond_metric['phrase']
+    right_phrase = off_metric['phrase']
+    if (
+        min(len(left_phrase), len(right_phrase)) >= 6
+        and (left_phrase.startswith(right_phrase) or right_phrase.startswith(left_phrase))
+    ):
+        return True
+    if req_act or off_act:
+        if req_act != off_act:
+            return False
+        # Same explicit action; an omitted object noun on either side refers to
+        # the local metric context, whereas an explicitly named different object
+        # (投诉 vs 故障) never borrows values.
+        if not req_obj or not off_obj:
+            return True
+        return _canon_object(req_obj) == _canon_object(off_obj)
+
+    left, right = req_obj or cond_metric['phrase'], off_obj or off_metric['phrase']
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    # Post-nominal Chinese topics expand rightwards (售后服务 -> 售后服务内容);
+    # allow prefix relation only for substantial phrases (never 2-char bigrams).
+    return min(len(left), len(right)) >= 4 and (left.startswith(right) or right.startswith(left))
+
+
+def _resolve_elided_offered_subjects(offered_values: list[dict[str, Any]]) -> None:
+    """Inherit omitted subjects from the nearest preceding non-generic metric.
+
+    An offer like ``我方故障响应不超过2小时，实际处理需8小时`` has no explicit
+    domain metric on ``处理需8小时`` (``处理`` is generic continuation), so it
+    inherits ``(obj=故障, action=响应)`` and conflicts with the 2h promise.  An
+    explicitly named other metric (``实际故障修复时间8小时`` / ``实际配送耗时8小时``)
+    is non-generic and never inherits.
+    """
+    for index, entry in enumerate(offered_values):
+        metric = entry['metric']
+        if not metric['generic']:
+            continue
+        unit = entry['value'][0]
+        prev = next(
+            (
+                e for e in reversed(offered_values[:index])
+                if not e['metric']['generic'] and e['value'][0] == unit
+            ),
+            None,
+        )
+        if prev is None:
+            continue
+        inherited = {
+            **metric,
+            'obj': prev['metric']['obj'],
+            'action': prev['metric']['action'],
+            'phrase': prev['metric']['phrase'],
+            'generic': False,
+            'inherited': True,
+        }
+        entry['metric'] = inherited
+        entry['metrics'] = [inherited]
+        entry['subjects'] = frozenset(
+            term for term in (inherited['obj'], inherited['action'], inherited['phrase']) if term
+        )
+
+
 def _quantity_condition_status(
     condition: dict[str, Any],
     offered_values: list[dict[str, Any]],
     *,
     is_single_condition: bool,
 ) -> str:
-    """Return ``ok``, ``conflict`` (values present on metric but contradictory) or ``fail``.
-
-    Both required conditions and offered values carry subject terms computed from
-    their own local numeric/punctuation-bounded windows (never from the whole shared
-    segment).  A compliant promise cannot mask a conflicting value on the same metric
-    (``承诺不超过2小时。实际为8小时。``), while distinct same-unit sub-clauses such as
-    ``12个月完成建设，24个月售后`` or ``总预算960万/包1 600万/包2 360万`` do not clash.
-    """
+    """Return ``ok``, ``conflict`` (same-metric values contradictory) or ``fail``."""
     required_value = condition['value']
     req_unit = required_value[0]
-    subjects = condition['subjects']
+    cond_metric = condition['metric']
     unit_items = [o for o in offered_values if o['value'][0] == req_unit]
     if not unit_items:
         return 'fail'
-    req_pkgs = {s for s in subjects if _PACKAGE_TAG_RE.match(s)}
     primary: list[dict[str, Any]] = []
     for o in unit_items:
-        off_subjects = set(o['subjects'])
-        off_pkgs = {s for s in off_subjects if _PACKAGE_TAG_RE.match(s)}
-        # Package-labelled values only belong to a condition carrying the same
-        # package tag (never borrowed for an un-packaged total or another package).
-        if off_pkgs and not (req_pkgs & off_pkgs):
-            continue
-        overlap = bool((subjects & off_subjects) - _NON_DISCRIMINATIVE_SUBJECT_BIGRAMS)
-        if overlap:
-            primary.append(o)
-            continue
-        # Offered value states its own non-package metric subject (e.g. 包装完成,
-        # 配送, 午餐休息, 故障修复): never bind it by unit + bound fallback or an
-        # ACTUAL keyword alone. Only genuinely unattributed values ("实际为8小时",
-        # bare "不超过2小时") may use modal/actual context without overlap.
-        off_non_pkg_subjects = off_subjects - off_pkgs
-        if off_non_pkg_subjects:
-            continue
-        if ACTUAL_ASSERTION_RE.search(o['ctx']) or (is_single_condition and o.get('has_bound')):
+        matched = any(
+            _metrics_compatible(cond_metric, m, is_single_condition=is_single_condition)
+            for m in o['metrics']
+        )
+        if matched:
             primary.append(o)
     if not primary:
         return 'fail'
@@ -569,16 +843,23 @@ def clause_substance(
                 if value is None:
                     continue
                 lstart, lend = _local_context_bounds(segment, match, matches, index)
-                v_subjects = _subject_terms_in_window(
-                    segment, lstart, lend, match.start(), match.end(),
+                descs = _metric_descriptors_from_window(
+                    segment, lstart, match, matches, index, value_base=value[0],
                 )
                 v_ctx = segment[lstart:lend]
+                # Keep local context window text also when it was shortened by
+                # label extraction for assertion/has_bound detection.
                 offered_values.append({
                     'value': value,
-                    'subjects': v_subjects,
+                    'metrics': descs,
+                    'metric': descs[0],
+                    'subjects': frozenset(
+                        term for d in descs for term in (d['obj'], d['action'], d['phrase']) if term
+                    ),
                     'ctx': v_ctx,
                     'has_bound': bool(BOUND_OFFER_MARKER_RE.search(v_ctx)),
                 })
+        _resolve_elided_offered_subjects(offered_values)
         if not offered_values:
             return False
         for condition in conditions:

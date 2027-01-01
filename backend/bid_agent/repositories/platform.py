@@ -451,6 +451,29 @@ def init_platform_schema(db_path: Path = DB_PATH) -> None:
                )'''
         )
         conn.execute('INSERT OR IGNORE INTO platform_migrations(version,applied_at) VALUES(15,?)', (now(),))
+        # Round 10: independent, reasoned and separately approved requirement rejections.
+        _ensure_column(conn, 'requirement_items', 'rejection_request_id', 'TEXT')
+        conn.executescript('''
+        CREATE TABLE IF NOT EXISTS requirement_rejection_requests (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            requirement_item_id TEXT NOT NULL REFERENCES requirement_items(id) ON DELETE CASCADE,
+            reason TEXT NOT NULL CHECK(length(trim(reason)) > 0),
+            requested_by TEXT NOT NULL,
+            requested_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(status IN ('pending','approved','rejected','cancelled')),
+            decided_by TEXT,
+            decided_at TEXT,
+            decision_note TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS ix_requirement_rejection_pending
+            ON requirement_rejection_requests(requirement_item_id)
+            WHERE status='pending';
+        CREATE INDEX IF NOT EXISTS ix_requirement_rejection_project
+            ON requirement_rejection_requests(project_id, status, requested_at);
+        ''')
+        conn.execute('INSERT OR IGNORE INTO platform_migrations(version,applied_at) VALUES(16,?)', (now(),))
     # SQLite cannot drop NOT NULL in place; rebuild jobs outside the transaction with FKs off.
     _upgrade_jobs_for_asset_parse(db_path)
 

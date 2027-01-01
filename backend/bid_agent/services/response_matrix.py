@@ -5,7 +5,7 @@ import re
 
 from bid_agent.core.body_validity import has_substantive_content
 from bid_agent.core.identity import Principal
-from bid_agent.core.waivers import item_view_from_row, validate_waiver
+from bid_agent.core.waivers import is_source_mandatory, item_view_from_row, validate_waiver
 from bid_agent.core.package_scope import (
     SCOPE_GENERAL,
     package_tokens,
@@ -105,7 +105,7 @@ def rebuild_matrix(bid_version_id: str, user: Principal, *, include_orphans: boo
             'section_id': (section or {}).get('id'),
             'section_link_source': link_source,
             'response_status': computed['response_status'],
-            'is_mandatory': _is_mandatory(item),
+            'is_mandatory': is_source_mandatory(item),
             'response_summary': computed['response_summary'],
             'missing_materials': computed['missing_materials'],
             'notes': '',
@@ -573,18 +573,6 @@ def _section_conflicts(item: dict, section: dict | None) -> bool:
     return section_conflicts_scope(
         requirement_scope(item), section_scope_info(section.get('title')),
     )
-
-
-def _is_mandatory(item: dict) -> bool:
-    category = item.get('category')
-    # Scoring criteria are tracked by score coverage, not mandatory closed-loop status.
-    if category == 'scoring':
-        return False
-    if category in {'qualification', 'rejection'}:
-        return True
-    text = f'{item.get("title") or ""} {item.get("normalized_value") or ""} {item.get("raw_text") or ""}'
-    markers = ('★', '▲', '必须', '应当', '不得', '严禁', '实质性', '废标', '否决')
-    return any(token in text for token in markers)
 
 
 _PERFORMANCE_PROOF_TOKENS = material_readiness._PERFORMANCE_PROOF_TOKENS

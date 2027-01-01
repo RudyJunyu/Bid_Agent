@@ -594,34 +594,46 @@ def run_single_sample(args: argparse.Namespace) -> int:
             })
 
         # Non-force approval & check gate on final run (never pass force=True).
+        approve_block = {
+            'attempted': True,
+            'http_status': None,
+            'approval_status': None,
+            'force': False,
+            'compliance_run_id': final_run_id,
+            'bid_version_id': bid_id,
+            'content_hash': ar.collect_readonly_snapshot(db_path, project_id=project_id, bid_version_id=bid_id)['content_hash'],
+            'detail': None,
+        }
         ap = client.post(f'/v1/review-runs/{final_run_id}/approve', json={
             'approval_status': 'approved', 'force': False,
             'notes': '【自动化验收脚本非 force 审批请求】不代表真实业务负责人人工审批',
         })
-        approve_block = {
-            'attempted': True,
+        approve_block.update({
             'http_status': ap.status_code,
             'approval_status': (ap.json().get('approval_status') if ap.status_code == 200 and isinstance(ap.json(), dict) else None),
-            'force': False,
-            'compliance_run_id': final_run_id,
-            'bid_version_id': bid_id,
             'detail': None if ap.status_code == 200 else (
                 ap.json().get('detail') if ap.headers.get('content-type', '').startswith('application/json') else ap.text[:240]
             ),
-        }
+        })
 
+        check_block = {
+            'attempted': True,
+            'http_status': None,
+            'force_skip_high_risk': False,
+            'bid_version_id': bid_id,
+            'content_hash': ar.collect_readonly_snapshot(db_path, project_id=project_id, bid_version_id=bid_id)['content_hash'],
+            'detail': None,
+        }
         cg = client.post(f'/v1/projects/{project_id}/stages/check', json={
             'status': 'passed', 'force_skip_high_risk': False,
             'notes': '【自动化验收脚本非 force check 闸门请求】',
         })
-        check_block = {
-            'attempted': True,
+        check_block.update({
             'http_status': cg.status_code,
-            'force_skip_high_risk': False,
             'detail': None if cg.status_code == 200 else (
                 cg.json().get('detail') if cg.headers.get('content-type', '').startswith('application/json') else cg.text[:240]
             ),
-        }
+        })
 
         # Exports: formal (no force) vs draft preview, kept strictly separate.
         formal_exports: dict[str, Any] = {}
@@ -641,6 +653,7 @@ def run_single_sample(args: argparse.Namespace) -> int:
                 'export_mode': 'formal',
                 'bid_version_id': bid_id,
                 'force_skip_gate': False,
+                'content_hash': ar.collect_readonly_snapshot(db_path, project_id=project_id, bid_version_id=bid_id)['content_hash'],
                 'create_http_status': er.status_code,
             }
             if er.status_code not in {200, 201, 202}:
@@ -687,6 +700,7 @@ def run_single_sample(args: argparse.Namespace) -> int:
                 'preview_only': True,
                 'bid_version_id': bid_id,
                 'force_skip_gate': False,
+                'content_hash': ar.collect_readonly_snapshot(db_path, project_id=project_id, bid_version_id=bid_id)['content_hash'],
                 'create_http_status': dr.status_code,
             }
             if dr.status_code not in {200, 201, 202}:
@@ -754,6 +768,7 @@ def run_single_sample(args: argparse.Namespace) -> int:
         'generation_mode': generation_mode,
         'fixture_assets_used': bool(args.fixture_assets),
         'fixture_asset_stats': fixture_stats,
+        'source_db_path': str(db_path),
         'formal_status': snap['formal_status'],
         'final_review': snap['final_review'],
         'approval_latest_in_db': snap['approval_latest_in_db'],

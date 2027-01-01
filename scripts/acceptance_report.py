@@ -24,6 +24,8 @@
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
 import json
 import os
 import shutil
@@ -42,7 +44,7 @@ if str(REPO_ROOT / 'backend') not in sys.path:
 if str(REPO_ROOT / 'scripts') not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / 'scripts'))
 
-SUMMARY_SCHEMA_VERSION = 'acceptance-summary/v8'
+SUMMARY_SCHEMA_VERSION = 'acceptance-summary/v9'
 SIMULATED_DECISION_NOTE_TAG = '【自动化脚本模拟风险接受，非人工复核】'
 STAGE_ACTOR_KIND = {
     'ai_original': 'ai_model',
@@ -240,6 +242,18 @@ def build_formal_status(rows: list[dict[str, Any]]) -> dict[str, Any]:
         for item in star_items
         if item['response_status'] == 'responded' and item['formal_body_problem']
     )
+    unmatched_proof_titles: list[str] = []
+    from bid_agent.core.waivers import is_star_requirement, item_view_from_row
+    for row in active_rows:
+        view_cat = str(row.get('requirement_category') or row.get('category') or '')
+        if is_star_requirement(item_view_from_row(row)) or view_cat == 'scoring':
+            continue
+        explicit_gaps = row.get('unmatched_proof_materials')
+        if explicit_gaps is None:
+            explicit_gaps = row.get('authoritative_material_gaps') or []
+        if explicit_gaps and row.get('response_status') != 'rejected':
+            unmatched_proof_titles.append(str(row.get('requirement_title') or row.get('title') or ''))
+
     return {
         'star_total': len(star_items),
         'star_responded_valid': valid_count,
@@ -248,10 +262,33 @@ def build_formal_status(rows: list[dict[str, Any]]) -> dict[str, Any]:
         'star_items': star_items,
         'non_star_material_gap_row_count': len(non_star_material_gap_items),
         'non_star_material_gap_titles_sample': non_star_material_gap_items[:20],
+        'unmatched_proof_material_gap_row_count': len(unmatched_proof_titles),
+        'unmatched_proof_material_gap_titles_sample': unmatched_proof_titles[:20],
         'scoring_material_gap_row_count': len(scoring_material_gap_titles),
         'non_scoring_placeholder_problem_rows': len(pending_placeholder_titles),
         'response_status_counts': dict(status_counts),
     }
+
+
+_FORMAL_CORE_KEYS = (
+    'star_total',
+    'star_responded_valid',
+    'star_pending_titles',
+    'star_problem_counts_on_responded',
+    'star_items',
+    'non_star_material_gap_row_count',
+    'non_star_material_gap_titles_sample',
+    'unmatched_proof_material_gap_row_count',
+    'unmatched_proof_material_gap_titles_sample',
+    'scoring_material_gap_row_count',
+    'non_scoring_placeholder_problem_rows',
+    'response_status_counts',
+)
+
+
+def _formal_core(formal_status: Any) -> dict[str, Any]:
+    fs = formal_status if isinstance(formal_status, dict) else {}
+    return {key: fs.get(key) for key in _FORMAL_CORE_KEYS}
 
 
 def _stage_validation_errors(stage_key: str, entry: dict[str, Any]) -> list[str]:
@@ -268,9 +305,147 @@ def _stage_validation_errors(stage_key: str, entry: dict[str, Any]) -> list[str]
         errors.append(f'{stage_key}.performed=false 但残留了 metrics 数字')
     if stage_key == 'human_reviewed' and performed:
         prov = entry.get('provenance') or {}
+        if not isinstance(prov, dict):
+            return ['human_reviewed.provenance 不是对象']
         for field in ('reviewer', 'attestation', 'reviewed_at'):
             if not str(prov.get(field) or '').strip():
                 errors.append(f'human_reviewed 已标记执行但缺少凭据 {field}')
+    return errors
+
+
+def _parse_iso_datetime(text: str) -> datetime | None:
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+
+
+def _pipeline_facts(sample: dict[str, Any]) -> dict[str, Any]:
+    """Single source of truth for pipeline_zero_force_passed (used by build & validate)."""
+    bid_id = sample.get('bid_version_id')
+    content_hash = sample.get('content_hash')
+    compliance_run_id = sample.get('compliance_run_id')
+    approval = sample.get('approval') if isinstance(sample.get('approval'), dict) else {}
+    check_gate = sample.get('check_gate') if isinstance(sample.get('check_gate'), dict) else {}
+    formal_exports = sample.get('formal_exports') if isinstance(sample.get('formal_exports'), dict) else {}
+    full_export = formal_exports.get('full') if isinstance(formal_exports.get('full'), dict) else {}
+    audit = sample.get('zero_force_audit') if isinstance(sample.get('zero_force_audit'), dict) else {}
+    sim = sample.get('simulation') if isinstance(sample.get('simulation'), dict) else {}
+    sim_count = int(sim.get('simulated_risk_decision_count') or 0)
+    script_edits = int(sim.get('script_body_edit_count') or 0)
+    approval_latest = (
+        sample.get('approval_latest_in_db') if isinstance(sample.get('approval_latest_in_db'), dict) else {}
+    )
+
+    approve_attempt_ok = (
+        bool(approval.get('attempted'))
+        and approval.get('http_status') == 200
+        and approval.get('approval_status') == 'approved'
+    )
+    no_force_approval = not bool(approval.get('force'))
+    approval_bound_to_sample = (
+        (not approval.get('bid_version_id') or approval.get('bid_version_id') == bid_id)
+        and (not approval.get('compliance_run_id') or approval.get('compliance_run_id') == compliance_run_id)
+        and (not approval.get('content_hash') or approval.get('content_hash') == content_hash)
+    )
+    latest_approval_current = (
+        approval_latest.get('approval_status') == 'approved'
+        and bool(approval_latest.get('content_hash'))
+        and approval_latest.get('content_hash') == content_hash
+    )
+    check_ok = (
+        check_gate.get('http_status') == 200
+        and not bool(check_gate.get('force_skip_high_risk'))
+        and (not check_gate.get('bid_version_id') or check_gate.get('bid_version_id') == bid_id)
+        and (not check_gate.get('content_hash') or check_gate.get('content_hash') == content_hash)
+    )
+    export_ok = (
+        full_export.get('job_status') == 'succeeded'
+        and str(full_export.get('export_mode') or 'formal') == 'formal'
+        and not bool(full_export.get('force_skip_gate'))
+        and bool(full_export.get('bid_version_id'))
+        and full_export.get('bid_version_id') == bid_id
+        and (not full_export.get('content_hash') or full_export.get('content_hash') == content_hash)
+    )
+    audit_ok = bool(audit.get('verified'))
+    passed = bool(
+        approve_attempt_ok
+        and no_force_approval
+        and approval_bound_to_sample
+        and latest_approval_current
+        and check_ok
+        and export_ok
+        and audit_ok
+        and sim_count == 0
+        and script_edits == 0
+    )
+    return {
+        'passed': passed,
+        'no_force_used': bool(
+            no_force_approval and not check_gate.get('force_skip_high_risk') and not full_export.get('force_skip_gate')
+        ),
+        'api_flow_completed_normally': bool(approve_attempt_ok and check_ok and export_ok),
+        'all_high_risks_genuinely_resolved': bool(
+            audit_ok and sim_count == 0 and script_edits == 0 and latest_approval_current
+        ),
+    }
+
+
+def _human_binding_errors(sample: dict, *, pipeline_ok: bool) -> list[str]:
+    stage = sample['quality_stages']['human_reviewed']
+    provenance = stage.get('provenance')
+    metrics = stage.get('metrics')
+    if not isinstance(provenance, dict) or not isinstance(metrics, dict):
+        return ['human_reviewed 缺少有效的 provenance 或 metrics']
+    errors = []
+    for key in ('project_id', 'bid_version_id', 'compliance_run_id', 'content_hash', 'snapshot_id'):
+        value = sample.get(key)
+        if not isinstance(value, str) or not value.strip() or provenance.get(key) != value:
+            errors.append(f'human_reviewed.{key} 缺失或与最终快照不一致')
+    count = metrics.get('open_high_count')
+    review = sample.get('final_review') or {}
+    if type(count) is not int or count < 0 or count != review.get('open_high_count'):
+        errors.append('human_reviewed.open_high_count 缺失或与最终审查不一致')
+
+    # Internal metrics cannot contradict the final snapshot's formal_status.
+    m_fs = metrics.get('formal_status')
+    if not isinstance(m_fs, dict) or not all(key in m_fs for key in _FORMAL_CORE_KEYS):
+        errors.append('human_reviewed.metrics.formal_status 缺失或缺少核心指标字段（不能省略指标逃避一致性核验）')
+    elif _formal_core(m_fs) != _formal_core(sample.get('formal_status')):
+        errors.append('human_reviewed.metrics.formal_status 核心指标与最终快照 formal_status 自相矛盾')
+
+    # Human review must happen on or after the final snapshot was captured, at a valid ISO time.
+    reviewed_raw = str(provenance.get('reviewed_at') or '').strip()
+    reviewed_dt = _parse_iso_datetime(reviewed_raw)
+    if reviewed_dt is None:
+        errors.append(f'human_reviewed.reviewed_at 不是合法 ISO-8601 时间: {reviewed_raw!r}')
+    else:
+        captured_dt = _parse_iso_datetime(str(sample.get('captured_at') or ''))
+        if captured_dt is not None:
+            if reviewed_dt.tzinfo is None and captured_dt.tzinfo is not None:
+                reviewed_dt_cmp = reviewed_dt.replace(tzinfo=timezone.utc)
+            elif reviewed_dt.tzinfo is not None and captured_dt.tzinfo is None:
+                reviewed_dt_cmp = reviewed_dt.astimezone(timezone.utc)
+            else:
+                reviewed_dt_cmp = reviewed_dt
+            captured_dt_cmp = captured_dt if captured_dt.tzinfo is not None else captured_dt.replace(tzinfo=timezone.utc)
+            if reviewed_dt_cmp + timedelta(seconds=5) < captured_dt_cmp:
+                errors.append(
+                    f'human_reviewed.reviewed_at({reviewed_raw}) 早于最终快照 captured_at({sample.get("captured_at")})，'
+                    '人工复核发生在最终状态形成之前'
+                )
+
+    if pipeline_ok:
+        if count != 0:
+            errors.append('human_reviewed 仍有未关闭高风险，不能通过业务验收')
+        if metrics.get('approval_status_in_db') != 'approved' or (
+            metrics.get('approved_content_hash') != sample.get('content_hash')
+        ):
+            errors.append('human_reviewed 未绑定当前内容的有效审批')
+        if (sample.get('formal_status') or {}).get('star_pending_titles'):
+            errors.append('human_reviewed 仍有未闭环的星标要求')
     return errors
 
 
@@ -397,39 +572,53 @@ def validate_summary_consistency(summary: dict[str, Any]) -> list[str]:
             errors.append(f'{prefix} approval.compliance_run_id 与最终审查 run 不一致（疑似沿用了上一轮审批结果）')
         if approval.get('bid_version_id') and approval.get('bid_version_id') != bid_version_id:
             errors.append(f'{prefix} approval.bid_version_id 与当前 bid_version_id 不一致')
+        if approval.get('content_hash') and approval.get('content_hash') != content_hash:
+            errors.append(f'{prefix} approval.content_hash 与当前 content_hash 不一致（审批属于旧正文）')
+        check_gate = sample.get('check_gate') if isinstance(sample.get('check_gate'), dict) else {}
+        if check_gate.get('bid_version_id') and check_gate.get('bid_version_id') != bid_version_id:
+            errors.append(f'{prefix} check_gate.bid_version_id 与当前标书版本不一致')
+        if check_gate.get('content_hash') and check_gate.get('content_hash') != content_hash:
+            errors.append(f'{prefix} check_gate.content_hash 与当前 content_hash 不一致（check 属于旧正文）')
+        if final_review.get('content_hash') and final_review.get('content_hash') != content_hash:
+            errors.append(f'{prefix} final_review.content_hash 与当前 content_hash 不一致')
+        if final_review.get('snapshot_id') and final_review.get('snapshot_id') != snapshot_id:
+            errors.append(f'{prefix} final_review.snapshot_id 与当前 snapshot_id 不一致')
 
         for export_group in ('formal_exports', 'draft_exports'):
             exports = sample.get(export_group) or {}
             for tpl, exp in exports.items():
                 exp_bid = exp.get('bid_version_id')
-                if exp_bid and exp_bid != bid_version_id:
+                if exp and exp_bid != bid_version_id:
                     errors.append(f'{prefix} {export_group}.{tpl}.bid_version_id 与当前标书版本不一致')
+                exp_hash = exp.get('content_hash')
+                if exp_hash and exp_hash != content_hash:
+                    errors.append(
+                        f'{prefix} {export_group}.{tpl}.content_hash 与当前 content_hash 不一致（非当前正文快照导出）'
+                    )
 
         simulation = sample.get('simulation') or {}
-        sim_count = int(simulation.get('simulated_risk_decision_count') or 0)
-        script_edits = int(simulation.get('script_body_edit_count') or 0)
-        audit_ok = bool((sample.get('zero_force_audit') or {}).get('verified'))
-        approve_ok = (
-            bool(approval.get('attempted'))
-            and approval.get('http_status') == 200
-            and approval.get('approval_status') == 'approved'
-        )
-        check_ok = bool((sample.get('check_gate') or {}).get('http_status') == 200)
-        full_export = (sample.get('formal_exports') or {}).get('full') or {}
-        export_ok = full_export.get('job_status') == 'succeeded' and full_export.get('export_mode', 'formal') == 'formal'
-
-        expected_pipeline_ok = bool(approve_ok and check_ok and export_ok and audit_ok and sim_count == 0 and script_edits == 0)
+        expected_pipeline_ok = _pipeline_facts(sample)['passed']
         if sample.get('pipeline_zero_force_passed') != expected_pipeline_ok:
             errors.append(
                 f'{prefix} pipeline_zero_force_passed={sample.get("pipeline_zero_force_passed")} '
-                f'与事实字段重算值 {expected_pipeline_ok} 不符（审批/闸门/正式导出/force 审计/模拟决策/脚本补写任一不符）'
+                f'与事实字段重算值 {expected_pipeline_ok} 不符（审批/库内最新审批哈希/check/正式导出/force 审计/模拟决策/脚本补写任一不符）'
             )
+        if sample.get('pipeline_zero_force_passed') and check_gate.get('force_skip_high_risk'):
+            errors.append(f'{prefix} check_gate.force_skip_high_risk=true 不得计入零 force 通过')
+        if sample.get('pipeline_zero_force_passed'):
+            approval_latest = sample.get('approval_latest_in_db') if isinstance(sample.get('approval_latest_in_db'), dict) else {}
+            if approval_latest.get('approval_status') != 'approved' or approval_latest.get('content_hash') != content_hash:
+                errors.append(f'{prefix} 库内最新审批状态或 content_hash 非当前已批准状态，不得宣称零 force 通过')
 
         stages = sample.get('quality_stages') or {}
         for stage_key in ('ai_original', 'script_adjusted', 'human_reviewed'):
             errors.extend(f'{prefix} {msg}' for msg in _stage_validation_errors(stage_key, stages.get(stage_key) or {}))
 
         expected_human_ok = bool((stages.get('human_reviewed') or {}).get('performed'))
+        if expected_human_ok:
+            errors.extend(f'{prefix} {msg}' for msg in _human_binding_errors(
+                sample, pipeline_ok=expected_pipeline_ok,
+            ))
         if sample.get('human_review_completed') != expected_human_ok:
             errors.append(f'{prefix} human_review_completed 与 quality_stages.human_reviewed.performed 不一致')
         expected_biz_ok = expected_pipeline_ok and expected_human_ok
@@ -472,24 +661,8 @@ def build_acceptance_summary(
         item['formal_status'] = formal_status
 
         simulation = item.get('simulation') or {}
-        sim_count = int(simulation.get('simulated_risk_decision_count') or 0)
-        script_edits = int(simulation.get('script_body_edit_count') or 0)
-        approval = item.get('approval') or {}
-        approve_ok = (
-            bool(approval.get('attempted'))
-            and approval.get('http_status') == 200
-            and approval.get('approval_status') == 'approved'
-        )
-        check_ok = (item.get('check_gate') or {}).get('http_status') == 200
-        full_export = (item.get('formal_exports') or {}).get('full') or {}
-        export_ok = (
-            full_export.get('job_status') == 'succeeded'
-            and full_export.get('export_mode', 'formal') == 'formal'
-        )
-        audit_ok = bool((item.get('zero_force_audit') or {}).get('verified'))
-        item['pipeline_zero_force_passed'] = bool(
-            approve_ok and check_ok and export_ok and audit_ok and sim_count == 0 and script_edits == 0
-        )
+        facts = _pipeline_facts(item)
+        item['pipeline_zero_force_passed'] = facts['passed']
         stages = item.get('quality_stages') or {}
         item['human_review_completed'] = bool((stages.get('human_reviewed') or {}).get('performed'))
         item['business_acceptance_passed'] = bool(
@@ -505,18 +678,19 @@ def build_acceptance_summary(
             }
         elif not item['human_review_completed']:
             item['review_distinction'] = {
-                'no_force_used': bool((item.get('zero_force_audit') or {}).get('verified')),
-                'api_flow_completed_normally': bool(approve_ok and check_ok and export_ok),
+                'no_force_used': facts['no_force_used'],
+                'api_flow_completed_normally': facts['api_flow_completed_normally'],
                 'all_high_risks_genuinely_resolved': (
-                    ((item.get('final_review') or {}).get('open_high_count') == 0) and sim_count == 0 and script_edits == 0
+                    ((item.get('final_review') or {}).get('open_high_count') == 0)
+                    and facts['all_high_risks_genuinely_resolved']
                 ),
                 'real_human_review_completed': False,
             }
         else:
             item['review_distinction'] = {
-                'no_force_used': bool((item.get('zero_force_audit') or {}).get('verified')),
-                'api_flow_completed_normally': bool(approve_ok and check_ok and export_ok),
-                'all_high_risks_genuinely_resolved': ((item.get('final_review') or {}).get('open_high_count') == 0 and sim_count == 0),
+                'no_force_used': facts['no_force_used'],
+                'api_flow_completed_normally': facts['api_flow_completed_normally'],
+                'all_high_risks_genuinely_resolved': facts['all_high_risks_genuinely_resolved'],
                 'real_human_review_completed': True,
             }
         enriched.append(item)
@@ -558,16 +732,17 @@ def collect_readonly_snapshot(
     from bid_agent.services.approval_content import compute_approval_content_hash
 
     local_user = Principal('local', '__local__', True)
-    snapshot_id = uuid.uuid4().hex
     captured_at = now_iso()
 
     ro_conn = sqlite3.connect(f'file:{Path(db_path).resolve().as_posix()}?mode=ro', uri=True)
     ro_conn.execute('PRAGMA temp_store = MEMORY')
     ro_conn.row_factory = sqlite3.Row
     try:
-        if not project_id or not bid_version_id:
+        ro_conn.execute('BEGIN')
+        if not bid_version_id:
             latest_bid = ro_conn.execute(
-                'SELECT id, project_id FROM bid_versions ORDER BY created_at DESC LIMIT 1'
+                'SELECT id, project_id FROM bid_versions WHERE (? IS NULL OR project_id=?) '
+                'ORDER BY created_at DESC, id DESC LIMIT 1', (project_id, project_id),
             ).fetchone()
             if not latest_bid:
                 raise ValueError(f'{db_path} 中不存在 bid_versions 记录')
@@ -579,6 +754,9 @@ def collect_readonly_snapshot(
         ).fetchone()
         if not bid_row:
             raise ValueError(f'标书版本不存在: {bid_version_id}')
+        if project_id and project_id != bid_row['project_id']:
+            raise ValueError('标书版本与指定项目不一致')
+        project_id = str(bid_row['project_id'])
         document_version_id = str(bid_row['document_version_id'] or '')
 
         rows = responses_repo.list_for_bid(
@@ -600,10 +778,11 @@ def collect_readonly_snapshot(
         compliance_run_id: str | None = None
         open_high = 0
         open_high_by_check: dict[str, int] = Counter()
+        findings = []
         finding_count = 0
         if 'compliance_runs' in existing_tables:
             latest_row = ro_conn.execute(
-                'SELECT * FROM compliance_runs WHERE bid_version_id=? ORDER BY created_at DESC LIMIT 1',
+                'SELECT * FROM compliance_runs WHERE bid_version_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1',
                 (bid_version_id,),
             ).fetchone()
             if latest_row is not None:
@@ -615,7 +794,7 @@ def collect_readonly_snapshot(
             if run_col:
                 findings = [
                     dict(r) for r in ro_conn.execute(
-                        f'SELECT * FROM compliance_findings WHERE {run_col}=?',
+                        f'SELECT * FROM compliance_findings WHERE {run_col}=? ORDER BY id',
                         (compliance_run_id,),
                     ).fetchall()
                 ]
@@ -625,6 +804,13 @@ def collect_readonly_snapshot(
                         open_high += 1
                         open_high_by_check[str(finding.get('check_name'))] += 1
 
+        # Human capture is a separate read. Bind to the same business state,
+        # independent of read time, including decisions and approval changes.
+        snapshot_state = [project_id, bid_version_id, document_version_id,
+                          content_hash, latest_run_dict, findings]
+        snapshot_id = hashlib.sha256(json.dumps(
+            snapshot_state, sort_keys=True, ensure_ascii=False, separators=(',', ':'),
+        ).encode('utf-8')).hexdigest()
         zero_force = audit_force_violations(ro_conn, project_id)
 
         section_rows = [
@@ -668,6 +854,8 @@ def collect_readonly_snapshot(
             'final_review': {
                 'compliance_run_id': compliance_run_id,
                 'bid_version_id': bid_version_id,
+                'content_hash': content_hash,
+                'snapshot_id': snapshot_id,
                 'finding_count': finding_count,
                 'open_high_count': open_high,
                 'open_high_by_check': dict(open_high_by_check),
@@ -895,6 +1083,9 @@ def capture_human_snapshot(
     metrics: dict[str, Any] = {
         'formal_status': snapshot['formal_status'],
         'open_high_count': snapshot['final_review']['open_high_count'],
+        'content_hash': snapshot['content_hash'],
+        'compliance_run_id': snapshot['compliance_run_id'],
+        'approved_content_hash': snapshot['approval_latest_in_db']['content_hash'],
         'approval_status_in_db': snapshot['approval_latest_in_db']['approval_status'],
         'sections_count': len(snapshot['section_rows']),
     }
@@ -920,6 +1111,8 @@ def capture_human_snapshot(
             'reviewer': reviewer_clean,
             'attestation': attestation_clean,
             'reviewed_at': now_iso(),
+            'project_id': snapshot['project_id'],
+            'compliance_run_id': snapshot['compliance_run_id'],
             'bid_version_id': snapshot['bid_version_id'],
             'content_hash': snapshot['content_hash'],
             'snapshot_id': snapshot['snapshot_id'],
@@ -927,6 +1120,194 @@ def capture_human_snapshot(
         },
         reason='真实复核人在产品交互会话中操作后，通过只读快照命令采集并附书面声明',
     )
+
+
+def _resolve_sample_db_path(
+    sample: dict[str, Any],
+    *,
+    db_overrides: dict[str, Path] | None = None,
+    human_stage: dict[str, Any] | None = None,
+) -> Path | None:
+    overrides = db_overrides or {}
+    slug = str(sample.get('slug') or '')
+    if slug and slug in overrides:
+        return Path(overrides[slug]).resolve()
+    prov = (human_stage or {}).get('provenance') if isinstance(human_stage, dict) else {}
+    for candidate in (
+        (prov or {}).get('source_db_path'),
+        sample.get('source_db_path'),
+    ):
+        if candidate:
+            return Path(str(candidate)).resolve()
+    return None
+
+
+def verify_summary_against_databases(
+    summary: dict[str, Any],
+    *,
+    db_overrides: dict[str, Path] | None = None,
+    require_all: bool = True,
+) -> list[str]:
+    """Validate JSON consistency AND cross-check every sample against live SQLite ``mode=ro``.
+
+    ``collect_readonly_snapshot`` only supports SQLite. PostgreSQL summaries can still pass
+    pure ``--check`` consistency validation; DB read-only verification requires SQLite files.
+    """
+    errors = validate_summary_consistency(summary)
+    if errors:
+        return errors
+    for idx, sample in enumerate(summary.get('samples') or []):
+        prefix = f'samples[{idx}]({sample.get("slug", "?")})'
+        db_path = _resolve_sample_db_path(sample, db_overrides=db_overrides)
+        if db_path is None or not db_path.exists():
+            if require_all:
+                errors.append(f'{prefix} 找不到可只读核验的隔离 SQLite 数据库（source_db_path 不存在；可用 --db-paths slug=路径 指定）')
+            continue
+        try:
+            snap = collect_readonly_snapshot(
+                db_path, project_id=sample.get('project_id'), bid_version_id=sample.get('bid_version_id'),
+            )
+        except Exception as exc:  # noqa: BLE001 - CLI verification reports any read failure as error
+            errors.append(f'{prefix} 只读读取数据库失败: {exc}')
+            continue
+        if snap.get('content_hash') != sample.get('content_hash'):
+            errors.append(f'{prefix} 当前数据库 content_hash 与汇总不一致（汇总后正文/要求已变化）')
+        if snap.get('snapshot_id') != sample.get('snapshot_id'):
+            errors.append(f'{prefix} 当前数据库重算 snapshot_id 与汇总不一致（汇总非当前库状态快照）')
+        if snap.get('compliance_run_id') != sample.get('compliance_run_id'):
+            errors.append(f'{prefix} 当前数据库最新审查 compliance_run_id 与汇总不一致')
+        sample_open_high = (sample.get('final_review') or {}).get('open_high_count')
+        if snap.get('final_review', {}).get('open_high_count') != sample_open_high:
+            errors.append(f'{prefix} 当前数据库未关闭高风险数与汇总不一致')
+        if _formal_core(snap.get('formal_status')) != _formal_core(sample.get('formal_status')):
+            errors.append(f'{prefix} 当前数据库重算 formal_status 核心指标与汇总不一致')
+
+        human_stage = (sample.get('quality_stages') or {}).get('human_reviewed') or {}
+        if human_stage.get('performed'):
+            hm = human_stage.get('metrics') or {}
+            if hm.get('open_high_count') != snap.get('final_review', {}).get('open_high_count'):
+                errors.append(f'{prefix} human_reviewed.open_high_count 与当前数据库实测不符')
+            if hm.get('content_hash') and hm.get('content_hash') != snap.get('content_hash'):
+                errors.append(f'{prefix} human_reviewed.metrics.content_hash 与当前数据库实测不符')
+            if hm.get('compliance_run_id') and hm.get('compliance_run_id') != snap.get('compliance_run_id'):
+                errors.append(f'{prefix} human_reviewed.metrics.compliance_run_id 与当前数据库实测不符')
+            if _formal_core(hm.get('formal_status')) != _formal_core(snap.get('formal_status')):
+                errors.append(f'{prefix} human_reviewed.metrics.formal_status 与当前数据库实测不符')
+    return errors
+
+
+def _parse_db_overrides(pairs: list[str] | None) -> dict[str, Path]:
+    result: dict[str, Path] = {}
+    for raw in pairs or []:
+        text = str(raw or '').strip()
+        if not text or '=' not in text:
+            raise ValueError(f'--db-paths 参数必须是 slug=数据库路径 形式，收到: {raw!r}')
+        slug, _, path_str = text.partition('=')
+        slug = slug.strip()
+        path_str = path_str.strip()
+        if not slug or not path_str:
+            raise ValueError(f'--db-paths 参数不能为空: {raw!r}')
+        result[slug] = Path(path_str).resolve()
+    return result
+
+
+def merge_human_snapshots_into_summary(
+    summary: dict[str, Any],
+    human_stages: list[dict[str, Any]],
+    *,
+    verify_db: bool = True,
+    db_overrides: dict[str, Path] | None = None,
+) -> dict[str, Any]:
+    """Official entry point merging attested human_reviewed snapshots into an unattended summary.
+
+    Matching is strictly 1:1 on ``(project_id, bid_version_id)``. By default each merge is
+    verified against the live SQLite database (``mode=ro``) so a human snapshot captured
+    before later edits/approvals/review-runs is refused as stale.
+    """
+    if not isinstance(summary, dict) or not isinstance(summary.get('samples'), list) or not summary['samples']:
+        raise ValueError('待合并汇总缺少非空 samples 列表')
+    if not human_stages:
+        raise ValueError('至少需要一份 --human-snapshot 文件')
+
+    merged_samples = copy.deepcopy(summary['samples'])
+    for stage in human_stages:
+        if (
+            not isinstance(stage, dict)
+            or stage.get('stage') != 'human_reviewed'
+            or stage.get('performed') is not True
+            or stage.get('actor_kind') != 'human_user'
+        ):
+            raise ValueError('人工快照必须是由 --capture-human-snapshot 生成的 performed=true human_reviewed 阶段对象')
+        stage_errs = _stage_validation_errors('human_reviewed', stage)
+        if stage_errs:
+            raise ValueError('人工快照阶段凭据不合法：' + '；'.join(stage_errs))
+        prov = stage['provenance']
+        matches = [
+            idx for idx, s in enumerate(merged_samples)
+            if s.get('project_id') == prov.get('project_id') and s.get('bid_version_id') == prov.get('bid_version_id')
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                f"人工快照在项目/标书版本 (project_id={prov.get('project_id')}, bid_version_id={prov.get('bid_version_id')}) "
+                f'匹配到 {len(matches)} 个样本（必须且只能匹配一个）'
+            )
+        target = merged_samples[matches[0]]
+        prefix = f"样本 {target.get('slug', target.get('project_id'))} 的人工快照"
+        if target.get('compliance_run_id') != prov.get('compliance_run_id'):
+            raise ValueError(f'{prefix} compliance_run_id 与汇总样本不一致（汇总或人工快照非同一审查轮次）')
+        if target.get('content_hash') != prov.get('content_hash'):
+            raise ValueError(
+                f'{prefix} content_hash 与汇总样本不一致（人工复核后正文/要求已修改，或汇总非当前版本）'
+            )
+        if target.get('snapshot_id') != prov.get('snapshot_id'):
+            raise ValueError(
+                f'{prefix} snapshot_id 与汇总样本不一致（人工复核与汇总采集之间状态已变化，请重新生成汇总并复核）'
+            )
+
+        db_path = _resolve_sample_db_path(target, db_overrides=db_overrides, human_stage=stage)
+        if verify_db:
+            if db_path is None or not db_path.exists():
+                raise ValueError(f'{prefix} 未找到隔离 SQLite 数据库用于只读核验（可用 --db-paths slug=路径 指定）')
+            snap_now = collect_readonly_snapshot(
+                db_path, project_id=target.get('project_id'), bid_version_id=target.get('bid_version_id'),
+            )
+            if snap_now['snapshot_id'] != prov.get('snapshot_id') or snap_now['content_hash'] != prov.get('content_hash'):
+                raise ValueError(
+                    f'{prefix} 当前数据库状态已偏离人工复核时快照（正文/要求/风险决策/审批/审查已变化），拒绝合并过期快照'
+                )
+            hm = stage.get('metrics') or {}
+            if hm.get('open_high_count') != snap_now['final_review']['open_high_count']:
+                raise ValueError(f'{prefix} open_high_count 与当前数据库实测不一致，拒绝合并')
+            if hm.get('content_hash') != snap_now['content_hash']:
+                raise ValueError(f'{prefix} metrics.content_hash 与当前数据库实测不一致，拒绝合并')
+            if _formal_core(hm.get('formal_status')) != _formal_core(snap_now['formal_status']):
+                raise ValueError(f'{prefix} metrics.formal_status 与当前数据库实测不一致，拒绝合并')
+
+        if db_path is not None:
+            target['source_db_path'] = str(db_path.resolve())
+        stages = copy.deepcopy(target.get('quality_stages') or {})
+        stages['human_reviewed'] = copy.deepcopy(stage)
+        target['quality_stages'] = stages
+
+    note = str(summary.get('note') or '').strip()
+    merged_note = (note + '；' if note else '') + (
+        f"已通过 --merge-human-snapshot 并入 {len(human_stages)} 份人工复核快照"
+        + ('（已逐份经 SQLite mode=ro 实时数据库核验）' if verify_db else '（未做实时数据库核验，仅 JSON 一致性校验）')
+    )
+    rebuilt = build_acceptance_summary(
+        pipeline_run_id=str(summary.get('pipeline_run_id') or ''),
+        samples=merged_samples,
+        mode=str(summary.get('mode') or 'full_pipeline'),
+        note=merged_note,
+        aggregate_metrics=summary.get('aggregate_metrics'),
+    )
+    if summary.get('errors'):
+        rebuilt['errors'] = copy.deepcopy(summary['errors'])
+    if verify_db:
+        db_errs = verify_summary_against_databases(rebuilt, db_overrides=db_overrides, require_all=True)
+        if db_errs:
+            raise ValueError('合并后实时数据库只读复核失败，拒绝写出：\n- ' + '\n- '.join(db_errs))
+    return rebuilt
 
 
 # ---------------------------------------------------------------------------
@@ -1127,13 +1508,78 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--sample-dir', type=Path, default=None, help='可选：已导出的标书目录（用于官方指标评估）')
     parser.add_argument('--reviewer', default='', help='真实复核人姓名（禁止填脚本/AI 名称冒充）')
     parser.add_argument('--attestation', default='', help='真实人工复核声明')
+
+    # Snapshot binding / verification / official merge options.
+    parser.add_argument('--verify-db', action='store_true', help='在 --check 时同时对照隔离 SQLite 数据库做只读核验（默认核验 source_db_path）')
+    parser.add_argument(
+        '--db-paths', action='append', default=None, metavar='SLUG=DB_PATH',
+        help='指定某一样本用于只读数据库核验的隔离 SQLite 路径（可重复传入；--check --verify-db 与 --merge-human-snapshot 通用）',
+    )
+    parser.add_argument('--merge-human-snapshot', action='store_true', help='把一份或多份人工复核快照正式并入既有汇总并重新做一致性/数据库校验')
+    parser.add_argument('--summary', type=Path, default=None, help='--merge-human-snapshot 模式的基础汇总 JSON（无人值守汇总）')
+    parser.add_argument(
+        '--human-snapshot', type=Path, action='append', default=None,
+        help='--merge-human-snapshot 模式的人工快照 JSON（由 --capture-human-snapshot 产出，可重复传入）',
+    )
+    parser.add_argument(
+        '--no-db-verify', action='store_true',
+        help='仅用于 JSON 级测试场景：--merge-human-snapshot 时跳过实时 SQLite 只读核验（正式验收禁止省略）',
+    )
     args = parser.parse_args(argv)
 
     if args.check:
         payload = json.loads(args.check.read_text(encoding='utf-8'))
-        errors = validate_summary_consistency(payload)
-        print(json.dumps({'file': str(args.check), 'valid': not errors, 'error_count': len(errors), 'errors': errors}, ensure_ascii=False, indent=2))
+        try:
+            db_overrides = _parse_db_overrides(args.db_paths)
+            if args.verify_db:
+                errors = verify_summary_against_databases(payload, db_overrides=db_overrides, require_all=True)
+            else:
+                errors = validate_summary_consistency(payload)
+        except ValueError as exc:
+            errors = [str(exc)]
+        print(json.dumps({
+            'file': str(args.check),
+            'valid': not errors,
+            'db_verified': bool(args.verify_db and not errors),
+            'error_count': len(errors),
+            'errors': errors,
+        }, ensure_ascii=False, indent=2))
         return 0 if not errors else 2
+
+    if args.merge_human_snapshot:
+        if not args.summary or not args.human_snapshot:
+            parser.error('--merge-human-snapshot 必须同时提供 --summary 与至少一个 --human-snapshot')
+        base_summary = json.loads(args.summary.read_text(encoding='utf-8'))
+        human_stages = [json.loads(p.read_text(encoding='utf-8')) for p in args.human_snapshot]
+        try:
+            merged = merge_human_snapshots_into_summary(
+                base_summary,
+                human_stages,
+                verify_db=not args.no_db_verify,
+                db_overrides=_parse_db_overrides(args.db_paths),
+            )
+        except ValueError as exc:
+            print(json.dumps({'valid': False, 'merged': False, 'error': str(exc)}, ensure_ascii=False, indent=2))
+            return 2
+        out = args.out or args.summary.with_name(f'{args.summary.stem}.human_merged{args.summary.suffix}')
+        write_json_atomic(out, merged)
+        print(json.dumps({
+            'written': str(out),
+            'valid': True,
+            'merged': True,
+            'db_verified': not args.no_db_verify,
+            'flags': merged['flags'],
+            'samples': [
+                {
+                    'slug': s.get('slug'),
+                    'pipeline_zero_force_passed': s.get('pipeline_zero_force_passed'),
+                    'human_review_completed': s.get('human_review_completed'),
+                    'business_acceptance_passed': s.get('business_acceptance_passed'),
+                }
+                for s in merged['samples']
+            ],
+        }, ensure_ascii=False, indent=2))
+        return 0
 
     if args.capture_human_snapshot:
         if not args.db:

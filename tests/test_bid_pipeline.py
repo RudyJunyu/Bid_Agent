@@ -973,19 +973,24 @@ def test_requirement_change_after_approval_is_rejected_by_content_hash(client):
     )
     assert exportable.status_code == 202, exportable.text
 
-    # Changing a scoring value after approval must block export even though
-    # no dedicated requirement-revoke hook touched the approval row.
+    # Round 10: changing a scoring value after approval revokes the approval and
+    # reopens check in the same transaction, and also blocks formal export.
     mutated = client.post(
         f'/v1/requirements/{scoring["id"]}/review',
         json={'review_status': 'confirmed', 'normalized_value': '77分'},
     )
     assert mutated.status_code == 200, mutated.text
+    stage_check = next(
+        s for s in client.get(f'/v1/projects/{project_id}/stages').json()['stages']
+        if s['stage'] == 'check'
+    )
+    assert stage_check['passed'] is False
     blocked = client.post(
         f'/v1/projects/{project_id}/export-jobs',
         json={'bid_version_id': bid_id},
     )
     assert blocked.status_code == 400, blocked.text
-    assert '发生变化' in blocked.json()['detail']
+    assert '阶段闸门未通过' in blocked.json()['detail'] or '发生变化' in blocked.json()['detail']
 
     reapproved = client.post(
         f'/v1/review-runs/{run_id}/approve',

@@ -20,6 +20,7 @@ from bid_agent.core.package_scope import (
 )
 from bid_agent.core.waivers import (
     collect_invalid_waivers,
+    is_source_mandatory,
     item_view_from_row,
     validate_waiver,
     waiver_error_message,
@@ -149,7 +150,8 @@ def _apply_body_validity(item: dict, body: Any) -> dict:
 
 def public_row(row) -> dict:
     item = dict(row)
-    item['is_mandatory'] = bool(item.get('is_mandatory'))
+    item['requirement_source_refs'] = json.loads(item.pop('requirement_source_refs_json', None) or '[]')
+    item['is_mandatory'] = bool(item.get('is_mandatory')) or is_source_mandatory(item_view_from_row(item))
     item['missing_materials'] = json.loads(item.pop('missing_materials_json') or '[]')
     raw_manual = item.pop('manual_fields_json', None)
     item['manual_fields'] = (
@@ -310,7 +312,7 @@ def replace_matrix(
                 deviation_confirmed_at = None
 
             if previous is not None and 'is_mandatory' in manual_fields:
-                is_mandatory = bool(previous.get('is_mandatory'))
+                is_mandatory = bool(item.get('is_mandatory') or previous.get('is_mandatory'))
             else:
                 is_mandatory = bool(item.get('is_mandatory'))
 
@@ -547,9 +549,6 @@ def _shape_matrix_rows(rows) -> list[dict]:
     result = []
     for row in rows:
         item = public_row(row)
-        item['requirement_source_refs'] = json.loads(
-            item.pop('requirement_source_refs_json') or '[]'
-        )
         body = item.pop('section_body_markdown', None)
         _apply_body_validity(item, body)
         result.append(_decorate_clause_trace(_decorate_section_link(item)))
@@ -562,6 +561,7 @@ MATRIX_ROW_SELECT = '''SELECT rr.*,
           ri.raw_text AS requirement_raw_text,
           ri.normalized_value AS requirement_value,
           ri.review_status AS requirement_review_status,
+          ri.review_note AS requirement_review_note,
           ri.field_key AS requirement_field_key,
           ri.source_refs_json AS requirement_source_refs_json,
           bs.section_key AS section_key,
@@ -631,22 +631,41 @@ def _list_for_bid_conn(
 
 
 def _attach_authoritative_material_gaps(items: list[dict], project_id: str, user: Principal, *, conn=None) -> None:
-    """Attach live material gaps recomputed from current linked assets.
+    """Attach live material gaps and explicit proof obligations from linked assets.
 
     Every reader (matrix UI, review run, approval/check gate, export snapshot)
     goes through this so cleared ``missing_materials_json`` cannot hide missing
-    proof files.  Never reads uncommitted nested transactions.
+    proof files, and ``is_mandatory`` toggles cannot hide explicit proof specs.
+    Never reads uncommitted nested transactions.
     """
     if not items:
         return
-    from bid_agent.services.material_readiness import authoritative_row_material_gaps
+    from bid_agent.infrastructure.db_connection import table_exists
+    from bid_agent.services.material_readiness import assess_row_materials
 
     linked_assets = asset_repo.list_for_project(
         project_id, user, usable_only=False, conn=conn,
     )
+    approved_rejections: set[str] = set()
+    if table_exists(conn, 'requirement_rejection_requests'):
+        approved_rejections = {
+            row['id']
+            for row in conn.execute(
+                "SELECT ri.id AS id FROM requirement_items ri "
+                "JOIN requirement_rejection_requests rrr ON rrr.id=ri.rejection_request_id "
+                "WHERE ri.project_id=? AND ri.review_status='rejected' AND rrr.status='approved'",
+                (project_id,),
+            ).fetchall()
+        }
     for item in items:
-        gaps = authoritative_row_material_gaps(item, linked_assets)
+        assessed = assess_row_materials(item, linked_assets)
+        gaps = assessed['gaps']
         item['authoritative_material_gaps'] = gaps
+        item['unmatched_proof_materials'] = assessed['unmatched_proof_materials']
+        item['material_obligation_kind'] = assessed['material_obligation_kind']
+        item['requirement_rejection_approved'] = (
+            item.get('requirement_item_id') in approved_rejections
+        )
         item['missing_materials'] = list(dict.fromkeys([
             *(item.get('missing_materials') or []), *gaps,
         ]))
@@ -882,6 +901,7 @@ def get_response(response_id: str, user: Principal) -> dict:
                       ri.raw_text AS requirement_raw_text,
                       ri.normalized_value AS requirement_value,
                       ri.review_status AS requirement_review_status,
+                      ri.review_note AS requirement_review_note,
                       ri.field_key AS requirement_field_key,
                       ri.source_refs_json AS requirement_source_refs_json,
                       bs.section_key AS section_key,
@@ -897,9 +917,6 @@ def get_response(response_id: str, user: Principal) -> dict:
             raise NotFoundError('响应矩阵条目不存在')
         check_access(conn, row['project_id'], user)
         item = public_row(row)
-        item['requirement_source_refs'] = json.loads(
-            item.pop('requirement_source_refs_json') or '[]'
-        )
         body = item.pop('section_body_markdown', None)
         _apply_body_validity(item, body)
         _attach_authoritative_material_gaps(
@@ -944,6 +961,8 @@ def update_response(
                       ri.category AS requirement_category,
                       ri.raw_text AS requirement_raw_text,
                       ri.normalized_value AS requirement_value,
+                      ri.review_status AS requirement_review_status,
+                      ri.review_note AS requirement_review_note,
                       ri.source_refs_json AS requirement_source_refs_json
                FROM requirement_responses rr
                JOIN requirement_items ri ON ri.id=rr.requirement_item_id
@@ -1087,7 +1106,14 @@ def update_response(
 
         next_summary = row['response_summary'] if response_summary is None else response_summary
         next_notes = row['notes'] if notes is None else notes
-        next_mandatory = row['is_mandatory'] if is_mandatory is None else (1 if is_mandatory else 0)
+        row['requirement_source_refs'] = json.loads(row.get('requirement_source_refs_json') or '[]')
+        source_item = item_view_from_row(row)
+        source_required = is_source_mandatory(source_item)
+        if source_required and is_mandatory is False:
+            raise ValueError('原始要求为强制条款，不能通过响应矩阵取消强制属性')
+        next_mandatory = int(source_required or bool(
+            row['is_mandatory'] if is_mandatory is None else is_mandatory
+        ))
         previous_deviation_status = row.get('deviation_status') or 'pending_review'
         previous_deviation_description = row.get('deviation_description') or ''
         next_deviation_status = (
@@ -1172,16 +1198,7 @@ def update_response(
                 'updated_by': next_updated_by,
                 'updated_at': timestamp,
             }
-            item_row = dict(row)
-            raw_refs = row.get('requirement_source_refs_json')
-            if raw_refs:
-                try:
-                    item_row['requirement_source_refs'] = json.loads(raw_refs)
-                except (TypeError, ValueError):
-                    item_row['requirement_source_refs'] = []
-            waiver_valid, waiver_reasons = validate_waiver(
-                item_view_from_row(item_row), prospective,
-            )
+            waiver_valid, waiver_reasons = validate_waiver(source_item, prospective)
             if not waiver_valid:
                 raise ValueError(waiver_error_message(waiver_reasons))
         conn.execute(

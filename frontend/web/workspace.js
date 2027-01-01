@@ -572,6 +572,22 @@ function renderRequirementCard(item) {
   card.append(top);
   const valueText = item.normalized_value || item.raw_text || "";
   card.append(element("div", valueText.slice(0, 600) + (valueText.length > 600 ? "…" : ""), "requirement-value"));
+  if (item.review_status === "rejected" && item.review_note) {
+    card.append(element("div", `驳回理由：${item.review_note}`, "notice-inline"));
+  }
+  if (item.pending_rejection) {
+    const pending = item.pending_rejection;
+    const box = element("div", `驳回待审批：${pending.reason}（申请人 ${pending.requested_by}）`, "notice-inline");
+    if (canEdit()) {
+      const pendingActions = element("div", "", "actions");
+      pendingActions.append(
+        action("批准驳回申请", () => decideRequirementRejection(pending.id, "approved")),
+        action("拒绝驳回申请", () => decideRequirementRejection(pending.id, "rejected")),
+      );
+      box.append(pendingActions);
+    }
+    card.append(box);
+  }
 
   const details = document.createElement("details");
   details.className = "requirement-details";
@@ -596,7 +612,13 @@ function renderRequirementCard(item) {
       actions.append(action("确认", async () => reviewRequirement(item.id, "confirmed", editor.value.trim())));
     }
     if (item.review_status !== "rejected") {
-      actions.append(action("驳回", async () => reviewRequirement(item.id, "rejected", editor.value.trim())));
+      actions.append(action("驳回", async () => {
+        if (item.requires_rejection_approval) {
+          await requestRequirementRejection(item);
+        } else {
+          await reviewRequirement(item.id, "rejected", editor.value.trim());
+        }
+      }));
     }
     if (item.review_status !== "draft") {
       actions.append(action("恢复草稿", async () => reviewRequirement(item.id, "draft", editor.value.trim())));
@@ -608,11 +630,49 @@ function renderRequirementCard(item) {
 }
 
 async function reviewRequirement(itemId, reviewStatus, normalizedValue) {
+  let reviewNote = null;
+  if (reviewStatus === "rejected") {
+    const input = window.prompt("请填写驳回理由（必填，将记入审计记录）：");
+    if (input === null) return;
+    reviewNote = input.trim();
+    if (!reviewNote) {
+      notify("驳回理由不能为空，已取消操作", true);
+      return;
+    }
+  }
   await api.request(`/v1/requirements/${itemId}/review`, {
     method: "POST",
-    body: { review_status: reviewStatus, normalized_value: normalizedValue },
+    body: { review_status: reviewStatus, normalized_value: normalizedValue, review_note: reviewNote },
   });
   notify(reviewStatus === "confirmed" ? "已确认该要求" : reviewStatus === "rejected" ? "已驳回该要求" : "已恢复为草稿");
+  await loadRequirements(state.requirementsVersionId, true);
+}
+
+async function requestRequirementRejection(item) {
+  const input = window.prompt("该要求属于资格/强制/证明义务条款，请填写驳回申请的书面理由：");
+  if (input === null) return;
+  const reason = input.trim();
+  if (!reason) {
+    notify("驳回理由不能为空，已取消申请", true);
+    return;
+  }
+  await api.request(`/v1/requirements/${item.id}/rejection-requests`, {
+    method: "POST",
+    body: { reason },
+  });
+  notify("已提交驳回审批申请，须由另一名项目 owner 或管理员独立审批");
+  await loadRequirements(state.requirementsVersionId, true);
+}
+
+async function decideRequirementRejection(requestId, decision) {
+  const label = decision === "approved" ? "批准驳回申请的备注（可选）：" : "拒绝驳回申请的理由（可选）：";
+  const input = window.prompt(label);
+  if (input === null) return;
+  await api.request(`/v1/requirement-rejection-requests/${requestId}/decide`, {
+    method: "POST",
+    body: { decision, note: input.trim() },
+  });
+  notify(decision === "approved" ? "已独立批准驳回该要求，原审批同步失效" : "已拒绝该驳回申请，要求保持有效");
   await loadRequirements(state.requirementsVersionId, true);
 }
 

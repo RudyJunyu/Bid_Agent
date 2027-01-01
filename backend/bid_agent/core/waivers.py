@@ -60,6 +60,11 @@ def item_marker(item: dict[str, Any]) -> str:
     for marker in ('★', '▲'):
         if marker in title:
             return marker
+    for field in ('normalized_value', 'raw_text'):
+        lead = str(item.get(field) or '').lstrip()
+        for marker in ('★', '▲'):
+            if lead.startswith(marker):
+                return marker
     return ''
 
 
@@ -73,7 +78,71 @@ def item_view_from_row(row: dict[str, Any]) -> dict[str, Any]:
         'raw_text': row.get('requirement_raw_text') or row.get('raw_text'),
         'field_key': row.get('requirement_field_key') or row.get('field_key'),
         'source_refs': row.get('requirement_source_refs') or row.get('source_refs') or [],
+        'review_note': row.get('requirement_review_note') or row.get('review_note') or '',
+        'rejection_approved': bool(
+            row.get('requirement_rejection_approved') or row.get('rejection_approved')
+        ),
     }
+
+
+def requires_independent_rejection(item: dict[str, Any]) -> bool:
+    """Items that cannot be rejected in one step by a single editor.
+
+    Covers qualification/rejection, ★/▲, non-waivable substantive clauses,
+    clauses with affirmative proof-material demands, and explicit mandatory
+    modal wording.  Scoring items keep their lightweight reasoned rejection.
+    """
+    category = str(item.get('category') or '')
+    if category == 'scoring':
+        return False
+    if category in {'qualification', 'rejection'}:
+        return True
+    if is_star_requirement(item) or item_marker(item) in {'★', '▲'}:
+        return True
+    if is_non_waivable_clause(item):
+        return True
+    from bid_agent.core.material_obligations import has_explicit_proof_obligation
+
+    if has_explicit_proof_obligation(item):
+        return True
+    text = f'{item.get("title") or ""} {item.get("normalized_value") or ""} {item.get("raw_text") or ""}'
+    return any(token in text for token in ('必须', '应当', '须提供', '不得', '严禁'))
+
+
+def is_rejection_exempt(item: dict[str, Any], row: dict[str, Any] | None = None) -> bool:
+    """Whether ``review_status='rejected'`` may legitimately exempt an item in gates.
+
+    Fail-closed: protected items require a persisted approved rejection request
+    (annotated ``rejection_approved=True`` by the repository); ordinary non-
+    protected rejections require a recorded non-empty reason.  Unapproved legacy
+    or hand-written rejected flags never bypass formal gates.
+    """
+    row = row or {}
+    status = str(
+        item.get('review_status') or row.get('requirement_review_status') or ''
+    )
+    if status != 'rejected':
+        return False
+    if requires_independent_rejection(item):
+        return bool(
+            item.get('rejection_approved') or row.get('requirement_rejection_approved')
+        )
+    note = str(
+        item.get('review_note') or row.get('requirement_review_note') or ''
+    ).strip()
+    return bool(note)
+
+
+def is_source_mandatory(item: dict) -> bool:
+    category = item.get('category')
+    # Scoring criteria are tracked by score coverage, not mandatory closed-loop status.
+    if category == 'scoring':
+        return False
+    if category in {'qualification', 'rejection'}:
+        return True
+    text = f'{item.get("title") or ""} {item.get("normalized_value") or ""} {item.get("raw_text") or ""}'
+    markers = ('★', '▲', '必须', '应当', '不得', '严禁', '实质性', '废标', '否决')
+    return item_marker(item) in {'★', '▲'} or any(token in text for token in markers)
 
 
 def is_non_waivable_clause(item: dict[str, Any]) -> bool:
@@ -169,7 +238,9 @@ def require_star_responses(items: list[dict], rows: list[dict]) -> None:
     by_id = {row.get('requirement_item_id'): row for row in rows}
     pending = []
     for item in items:
-        if item.get('review_status') == 'rejected' or item.get('category') == 'scoring':
+        if item.get('category') == 'scoring':
+            continue
+        if item.get('review_status') == 'rejected' and is_rejection_exempt(item):
             continue
         if not is_star_requirement(item):
             continue
@@ -205,7 +276,9 @@ def require_formal_response_bodies(items: list[dict], rows: list[dict]) -> None:
     item_by_id = {item.get('id'): item for item in items}
     problems: list[str] = []
     for item in items:
-        if item.get('review_status') == 'rejected' or item.get('category') == 'scoring':
+        if item.get('category') == 'scoring':
+            continue
+        if item.get('review_status') == 'rejected' and is_rejection_exempt(item):
             continue
         row = by_id.get(item['id'])
         if not row or str(row.get('response_status') or '') != 'responded':
@@ -223,7 +296,8 @@ def require_formal_response_bodies(items: list[dict], rows: list[dict]) -> None:
         if category != 'scoring':
             continue
         item = item_by_id.get(row.get('requirement_item_id')) or {}
-        if row.get('requirement_review_status') == 'rejected' or item.get('review_status') == 'rejected':
+        review_item = item or item_view_from_row(row)
+        if is_rejection_exempt(review_item, row):
             continue
         if str(row.get('response_status') or '') != 'responded':
             continue
@@ -241,44 +315,106 @@ def require_formal_response_bodies(items: list[dict], rows: list[dict]) -> None:
 
 
 def require_non_star_mandatory_materials(items: list[dict], rows: list[dict]) -> None:
-    """Non-★ ``is_mandatory`` rows marked ``responded`` must have no material gaps.
+    """Non-star, non-scoring explicit proof obligations must be satisfied.
 
-    Runs in the same hard-gate family as ``require_star_responses``: review
-    ``accepted`` decisions, stage ``force_skip_high_risk`` and export
-    ``force_skip_gate`` cannot waive a formal response that lacks its proof files.
-    Only genuinely waivable non-star rows with a valid deviation approval
-    (``response_status == 'waived'``) are exempt; rejected requirement items and
-    scoring rows are not part of this gate.
+    Only two legitimate exemptions exist for ``responded`` non-star rows:
+
+    - a valid approved deviation waiver (``validate_waiver``) on a waivable item;
+    - a legitimate ``rejected`` requirement (reason for ordinary items, or an
+      independently approved rejection request for protected items).
+
+    As documented since round 8, non-star rows not marked ``responded`` keep
+    human risk-acceptance via ``/decide`` for their material findings.  Generic
+    asset-matching hints (``未匹配到可用企业资产`` etc.) never enter this hard gate.
+    Scoring items stay governed by score coverage risk acceptance.
     """
+    from bid_agent.core.material_obligations import (
+        explicit_proof_specs,
+        is_hint_only_gap_label,
+    )
     from bid_agent.core.material_gaps import is_material_gap_entry
 
-    item_by_id = {item.get('id'): item for item in items or [] if item.get('id')}
+    active_rows = list(rows or [])
+    by_id = {
+        row.get('requirement_item_id'): row
+        for row in active_rows
+        if row.get('requirement_item_id')
+    }
+    candidates: list[tuple[dict, dict | None]] = []
+    seen_ids: set[Any] = set()
+    for src in items or []:
+        item_id = src.get('id')
+        if not item_id:
+            continue
+        seen_ids.add(item_id)
+        candidates.append((src, by_id.get(item_id)))
+    for row in active_rows:
+        item_id = row.get('requirement_item_id')
+        if item_id not in seen_ids:
+            seen_ids.add(item_id)
+            candidates.append(({}, row))
+
     problems: list[str] = []
-    for row in rows or []:
-        if not row.get('is_mandatory'):
-            continue
-        if row.get('requirement_review_status') == 'rejected':
-            continue
-        item = {**item_view_from_row(row), **(item_by_id.get(row.get('requirement_item_id')) or {})}
+    for src, row in candidates:
+        item = {**item_view_from_row(row or {}), **(src or {})}
+        item['review_status'] = (
+            (src or {}).get('review_status') or (row or {}).get('requirement_review_status')
+        )
+        item['review_note'] = (
+            (src or {}).get('review_note') or (row or {}).get('requirement_review_note') or ''
+        )
+        item['rejection_approved'] = bool(
+            (src or {}).get('rejection_approved')
+            or (row or {}).get('requirement_rejection_approved')
+        )
         if item.get('category') == 'scoring' or is_star_requirement(item):
             continue
-        status = str(row.get('response_status') or '')
-        if status == 'waived':
-            valid, _reasons = validate_waiver(item, row)
-            if valid:
-                continue
-        if status != 'responded':
+        if is_rejection_exempt(item, row):
             continue
-        if 'authoritative_material_gaps' in row:
-            gaps = list(row.get('authoritative_material_gaps') or [])
+        status = str((row or {}).get('response_status') or '')
+        if row is not None:
+            if status == 'waived':
+                valid, _reasons = validate_waiver(item, row)
+                if valid:
+                    continue
+            # Round 8 documented boundary retained: non-star material gaps on
+            # non-``responded`` rows may be accepted as risk via /decide with
+            # human notes.  Only rows claimed as formal ``responded`` responses
+            # (plus unapproved rejected rows masquerading as exempt) hard-block.
+            if status not in {'responded', 'waived'}:
+                continue
+
+        if row is not None and 'unmatched_proof_materials' in row:
+            display = [
+                f'待补证明材料：{label}'
+                for label in (row.get('unmatched_proof_materials') or [])
+            ]
+        elif row is None:
+            # Rejected item omitted from active matrix rows without a valid
+            # rejection approval: fail closed on affirmative proof specs.
+            if item.get('review_status') != 'rejected':
+                continue
+            display = [
+                f"待补证明材料：{spec['label']}"
+                for spec in explicit_proof_specs(item)
+            ]
         else:
-            gaps = [m for m in (row.get('missing_materials') or []) if is_material_gap_entry(m)]
-        if gaps:
-            title = item.get('title') or item.get('id')
-            problems.append(f"{title}（{'、'.join(str(g) for g in gaps[:2])}）")
+            raw_gaps = (
+                row.get('authoritative_material_gaps')
+                if 'authoritative_material_gaps' in row
+                else [m for m in (row.get('missing_materials') or []) if is_material_gap_entry(m)]
+            )
+            display = [
+                str(gap) for gap in (raw_gaps or [])
+                if is_material_gap_entry(gap) and not is_hint_only_gap_label(gap)
+            ]
+        if display:
+            title = item.get('title') or item.get('id') or '未命名要求'
+            problems.append(f"{title}（{'、'.join(str(g) for g in display[:2])}）")
     if problems:
         raise ValueError(
-            f'{len(problems)} 条非★强制要求正式响应缺少证明材料，须补齐关联证明材料或修正要求（风险接受不可代替材料）：'
+            f'{len(problems)} 条非★强制要求正式响应缺少证明材料，须补齐关联证明材料或经有效双人偏离审批豁免'
+            '（取消强制标记、调整响应状态、未审批驳回或风险接受均不可绕过）：'
             + '；'.join(problems[:3])
         )
 

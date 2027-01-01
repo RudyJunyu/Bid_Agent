@@ -520,7 +520,7 @@ def test_rejected_scoring_item_stays_excluded_and_confirmed_score_is_used(client
     assert confirmed.status_code == 200, confirmed.text
     rejected = client.post(
         f'/v1/requirements/{second["id"]}/review',
-        json={'review_status': 'rejected', 'normalized_value': '不纳入本次响应'},
+        json={'review_status': 'rejected', 'normalized_value': '不纳入本次响应', 'review_note': '人工核对不属于本次项目适用范围'},
     )
     assert rejected.status_code == 200, rejected.text
 
@@ -798,15 +798,26 @@ def test_rebuild_preserves_manual_fields_on_mapped_response_rows(client):
         job_id=None,
         extractor_version='b07-rule-v2',
         user=USER,
-        items=[{
-            'category': 'qualification',
-            'title': '营业执照',
-            'raw_text': '提供有效营业执照副本复印件。',
-            'normalized_value': '有效营业执照',
-            'confidence': 0.9,
-            'review_status': 'confirmed',
-            'source_refs': [],
-        }],
+        items=[
+            {
+                'category': 'qualification',
+                'title': '营业执照',
+                'raw_text': '提供有效营业执照副本复印件。',
+                'normalized_value': '有效营业执照',
+                'confidence': 0.9,
+                'review_status': 'confirmed',
+                'source_refs': [],
+            },
+            {
+                'category': 'technical',
+                'title': '售后回访沟通方式',
+                'raw_text': '售后回访沟通方式可由投标人与客户协商约定。',
+                'normalized_value': '售后回访沟通方式',
+                'confidence': 0.9,
+                'review_status': 'confirmed',
+                'source_refs': [],
+            },
+        ],
     )
     client.post(f'/v1/projects/{project_id}/stages/requirements', json={'status': 'passed'})
     outline = client.post(
@@ -822,9 +833,11 @@ def test_rebuild_preserves_manual_fields_on_mapped_response_rows(client):
     assert first.status_code == 200, first.text
     row = next(
         item for item in first.json()['rows']
-        if item['requirement_category'] == 'qualification'
+        if item['requirement_title'] == '售后回访沟通方式'
     )
     assert row['response_status'] == 'mapped'
+    # Non-qualification row starts is_mandatory=False (False -> True -> False must all survive rebuild).
+    assert bool(row['is_mandatory']) is False
     patched = client.patch(
         f'/v1/requirement-responses/{row["id"]}',
         json={
@@ -832,7 +845,7 @@ def test_rebuild_preserves_manual_fields_on_mapped_response_rows(client):
             'notes': 'note only',
             'response_summary': 'manual summary',
             'section_id': commercial['id'],
-            'is_mandatory': False,
+            'is_mandatory': True,
             'missing_materials': ['人工补充材料'],
         },
     )
@@ -848,8 +861,20 @@ def test_rebuild_preserves_manual_fields_on_mapped_response_rows(client):
     assert kept['response_summary'] == 'manual summary'
     assert kept['section_id'] == commercial['id']
     assert kept['section_title'] == commercial['title']
-    assert kept['is_mandatory'] is False
+    assert kept['is_mandatory'] is True
     assert '人工补充材料' in kept['missing_materials']
+
+    patched_back = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'is_mandatory': False},
+    )
+    assert patched_back.status_code == 200, patched_back.text
+    rebuilt_again = client.post(f'/v1/bid-versions/{bid["id"]}/response-matrix/rebuild')
+    assert rebuilt_again.status_code == 200, rebuilt_again.text
+    kept_false = next(
+        item for item in rebuilt_again.json()['rows'] if item['id'] == row['id']
+    )
+    assert kept_false['is_mandatory'] is False
 
 
 def test_rejected_scoring_item_is_traceable_but_not_used_for_generation(client, monkeypatch):
@@ -920,7 +945,7 @@ def test_rejected_scoring_item_is_traceable_but_not_used_for_generation(client, 
     assert patched.status_code == 200, patched.text
     rejected = client.post(
         f'/v1/requirements/{rejected_target["id"]}/review',
-        json={'review_status': 'rejected', 'normalized_value': '不纳入本次响应'},
+        json={'review_status': 'rejected', 'normalized_value': '不纳入本次响应', 'review_note': '人工核对不属于本次项目适用范围'},
     )
     assert rejected.status_code == 200, rejected.text
 
@@ -1289,7 +1314,9 @@ def test_sqlite_v14_migration_adds_content_hash_and_deviation_fields(tmp_path, m
         conn.execute('ALTER TABLE requirement_responses DROP COLUMN deviation_confirmed_at')
         conn.execute('ALTER TABLE requirement_responses DROP COLUMN deviation_edited_by')
         conn.execute('ALTER TABLE requirement_responses DROP COLUMN deviation_edited_at')
-        conn.execute('DELETE FROM platform_migrations WHERE version IN (13, 14, 15)')
+        conn.execute('DELETE FROM requirement_rejection_requests')
+        conn.execute('DROP TABLE requirement_rejection_requests')
+        conn.execute('DELETE FROM platform_migrations WHERE version IN (13, 14, 15, 16)')
     init_platform_schema(path)
     init_platform_schema(path)
     with sqlite3.connect(path) as conn:
@@ -1308,7 +1335,10 @@ def test_sqlite_v14_migration_adds_content_hash_and_deviation_fields(tmp_path, m
                 'deviation_confirmed_at', 'deviation_edited_by',
                 'deviation_edited_at'} <= response_columns
         assert 'content_hash' in run_columns
-        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 15
+        assert conn.execute('SELECT MAX(version) FROM platform_migrations').fetchone()[0] == 16
+        assert conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='requirement_rejection_requests'"
+        ).fetchone() is not None
 
 
 def test_patch_legacy_response_after_v13_upgrade_without_matrix_rebuild(client):
@@ -1658,7 +1688,11 @@ def test_human_review_of_same_title_scoring_item_never_merges_other_identity(cli
         status = 'rejected'
     response = client.post(
         f'/v1/requirements/{reviewed["id"]}/review',
-        json={'review_status': status, 'normalized_value': reviewed['normalized_value']},
+        json={
+            'review_status': status,
+            'normalized_value': reviewed['normalized_value'],
+            'review_note': '人工核对驳回该评分候选' if status == 'rejected' else None,
+        },
     )
     assert response.status_code == 200, response.text
 

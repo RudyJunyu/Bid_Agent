@@ -8,6 +8,8 @@ Reproduces the external reviewer findings on commit ``2f08962`` where
 from __future__ import annotations
 
 import io
+import os
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -122,6 +124,12 @@ def _download_docx_text(client, project_id: str, *, prefer_draft: bool) -> tuple
     'sentence,expected_ok',
     [
         ('我方承诺配送时间不超过1小时。', False),
+        ('我方承诺咨询响应时间不超过1小时。', False),
+        ('我方承诺售后故障响应时间不超过1小时。', True),
+        ('我方故障响应不超过2小时，实际花了8小时。', False),
+        ('我方故障响应不超过2小时，实测用时180分钟。', False),
+        ('我方故障响应不超过2小时，实际配送耗时8小时。', True),
+        ('我方故障响应不超过2小时，投诉响应时间不超过8小时。', True),
         ('我方承诺午餐休息时间不超过1小时。', False),
         ('我方承诺包装完成不超过1小时。', False),
         ('我方故障响应不超过2小时，实际响应8小时。', False),
@@ -147,9 +155,14 @@ def test_quantity_subject_reviewer_cases(sentence: str, expected_ok: bool):
         assert problem is not None
 
 
-def test_wrong_subject_packaging_promise_blocked_end_to_end_without_force(client):
-    """Reviewer P1 negative: packaging 1h promise cannot pass for fault response 2h."""
-    title = '★故障响应时间不超过2小时'
+@pytest.mark.parametrize('package,sentence', [
+    ('', '我方承诺包装完成不超过1小时。'),
+    ('', '我方承诺投诉响应时间不超过1小时。'),
+    ('', '我方故障响应不超过2小时，实际耗时8小时。'),
+    ('第1包', '我方承诺第1包故障排查不超过1小时。'),
+])
+def test_wrong_subject_or_conflict_blocked_end_to_end(client, package, sentence):
+    title = f'★{package}故障响应时间不超过2小时'
     items = [{
         'category': 'technical',
         'title': title.lstrip('★'),
@@ -171,7 +184,7 @@ def test_wrong_subject_packaging_promise_blocked_end_to_end_without_force(client
     )
 
     # Step 1: 标正式响应 — directly marking wrong-subject body responded is rejected.
-    wrong_body = _block_body(req_id, title, '我方承诺包装完成不超过1小时。')
+    wrong_body = _block_body(req_id, title, sentence)
     r_sec = client.patch(f'/v1/bid-sections/{section["id"]}', json={'body_markdown': wrong_body})
     assert r_sec.status_code == 200, r_sec.text
     mark_bad = client.patch(
@@ -182,7 +195,7 @@ def test_wrong_subject_packaging_promise_blocked_end_to_end_without_force(client
 
     # Step 2: Also prove that even if a row was previously marked responded and the body is
     # edited afterwards, review -> approve -> check -> export all block without force.
-    good_body = _block_body(req_id, title, '我方承诺故障响应时间不超过2小时，安排7×24小时值班。')
+    good_body = _block_body(req_id, title, f'我方承诺{package}故障响应时间不超过2小时，安排7×24小时值班。')
     assert client.patch(f'/v1/bid-sections/{section["id"]}', json={'body_markdown': good_body}).status_code == 200
     marked = client.patch(
         f'/v1/requirement-responses/{row["id"]}',
@@ -314,6 +327,29 @@ def test_quantified_correct_commitment_passes_zero_force_formal_export(client):
     assert 'draft' not in fname.lower()
     assert '故障响应不超过2小时' in text
 
+    # Offline acceptance uses SQLite. A separate human capture must be able
+    # to bind the unchanged export, then diverge when its content changes.
+    if not os.environ.get('DATABASE_URL'):
+        from scripts.acceptance_report import capture_human_snapshot, collect_readonly_snapshot
+
+        db = Path(os.environ['BID_DB_PATH'])
+        snapshot = collect_readonly_snapshot(db, project_id=project_id, bid_version_id=bid_id)
+        stage = capture_human_snapshot(
+            db, project_id=None, bid_version_id=bid_id,
+            reviewer='test', attestation='fixture only', bidder_name='fixture',
+        )
+        for key in ('project_id', 'bid_version_id', 'snapshot_id', 'content_hash', 'compliance_run_id'):
+            assert stage['provenance'][key] == snapshot[key]
+        assert stage['metrics']['approved_content_hash'] == snapshot['content_hash']
+        with pytest.raises(ValueError, match='项目'):
+            collect_readonly_snapshot(db, project_id='different', bid_version_id=bid_id)
+        assert client.patch(
+            f'/v1/bid-sections/{section["id"]}', json={'body_markdown': body + '另附说明。'},
+        ).status_code == 200
+        changed = collect_readonly_snapshot(db, project_id=project_id, bid_version_id=bid_id)
+        assert changed['snapshot_id'] != stage['provenance']['snapshot_id']
+        assert changed['content_hash'] != stage['provenance']['content_hash']
+
 
 def test_non_star_mandatory_material_gap_cannot_be_cleared_or_bypassed(client):
     """Client missing_materials=[], accepted, force=True/force_skip_* cannot bypass non-star material hard gate."""
@@ -345,6 +381,14 @@ def test_non_star_mandatory_material_gap_cannot_be_cleared_or_bypassed(client):
     req_id = row['requirement_item_id']
     body = _block_body(req_id, title, f'我方承诺提供{title}，证书在有效期内，随附有效资质复印件。')
     assert client.patch(f'/v1/bid-sections/{section["id"]}', json={'body_markdown': body}).status_code == 200
+    assert row['is_mandatory']
+    downgrade = client.patch(
+        f'/v1/requirement-responses/{row["id"]}',
+        json={'section_id': section['id'], 'response_status': 'responded',
+              'is_mandatory': False, 'missing_materials': []},
+    )
+    assert downgrade.status_code == 400, downgrade.text
+    assert '强制' in downgrade.text
     marked = client.patch(
         f'/v1/requirement-responses/{row["id"]}',
         json={
@@ -464,11 +508,36 @@ def test_non_star_material_hard_gate_exemptions_and_scoring_exclusion():
     # Scoring rows and rejected rows are excluded from this hard gate.
     scoring_row = {**base_row, 'requirement_category': 'scoring'}
     require_non_star_mandatory_materials([], [scoring_row])
-    rejected_row = {**base_row, 'requirement_review_status': 'rejected'}
+    # Ordinary reasoned rejection and independently approved rejection exempt.
+    rejected_row = {
+        **base_row,
+        'requirement_review_status': 'rejected',
+        'requirement_review_note': '人工核对不属于本项目',
+        'requirement_rejection_approved': True,
+    }
     require_non_star_mandatory_materials([], [rejected_row])
-    # Non-mandatory rows excluded.
+    # Fail-closed: a bare rejected flag without reason/approval never exempts.
+    with pytest.raises(ValueError, match='非★强制'):
+        require_non_star_mandatory_materials(
+            [], [{**base_row, 'requirement_review_status': 'rejected'}],
+        )
+    # Non-star rows not marked responded retain /decide human risk acceptance.
+    require_non_star_mandatory_materials([], [{**base_row, 'response_status': 'mapped'}])
+    # Client-writable is_mandatory=False never exempts an explicit proof gap on
+    # responded non-star rows regardless of category.
     non_mandatory = {**base_row, 'is_mandatory': False}
-    require_non_star_mandatory_materials([], [non_mandatory])
+    with pytest.raises(ValueError, match='非★强制'):
+        require_non_star_mandatory_materials([], [non_mandatory])
+    with pytest.raises(ValueError, match='非★强制'):
+        require_non_star_mandatory_materials([], [{**non_mandatory, 'requirement_category': 'technical'}])
+    # Hint-only asset gaps never trigger the explicit proof hard gate.
+    require_non_star_mandatory_materials([], [{
+        'requirement_item_id': 'req_hint', 'requirement_category': 'commercial',
+        'requirement_title': '验收后30日内付款', 'is_mandatory': False,
+        'response_status': 'responded',
+        'authoritative_material_gaps': ['未匹配到可用企业资产'],
+        'unmatched_proof_materials': [],
+    }])
 
     # Valid approved deviation (waived) on a genuinely waivable non-star technical clause exempts;
     # an invalid waiver (missing confirmation) does not.
@@ -498,3 +567,23 @@ def test_non_star_material_hard_gate_exemptions_and_scoring_exclusion():
     bad_scoring_body = {**scoring_row, 'formal_body_problem': 'pending_placeholder', 'section_has_body': True}
     with pytest.raises(ValueError, match='实质性正文'):
         require_formal_response_bodies([], [bad_scoring_body])
+
+
+@pytest.mark.parametrize('label,valid', [('包1', True), ('第2包', False), ('包11', False)])
+def test_package_label_scope_and_metric(label, valid):
+    title = '★第1包故障响应时间不超过2小时'
+    problem = formal_body_problem(
+        _block_body('pkg', title, f'我方承诺{label}故障响应不超过1小时。'),
+        requirement_id='pkg', requirement_title=title, requirement_text=title, category='technical',
+    )
+    assert (problem is None) == valid
+
+
+def test_source_marker_still_requires_materials_when_legacy_row_is_false():
+    row = {
+        'requirement_item_id': 'req', 'requirement_category': 'technical',
+        'requirement_source_refs': [{'marker': '▲'}], 'is_mandatory': False,
+        'response_status': 'responded', 'authoritative_material_gaps': ['待补证明材料：检测报告'],
+    }
+    with pytest.raises(ValueError, match='非★强制'):
+        require_non_star_mandatory_materials([], [row])

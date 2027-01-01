@@ -85,15 +85,28 @@ def _make_sample(
         'force': False,
         'compliance_run_id': run_id,
         'bid_version_id': bid_id,
+        'content_hash': content_hash,
     }
-    check_gate = {'attempted': True, 'http_status': 200 if pipeline_green else 400}
+    check_gate = {
+        'attempted': True,
+        'http_status': 200 if pipeline_green else 400,
+        'force_skip_high_risk': False,
+        'bid_version_id': bid_id,
+        'content_hash': content_hash,
+    }
     formal_exports = {
         'full': {
             'bid_version_id': bid_id,
             'export_mode': 'formal',
+            'force_skip_gate': False,
             'create_http_status': 202 if pipeline_green else 400,
             'job_status': 'succeeded' if pipeline_green else None,
+            'content_hash': content_hash,
         },
+    }
+    approval_latest_in_db = {
+        'approval_status': 'approved' if pipeline_green else 'pending',
+        'content_hash': content_hash if pipeline_green else 'hash_before_edit',
     }
     return {
         'slug': slug,
@@ -108,9 +121,12 @@ def _make_sample(
         'final_review': {
             'compliance_run_id': run_id,
             'bid_version_id': bid_id,
+            'content_hash': content_hash,
+            'snapshot_id': snapshot_id,
             'open_high_count': 0 if pipeline_green else 1,
         },
         'approval': approval,
+        'approval_latest_in_db': approval_latest_in_db,
         'check_gate': check_gate,
         'formal_exports': formal_exports,
         'draft_exports': {},
@@ -370,3 +386,46 @@ def test_runner_defaults_and_sample_files():
     for slug, spec in runner.SAMPLES.items():
         fpath = ROOT / 'docs' / 'samples' / spec['source_file']
         assert fpath.exists(), f'{slug} 样例文件不存在: {fpath}'
+
+
+def _reviewed_sample():
+    sample = _make_sample(pipeline_green=True)
+    identity = {k: sample[k] for k in (
+        'project_id', 'bid_version_id', 'snapshot_id', 'content_hash', 'compliance_run_id',
+    )}
+    sample['quality_stages']['human_reviewed'] = ar.make_quality_stage(
+        'human_reviewed', performed=True, actor_kind='human_user',
+        metrics={'open_high_count': 0, 'approval_status_in_db': 'approved',
+                 'approved_content_hash': sample['content_hash'],
+                 'content_hash': sample['content_hash'],
+                 'compliance_run_id': sample['compliance_run_id'],
+                 'formal_status': copy.deepcopy(sample['formal_status'])},
+        provenance={**identity, 'reviewer': 'test', 'attestation': 'fixture',
+                    'reviewed_at': sample['captured_at']},
+    )
+    return sample
+
+
+@pytest.mark.parametrize('field', [
+    'project_id', 'bid_version_id', 'snapshot_id', 'content_hash', 'compliance_run_id',
+    'open_high_count', 'mixed', 'both_high', 'approved_content_hash', 'approval_status_in_db',
+])
+def test_human_review_must_match_final_snapshot(field):
+    sample = _reviewed_sample()
+    summary = ar.build_acceptance_summary(pipeline_run_id='pipe-test-001', samples=[sample])
+    assert summary['flags']['business_acceptance_passed']
+    human = sample['quality_stages']['human_reviewed']
+    if field in ('open_high_count', 'mixed'):
+        human['metrics']['open_high_count'] = 10
+    if field == 'both_high':
+        human['metrics']['open_high_count'] = sample['final_review']['open_high_count'] = 10
+    elif field in ('approved_content_hash', 'approval_status_in_db'):
+        human['metrics'][field] = 'invalid'
+    elif field == 'mixed':
+        human['provenance'].update(bid_version_id='other', snapshot_id='other', content_hash='other')
+    elif field != 'open_high_count':
+        human['provenance'][field] = 'other'
+    with pytest.raises(ValueError, match='human_reviewed'):
+        ar.build_acceptance_summary(pipeline_run_id='pipe-test-001', samples=[sample])
+    summary['samples'][0]['quality_stages']['human_reviewed'] = human
+    assert ar.validate_summary_consistency(summary)

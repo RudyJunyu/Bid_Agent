@@ -1,14 +1,60 @@
 """Persist B07 requirement drafts linked to immutable document versions."""
 import json
 
-from bid_agent.repositories.platform import NotFoundError, new_id, now, transaction
+from bid_agent.core.waivers import requires_independent_rejection
+from bid_agent.repositories import audit
+from bid_agent.repositories.platform import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    new_id,
+    now,
+    transaction,
+)
 from bid_agent.repositories.workspace import check_access, get_version
+
+VALID_REVIEW_STATUSES = {'draft', 'confirmed', 'rejected', 'conflict'}
 
 
 def public_item(row) -> dict:
     item = dict(row)
     item['source_refs'] = json.loads(item.pop('source_refs_json') or '[]')
+    item['rejection_approved'] = bool(item.get('rejection_approved', False))
+    item['pending_rejection'] = item.get('pending_rejection')
+    item['requires_rejection_approval'] = requires_independent_rejection(item)
     return item
+
+
+def _attach_rejection_state_conn(conn, items: list[dict]) -> list[dict]:
+    item_ids = [item['id'] for item in items if item.get('id')]
+    if not item_ids:
+        return items
+    marks = ','.join('?' for _ in item_ids)
+    pending_rows = conn.execute(
+        f'''SELECT id, requirement_item_id, reason, requested_by, requested_at
+            FROM requirement_rejection_requests
+            WHERE requirement_item_id IN ({marks}) AND status='pending'
+            ORDER BY requested_at DESC''',
+        tuple(item_ids),
+    ).fetchall()
+    pending_by_item = {row['requirement_item_id']: dict(row) for row in pending_rows}
+    req_ids = [item.get('rejection_request_id') for item in items if item.get('rejection_request_id')]
+    approved_pairs: set[tuple[str, str]] = set()
+    if req_ids:
+        req_marks = ','.join('?' for _ in req_ids)
+        for row in conn.execute(
+            f'''SELECT id, requirement_item_id FROM requirement_rejection_requests
+                WHERE id IN ({req_marks}) AND status='approved' ''',
+            tuple(req_ids),
+        ).fetchall():
+            approved_pairs.add((row['id'], row['requirement_item_id']))
+    for item in items:
+        item['pending_rejection'] = pending_by_item.get(item['id'])
+        item['rejection_approved'] = (
+            item.get('review_status') == 'rejected'
+            and (item.get('rejection_request_id'), item['id']) in approved_pairs
+        )
+    return items
 
 
 def _draft_key(category: str, field_key: str | None, title: str) -> str:
@@ -280,7 +326,8 @@ def _list_for_version_conn(
             ORDER BY category, created_at''',
         params,
     ).fetchall()
-    return [public_item(row) for row in rows]
+    items = [public_item(row) for row in rows]
+    return _attach_rejection_state_conn(conn, items)
 
 
 def list_for_version(
@@ -324,20 +371,296 @@ def list_latest_for_project(project_id: str, user) -> dict[str, list[dict]]:
         grouped[version_id].sort(
             key=lambda item: (item.get('category') or '', item.get('created_at') or '')
         )
+    with transaction() as conn:
+        _attach_rejection_state_conn(conn, [item for rows in grouped.values() for item in rows])
     return grouped
 
 
-def update_review(item_id: str, review_status: str, normalized_value: str | None, user) -> dict:
+def _cancel_pending_rejections_conn(conn, item_id: str, user, timestamp: str, reason: str) -> int:
+    pending = conn.execute(
+        "SELECT id FROM requirement_rejection_requests WHERE requirement_item_id=? AND status='pending'",
+        (item_id,),
+    ).fetchall()
+    if not pending:
+        return 0
+    conn.execute(
+        "UPDATE requirement_rejection_requests SET status='cancelled', decided_by=?, decided_at=?, decision_note=? "
+        "WHERE requirement_item_id=? AND status='pending'",
+        (user.id, timestamp, reason, item_id),
+    )
+    return len(pending)
+
+
+def _invalidate_bids_for_requirement_change(
+    conn, row, user, *, reason: str, detail: dict,
+) -> None:
+    """Revoke approvals on all bids bound to this tender version and reopen check."""
+    from bid_agent.repositories import reviews
+
+    project_id = row['project_id']
+    document_version_id = row['document_version_id']
+    if document_version_id:
+        bid_rows = conn.execute(
+            'SELECT id FROM bid_versions WHERE project_id=? AND document_version_id=?',
+            (project_id, document_version_id),
+        ).fetchall()
+    else:
+        bid_rows = conn.execute(
+            'SELECT id FROM bid_versions WHERE project_id=?', (project_id,),
+        ).fetchall()
+    for bid in bid_rows:
+        reviews.revoke_approved_runs_for_bid(
+            conn,
+            project_id=project_id,
+            bid_version_id=bid['id'],
+            actor=user,
+            section_id=None,
+            reason=reason,
+            change='requirement_review',
+            detail=detail,
+        )
+    reviews.reopen_check_stage(
+        conn,
+        project_id=project_id,
+        actor=user,
+        notes=reason,
+        reason_code='requirement_review_changed',
+    )
+
+
+def _get_item_row_conn(conn, item_id: str):
+    row = conn.execute('SELECT * FROM requirement_items WHERE id=?', (item_id,)).fetchone()
+    if not row:
+        raise NotFoundError('要求条目不存在')
+    return row
+
+
+def _fresh_item_conn(conn, item_id: str) -> dict:
+    item = public_item(conn.execute('SELECT * FROM requirement_items WHERE id=?', (item_id,)).fetchone())
+    return _attach_rejection_state_conn(conn, [item])[0]
+
+
+def update_review(
+    item_id: str,
+    review_status: str,
+    normalized_value: str | None,
+    user,
+    review_note: str | None = None,
+) -> dict:
+    """Direct requirement review for ordinary items; protected rejection goes via request flow."""
+    if review_status not in VALID_REVIEW_STATUSES:
+        raise ValueError(f'非法要求审核状态：{review_status}')
+    clean_note = str(review_note or '').strip()
+    timestamp = now()
     with transaction(immediate=True) as conn:
-        row = conn.execute('SELECT * FROM requirement_items WHERE id=?', (item_id,)).fetchone()
-        if not row:
-            raise NotFoundError('要求条目不存在')
+        row = _get_item_row_conn(conn, item_id)
         check_access(conn, row['project_id'], user, write=True)
+        if review_status == 'rejected':
+            if requires_independent_rejection(public_item(row)):
+                raise ValueError(
+                    '资格、否决、强制/★/▲或含证明义务的要求不能直接驳回；'
+                    '请提交驳回审批申请并由另一名项目 owner 或管理员独立审批'
+                )
+            note_to_store = clean_note or str(row['review_note'] or '').strip()
+            if not note_to_store:
+                raise ValueError('驳回要求必须填写非空理由（review_note）')
+        else:
+            note_to_store = clean_note
         value = normalized_value if normalized_value is not None else row['normalized_value']
+        status_changed = review_status != row['review_status']
+        value_changed = value != row['normalized_value']
+        changed = status_changed or value_changed
+        cancelled_count = _cancel_pending_rejections_conn(
+            conn, item_id, user, timestamp, '要求审核状态被直接更新，自动取消待审驳回申请',
+        )
         conn.execute(
             '''UPDATE requirement_items
-               SET review_status=?, review_note=?, normalized_value=?, updated_at=?
+               SET review_status=?, review_note=?, normalized_value=?, rejection_request_id=NULL,
+                   updated_at=?
                WHERE id=?''',
-            (review_status, '', value, now(), item_id),
+            (review_status, note_to_store, value, timestamp, item_id),
         )
-        return public_item(conn.execute('SELECT * FROM requirement_items WHERE id=?', (item_id,)).fetchone())
+        if changed:
+            _invalidate_bids_for_requirement_change(
+                conn,
+                row,
+                user,
+                reason='要求审核状态或规范值变更，原审查批准失效',
+                detail={
+                    'requirement_item_id': item_id,
+                    'from_status': row['review_status'],
+                    'to_status': review_status,
+                    'value_changed': value_changed,
+                },
+            )
+        audit.record(
+            actor=user,
+            action='requirement.review_updated',
+            object_type='requirement_item',
+            object_id=item_id,
+            summary=f'要求审核状态 {row["review_status"]} → {review_status}',
+            project_id=row['project_id'],
+            detail={
+                'from_status': row['review_status'],
+                'to_status': review_status,
+                'value_changed': value_changed,
+                'review_note': note_to_store,
+                'cancelled_rejection_requests': cancelled_count,
+            },
+            conn=conn,
+        )
+        return _fresh_item_conn(conn, item_id)
+
+
+def request_rejection(item_id: str, reason: str, user) -> dict:
+    """Submit a reasoned rejection request for any requirement (incl. protected ones)."""
+    clean_reason = str(reason or '').strip()
+    if not clean_reason:
+        raise ValueError('提交驳回申请必须填写非空理由 reason')
+    timestamp = now()
+    with transaction(immediate=True) as conn:
+        row = _get_item_row_conn(conn, item_id)
+        check_access(conn, row['project_id'], user, write=True)
+        if row['review_status'] == 'rejected':
+            raise ValueError('该要求已是驳回状态，无需重复提交驳回申请')
+        pending = conn.execute(
+            "SELECT id FROM requirement_rejection_requests WHERE requirement_item_id=? AND status='pending'",
+            (item_id,),
+        ).fetchone()
+        if pending:
+            raise ConflictError('该要求已有待审批的驳回申请，请先处理该申请')
+        req_id = new_id('rrej')
+        conn.execute(
+            '''INSERT INTO requirement_rejection_requests(
+                id, project_id, requirement_item_id, reason, requested_by, requested_at,
+                status, decided_by, decided_at, decision_note
+            ) VALUES(?,?,?,?,?,?,'pending',NULL,NULL,'')''',
+            (req_id, row['project_id'], item_id, clean_reason, user.id, timestamp),
+        )
+        audit.record(
+            actor=user,
+            action='requirement.rejection_requested',
+            object_type='requirement_rejection_request',
+            object_id=req_id,
+            summary='提交要求驳回审批申请',
+            project_id=row['project_id'],
+            detail={'requirement_item_id': item_id, 'reason': clean_reason},
+            conn=conn,
+        )
+        req_row = conn.execute(
+            'SELECT * FROM requirement_rejection_requests WHERE id=?', (req_id,),
+        ).fetchone()
+        return {**dict(req_row), 'item': _fresh_item_conn(conn, item_id)}
+
+
+def decide_rejection_request(
+    request_id: str,
+    decision: str,
+    note: str | None,
+    user,
+) -> dict:
+    """Independent owner/admin decision on a rejection request (never self-approve)."""
+    if decision not in {'approved', 'rejected'}:
+        raise ValueError('decision 必须是 approved 或 rejected')
+    clean_note = str(note or '').strip()
+    timestamp = now()
+    with transaction(immediate=True) as conn:
+        req = conn.execute(
+            'SELECT * FROM requirement_rejection_requests WHERE id=?', (request_id,),
+        ).fetchone()
+        if not req:
+            raise NotFoundError('驳回申请不存在')
+        row = _get_item_row_conn(conn, req['requirement_item_id'])
+        check_access(conn, req['project_id'], user, write=True, owner=True)
+        if user.id == req['requested_by']:
+            raise ForbiddenError('申请人不能审批自己的驳回申请，须由另一名项目 owner 或管理员独立审批')
+        if req['status'] != 'pending':
+            raise ConflictError('该驳回申请已处理，不能重复审批')
+        if row['review_status'] == 'rejected':
+            raise ConflictError('该要求当前已是驳回状态，无需重复审批驳回')
+
+        if decision == 'rejected':
+            conn.execute(
+                "UPDATE requirement_rejection_requests SET status='rejected', decided_by=?, decided_at=?, decision_note=? WHERE id=?",
+                (user.id, timestamp, clean_note, request_id),
+            )
+            audit.record(
+                actor=user,
+                action='requirement.rejection_declined',
+                object_type='requirement_rejection_request',
+                object_id=request_id,
+                summary='驳回申请未获批准，要求保持有效',
+                project_id=req['project_id'],
+                detail={'requirement_item_id': row['id'], 'reason': req['reason'], 'note': clean_note},
+                conn=conn,
+            )
+        else:
+            note_value = str(req['reason'])
+            if clean_note:
+                note_value = f'{note_value}；独立审批备注：{clean_note}'
+            conn.execute(
+                '''UPDATE requirement_items
+                   SET review_status='rejected', review_note=?, rejection_request_id=?, updated_at=?
+                   WHERE id=?''',
+                (note_value, request_id, timestamp, row['id']),
+            )
+            conn.execute(
+                "UPDATE requirement_rejection_requests SET status='approved', decided_by=?, decided_at=?, decision_note=? WHERE id=?",
+                (user.id, timestamp, clean_note, request_id),
+            )
+            _invalidate_bids_for_requirement_change(
+                conn,
+                row,
+                user,
+                reason='要求经双人独立审批驳回，原审查批准失效',
+                detail={
+                    'requirement_item_id': row['id'],
+                    'rejection_request_id': request_id,
+                    'requested_by': req['requested_by'],
+                    'decided_by': user.id,
+                },
+            )
+            audit.record(
+                actor=user,
+                action='requirement.rejection_approved',
+                object_type='requirement_rejection_request',
+                object_id=request_id,
+                summary='要求经独立审批予以驳回',
+                project_id=req['project_id'],
+                detail={
+                    'requirement_item_id': row['id'],
+                    'reason': req['reason'],
+                    'requested_by': req['requested_by'],
+                    'note': clean_note,
+                },
+                conn=conn,
+            )
+        updated_req = conn.execute(
+            'SELECT * FROM requirement_rejection_requests WHERE id=?', (request_id,),
+        ).fetchone()
+        return {**dict(updated_req), 'item': _fresh_item_conn(conn, row['id'])}
+
+
+def list_rejection_requests_for_version(
+    document_version_id: str,
+    user,
+    *,
+    status: str | None = None,
+) -> list[dict]:
+    get_version(document_version_id, user)
+    clauses = ['ri.document_version_id=?']
+    params: list = [document_version_id]
+    if status:
+        if status not in {'pending', 'approved', 'rejected', 'cancelled'}:
+            raise ValueError(f'非法驳回申请状态：{status}')
+        clauses.append('rr.status=?')
+        params.append(status)
+    with transaction() as conn:
+        rows = conn.execute(
+            f'''SELECT rr.* FROM requirement_rejection_requests rr
+                JOIN requirement_items ri ON ri.id=rr.requirement_item_id
+                WHERE {' AND '.join(clauses)}
+                ORDER BY rr.requested_at DESC''',
+            tuple(params),
+        ).fetchall()
+        return [dict(row) for row in rows]

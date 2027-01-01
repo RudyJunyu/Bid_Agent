@@ -533,7 +533,12 @@ def revoke_approved_runs_for_bid(
            WHERE project_id=? AND bid_version_id=? AND approval_status IN ('approved','countersign') ''',
         (reason, project_id, bid_version_id),
     )
-    summary = '响应矩阵变更，审查批准失效' if change == 'matrix' else '章节内容变更，审查批准失效'
+    summaries = {
+        'matrix': '响应矩阵变更，审查批准失效',
+        'section': '章节内容变更，审查批准失效',
+        'requirement_review': '要求清单审核状态或内容变更，审查批准失效',
+    }
+    summary = summaries.get(change, '标书内容变更，审查批准失效')
     for run_id in run_ids:
         audit_detail = {
             'bid_version_id': bid_version_id,

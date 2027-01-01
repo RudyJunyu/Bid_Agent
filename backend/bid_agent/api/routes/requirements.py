@@ -9,7 +9,11 @@ from bid_agent.core.security import current_user
 from bid_agent.repositories import jobs, requirements as requirement_repo
 from bid_agent.repositories.platform import NotFoundError, reraise_domain_exception
 from bid_agent.repositories.workspace import get_version
-from bid_agent.schemas.requirements import RequirementReviewBody
+from bid_agent.schemas.requirements import (
+    RequirementRejectionDecisionBody,
+    RequirementRejectionRequestBody,
+    RequirementReviewBody,
+)
 from bid_agent.services.requirement_extract import EXTRACTOR_VERSION, extract_and_store
 from bid_agent.services.requirement_llm_refine import llm_configured
 
@@ -118,7 +122,58 @@ def list_requirements(
 
 @router.post('/requirements/{item_id}/review')
 def review_requirement(item_id: str, body: RequirementReviewBody, user: Principal = Depends(current_user)):
-    return requirement_repo.update_review(item_id, body.review_status, body.normalized_value, user)
+    try:
+        return requirement_repo.update_review(
+            item_id, body.review_status, body.normalized_value, user, review_note=body.review_note,
+        )
+    except ValueError as exc:
+        reraise_domain_exception(exc)
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post('/requirements/{item_id}/rejection-requests')
+def request_requirement_rejection(
+    item_id: str,
+    body: RequirementRejectionRequestBody,
+    user: Principal = Depends(current_user),
+):
+    try:
+        result = requirement_repo.request_rejection(item_id, body.reason, user)
+    except ValueError as exc:
+        reraise_domain_exception(exc)
+        raise HTTPException(400, str(exc)) from exc
+    return result
+
+
+@router.post('/requirement-rejection-requests/{request_id}/decide')
+def decide_requirement_rejection(
+    request_id: str,
+    body: RequirementRejectionDecisionBody,
+    user: Principal = Depends(current_user),
+):
+    try:
+        return requirement_repo.decide_rejection_request(
+            request_id, body.decision, body.note, user,
+        )
+    except ValueError as exc:
+        reraise_domain_exception(exc)
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get('/document-versions/{version_id}/requirement-rejection-requests')
+def list_requirement_rejection_requests(
+    version_id: str,
+    status: str | None = Query(default=None),
+    user: Principal = Depends(current_user),
+):
+    try:
+        items = requirement_repo.list_rejection_requests_for_version(
+            version_id, user, status=status,
+        )
+    except ValueError as exc:
+        reraise_domain_exception(exc)
+        raise HTTPException(400, str(exc)) from exc
+    return {'document_version_id': version_id, 'items': items, 'count': len(items)}
 
 
 def _ensure_owned_parse_job(job_id: str, version_id: str, project_id: str, user) -> None:
